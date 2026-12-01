@@ -222,6 +222,78 @@ fi
 bl_run egress_bl_has "relay:198.51.100.12:443"
 ck "R3154: 条目级 transport 失败仍按 entry 记账" $?
 
+# R3173（运营者：「从上游获取出口proxyip时，随机选择的220出口应该选择没有进黑名单的」）：
+# 黑名单必须在抽样**之前**生效；否则黑名单条目白占 220 个名额，真正可用的
+# 新鲜出口被挤掉。这里用固定 random-source 让抽样可复现，并同时覆盖 entry
+# 键、裸出口键、过期条目和 EGRESS_BLACKLIST_ENABLED=0 的降级路径。
+grep -qF 'egress_bl_active_keys "$keys"' "$LIB"
+ck "R3173: 抽样前导出有效黑名单键" $?
+grep -qF 'egress_filter_blacklisted_relays "$keys" > "$tmp"' "$LIB"
+ck "R3173: 归一化池先过滤黑名单" $?
+grep -qF 'egress_sample_lines "$limit" < "$tmp"' "$LIB"
+ck "R3173: 抽样读取过滤后池子（非原始列表）" $?
+
+TD_R3173="$TD/r3173"
+mkdir -p "$TD_R3173/home/.config/opencode" "$TD_R3173/state"
+{
+  for i in $(seq 1 300); do printf '10.30.%s.%s:443#XX\n' "$((i / 256))" "$((i % 256))"; done
+} > "$TD_R3173/raw.txt"
+printf '0123456789%.0s' $(seq 1 1024) > "$TD_R3173/rand"
+r3173_run() {
+  local mode="$1" size="$2" out="$3"
+  : > "$out"
+  HOME="$TD_R3173/home" EGRESS_STATE_DIR="$TD_R3173/state" \
+    EGRESS_BLACKLIST="$TD_R3173/state/egress-blacklist.json" \
+    EGRESS_RELAY_SAMPLE_MODE="$mode" EGRESS_RELAY_SAMPLE_SIZE="$size" \
+    EGRESS_SHUFFLE_RANDOM_SOURCE="$TD_R3173/rand" \
+    bash -c '. "$1"; egress_bl_init; egress_bl_prune; egress_append_relay_candidates "$2" "$3"' \
+    _ "$LIB" "$TD_R3173/raw.txt" "$out"
+}
+r3173_bl() {
+  HOME="$TD_R3173/home" EGRESS_STATE_DIR="$TD_R3173/state" \
+    EGRESS_BLACKLIST="$TD_R3173/state/egress-blacklist.json" \
+    bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"
+}
+r3173_bl egress_bl_init
+# 1..20 只进 entry 键；21 进 entry 键并带出 22 这个裸出口键（R3154 出口级）。
+for i in $(seq 1 20); do r3173_bl egress_bl_add "relay:10.30.0.$i:443" "" "unstable-egress" 3600; done
+r3173_bl egress_bl_add "relay:10.30.0.21:443" "10.30.0.22" "quota" 3600
+for i in $(seq 1 22); do printf '10.30.0.%s:443\n' "$i"; done > "$TD_R3173/bad.txt"
+[ "$(wc -l < "$TD_R3173/bad.txt")" -eq 22 ]
+ck "R3173: 测试夹具黑名单条目就绪" $?
+
+r3173_run full-random 220 "$TD_R3173/sample.tsv"
+[ "$(wc -l < "$TD_R3173/sample.tsv")" -eq 220 ]
+ck "R3173: 随机 220 抽样数量仍为 220（黑名单不占名额）" $?
+[ "$(cut -f2 "$TD_R3173/sample.tsv" | sort -u | wc -l)" -eq 220 ]
+ck "R3173: 抽样无重复" $?
+if cut -f2 "$TD_R3173/sample.tsv" | grep -qFxf "$TD_R3173/bad.txt"; then
+  ck "R3173: 随机 220 不含黑名单条目（entry + 裸出口键）" 1
+else
+  ck "R3173: 随机 220 不含黑名单条目（entry + 裸出口键）" 0
+fi
+[ -z "$(comm -23 <(cut -f2 "$TD_R3173/sample.tsv" | sort) <(sed 's/#.*//' "$TD_R3173/raw.txt" | sort))" ]
+ck "R3173: 抽样仍全部来自上游全池" $?
+
+r3173_run head 5 "$TD_R3173/head.tsv"
+[ "$(cut -f2 "$TD_R3173/head.tsv")" = "$(printf '10.30.0.23:443\n10.30.0.24:443\n10.30.0.25:443\n10.30.0.26:443\n10.30.0.27:443')" ]
+ck "R3173: mode=head 同样跳过黑名单条目" $?
+
+# 过期条目和关闭黑名单时必须保留旧行为，不能把候选池误删空。
+r3173_bl egress_bl_add "relay:10.30.0.60:443" "10.30.0.60" "quota" -10
+r3173_run full-random 0 "$TD_R3173/all.tsv"
+if grep -qxF '10.30.0.60:443' <(cut -f2 "$TD_R3173/all.tsv"); then
+  ck "R3173: 过期黑名单条目不误删" 0
+else
+  ck "R3173: 过期黑名单条目不误删" 1
+fi
+( export EGRESS_BLACKLIST_ENABLED=0; r3173_run full-random 0 "$TD_R3173/disabled.tsv" )
+if cut -f2 "$TD_R3173/disabled.tsv" | grep -qFxf "$TD_R3173/bad.txt"; then
+  ck "R3173: EGRESS_BLACKLIST_ENABLED=0 保留旧行为（诊断）" 0
+else
+  ck "R3173: EGRESS_BLACKLIST_ENABLED=0 保留旧行为（诊断）" 1
+fi
+
 # 3) R2897: the shell must use the SAME priority as the bridge's
 #    effectiveRelaySource(): menu preference > repo variable > default.
 #    A mismatch here would make the TG command look like it worked while the

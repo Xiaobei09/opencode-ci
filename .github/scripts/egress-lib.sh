@@ -197,24 +197,31 @@ egress_sample_lines() {
 # R3163: limit defaults to EGRESS_RELAY_SAMPLE_SIZE (220). Mode defaults to
 # full-random (uniform sample from the full normalized pool); mode=head keeps
 # the old curated-head behavior for diagnosis. 0 = all entries.
+# R3173: the pool is filtered against the blacklist BEFORE sampling, so the
+# random 220 never spend slots on already-blacklisted relay entries.
 egress_append_relay_candidates() {
   local raw="$1" out="$2" limit="${3:-${EGRESS_RELAY_SAMPLE_SIZE:-220}}"
   local mode="${EGRESS_RELAY_SAMPLE_MODE:-full-random}"
+  local keys tmp
   case "$limit" in ''|*[!0-9]*) limit=220 ;; esac
   case "$mode" in head|full-random) ;; *) mode=full-random ;; esac
+  keys=$(mktemp) || return 1
+  tmp=$(mktemp) || { rm -f "$keys"; return 1; }
+  egress_bl_active_keys "$keys"
+  egress_normalize_hostport "$raw" | egress_filter_blacklisted_relays "$keys" > "$tmp"
   if [ "$mode" = "head" ]; then
     if [ "$limit" -gt 0 ]; then
-      egress_normalize_hostport "$raw" | head -n "$limit" \
+      head -n "$limit" "$tmp" \
         | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
     else
-      egress_normalize_hostport "$raw" \
-        | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
+      while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done < "$tmp" >> "$out"
     fi
-    return 0
+  else
+    # full-random: sample uniformly from the entire non-blacklisted pool.
+    egress_sample_lines "$limit" < "$tmp" \
+      | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
   fi
-  # full-random: sample uniformly from the entire normalized pool.
-  egress_normalize_hostport "$raw" | egress_sample_lines "$limit" \
-    | while IFS= read -r hp; do printf 'relay\t%s\tproxy-list\n' "$hp"; done >> "$out"
+  rm -f "$keys" "$tmp"
 }
 
 # R3149 (operator: "修改出口候选队列为乱序"): shuffle the candidate queue so
@@ -362,6 +369,47 @@ egress_bl_has() {
   now=$(egress_now)
   jq -e --arg k "$key" --argjson now "$now" \
     '(.entries[$k].until // 0) > $now' "$EGRESS_BLACKLIST" >/dev/null 2>&1
+}
+
+# R3173（运营者：「从上游获取出口proxyip时，随机选择的220出口应该选择没有进黑名单的」）：
+# 一次性导出当前仍有效的黑名单键（每行一个），供上游 220 抽样**之前**过滤。
+# 不能在抽样之后才靠 select-proxy.sh 的 egress_bl_has 跳过：那样黑名单条目会
+# 白占 220 个名额，池子里真正可用的新鲜出口反而被挤掉。jq 缺失/文件损坏时
+# 退回空集合（不误删候选），与 egress_bl_has 的 fail-open 语义一致。
+egress_bl_active_keys() {
+  local out="$1"
+  : > "$out"
+  [ "$EGRESS_BLACKLIST_ENABLED" = "1" ] || return 0
+  [ -s "$EGRESS_BLACKLIST" ] || return 0
+  if ! jq -r --argjson now "$(egress_now)" \
+       '.entries | to_entries[] | select((.value.until // 0) > $now) | .key' \
+       "$EGRESS_BLACKLIST" > "$out" 2>/dev/null; then
+    : > "$out"
+  fi
+}
+
+# egress_filter_blacklisted_relays <keys-file>
+# 从 stdin 读 host:port，丢弃两类黑名单行：
+#   1. entry 键 relay:<host:port> —— 该候选自身失败过；
+#   2. 裸 IP 键 —— R3154 的出口级黑名单（quota/429/403 等）；proxyip 上游
+#      列表给的就是代理出口 IP:PORT，已进黑名单的出口不该占 220 抽样名额。
+# 轮换型 relay 的真实出口仍要预检后才能确认，提交前由
+# select-proxy.sh / egress-rotate.sh 的 egress_bl_has_egress 再拦一次（R3154）。
+# 本过滤只负责「随机抽的 220 条本身不带黑名单条目」。
+egress_filter_blacklisted_relays() {
+  local keys="$1"
+  if [ ! -s "$keys" ]; then
+    cat
+    return 0
+  fi
+  awk 'NR == FNR { bl[$0] = 1; next }
+       {
+         host = $0
+         sub(/:.*/, "", host)
+         if ("relay:" $0 in bl) next
+         if (host in bl) next
+         print
+       }' "$keys" -
 }
 
 # egress_bl_egress_key <observed-egress-ip>
