@@ -42,6 +42,7 @@ run_py "python: R2969/R3087 env-sync probe/apply contract" snapshot.tests.test_e
 run_py "python: SQLite install/recovery + archive diagnostics" snapshot.tests.test_pack
 run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index
+run_py "python: R3183 工作区别名符号链接恢复" snapshot.tests.test_target_aliases
 # R2985（D6）：run_py 只跑模块；删空测试类后 `Ran 0 tests` 仍返回 0。行为测试
 # 本体必须和生产字面量一起钉住，否则「门禁自保护」只锁了一半。
 ck "R2985 R2959/R2960 行为测试类与方法仍在（门禁自保护）" \

@@ -299,6 +299,16 @@ worktree while it was packed; the package itself was checksum-verified, so the
 default policy warns, keeps the restored tree and refreshes the index. Set
 `SNAPSHOT_STRICT_TARGET_FP=1` to make this a hard failure.
 
+Targets live under `TARGETS_DIR`. Projects opened from another work path (for
+example `$HOME/work/Car`) are not covered by `$HOME/work` and would disappear
+with the rest of the work directory. Keep such a project inside `TARGETS_DIR`
+and record the original path in `workspace-snapshots/aliases.json`
+(`{"version":1,"links":[{"target":"Car","link":"Car"}]}`). Records carry that
+file, and after target restore the alias pass recreates the relative symlink
+`$HOME/work/Car -> targets/Car`. Missing targets, absolute/escaping links and
+infrastructure paths (`targets`, `sessions`, `opencode-ci`, `_*`) are ignored;
+an existing real directory is never replaced.
+
 If every target candidate fails, the fresh git baseline is kept and a warning is
 emitted. `CI_RECOVERY=1` deliberately skips target restore and clears
 `TARGETS_DIR` for a clean repair run.

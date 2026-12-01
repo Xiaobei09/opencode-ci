@@ -43,6 +43,7 @@ from .util import (
     env_flag,
     git,
     log,
+    read_json,
     remove_tree,
     require_space,
     sha256_file,
@@ -726,6 +727,91 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
             warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
 
 
+ALIASES_NAME = "aliases.json"
+
+
+def _target_alias_links(cfg: Config) -> list[dict[str, str]]:
+    """R3183：读取工作区别名表（随 records 快照保存）。
+
+    历史目标目录是 `TARGETS_DIR/<name>`；运营者/会话习惯把新项目放在
+    `$HOME/work/<name>`（例如 Car）。只把项目搬进 TARGETS_DIR 还不够——恢复后
+    原路径会消失，下一次 `cd $HOME/work/Car` 直接失败。别名表把「目标名 →
+    工作根下的相对链接」持久化，restore 在目标工作区落盘后重建符号链接。
+    """
+    data = read_json(cfg.sessions_dir / "workspace-snapshots" / ALIASES_NAME)
+    if not isinstance(data, dict):
+        return []
+    links = data.get("links")
+    if not isinstance(links, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in links:
+        if not isinstance(item, dict):
+            warn(f"ignoring malformed target alias entry {item!r}")
+            continue
+        target = item.get("target")
+        link = item.get("link")
+        if not isinstance(target, str) or not isinstance(link, str):
+            warn(f"ignoring malformed target alias entry {item!r}")
+            continue
+        out.append({"target": target, "link": link})
+    return out
+
+
+def _apply_target_aliases(cfg: Config) -> None:
+    """R3183：为已恢复的目标工作区重建 `$HOME/work/<alias>` 符号链接。"""
+    links = _target_alias_links(cfg)
+    if not links:
+        return
+    root = cfg.targets_dir.parent
+    created = 0
+    for item in links:
+        target = item["target"]
+        rel = item["link"]
+        if not SAFE_DIR_RE.fullmatch(target):
+            warn(f"target alias {rel!r}: unsafe target name {target!r}")
+            continue
+        link_path = Path(rel)
+        if link_path.is_absolute() or any(part in ("", ".", "..") for part in link_path.parts):
+            warn(f"target alias {rel!r}: link must be a relative path below {root}")
+            continue
+        # Refuse to touch the snapshot infrastructure itself.  A typo in the
+        # alias table must never turn `targets`, `sessions` or the CI checkout
+        # into a symlink.
+        first = link_path.parts[0]
+        if first in ("targets", "sessions", "opencode-ci") or first.startswith("_"):
+            warn(f"target alias {rel!r}: refusing to replace infrastructure path")
+            continue
+        target_dir = cfg.targets_dir / target
+        if target_dir.is_symlink() or not target_dir.is_dir():
+            warn(f"target alias {rel!r}: target {target!r} is not a restored workspace")
+            continue
+        dst = root / link_path
+        if dst.is_symlink():
+            try:
+                current = Path(os.readlink(dst))
+            except OSError:
+                current = Path("")
+            if not current.is_absolute():
+                current = (dst.parent / current).resolve()
+            want = target_dir.resolve()
+            if current == want:
+                continue
+            warn(f"target alias {rel!r}: points elsewhere ({current}); leaving it unchanged")
+            continue
+        if dst.exists():
+            warn(f"target alias {rel!r}: path already exists and is not a symlink; leaving it unchanged")
+            continue
+        try:
+            ensure_dir(dst.parent)
+            dst.symlink_to(os.path.relpath(target_dir, dst.parent), target_is_directory=True)
+            created += 1
+        except OSError as exc:
+            warn(f"target alias {rel!r}: could not create symlink: {exc}")
+    if created:
+        log(f"target aliases: restored {created} symlink(s)")
+
+
 def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
     entries = _safe_index(index)
     backup = cfg.targets_dir / f".snapshot-backup-{int(time.time())}-{os.getpid()}"
@@ -780,6 +866,7 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
             f"targets applied: {len(available)}/{len(entries)} workspace(s), "
             f"{'strict ' if strict else ''}fingerprints checked"
         )
+        _apply_target_aliases(cfg)
     except BaseException:
         _rollback_moves(moves)
         remove_tree(backup)
@@ -952,6 +1039,7 @@ def restore_targets(cfg: Config) -> bool:
                 # finish without touching TARGETS_DIR.
                 rec_moves, rec_backup = _apply_records(cfg, stage.records)
                 remove_tree(rec_backup)
+                _apply_target_aliases(cfg)
                 log(f"records applied from {candidate.label} (no target workspaces)")
                 return True
             # Apply records first (the index), then workspaces transactionally.
