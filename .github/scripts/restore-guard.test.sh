@@ -43,6 +43,21 @@ run_py "python: SQLite install/recovery + archive diagnostics" snapshot.tests.te
 run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index
 run_py "python: R3183 工作区别名符号链接恢复" snapshot.tests.test_target_aliases
+run_py "python: R3184 工作根新仓库自动收养" snapshot.tests.test_workdir_adoption
+# R3184（D6）：`$HOME/work` 被 env 快照排除，新建仓库不自动迁入 TARGETS_DIR 就会
+# 在下一轮恢复后消失。收养、别名合并、索引/refresh 接线、回滚与文档必须一起钉住。
+ck "R3184 工作根新仓库自动收养/别名/索引接线仍在" \
+  "$(grep -Fq 'def adopt_work_targets(cfg: Config) -> list[str]:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'SNAPSHOT_ADOPT_WORK_TARGETS' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'if adopt_work_targets(cfg):' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'return index_targets(cfg)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'cfg.sessions_dir.resolve()' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_adopts_new_repo_and_records_alias' "$HERE/snapshot/tests/test_workdir_adoption.py" \
+     && grep -Fq 'def test_adopted_alias_survives_capture_and_restore' "$HERE/snapshot/tests/test_workdir_adoption.py" \
+     && grep -Fq 'def test_skips_configured_sessions_and_workspace_paths' "$HERE/snapshot/tests/test_workdir_adoption.py" \
+     && grep -Fq 'def test_symlink_failure_rolls_the_move_back' "$HERE/snapshot/tests/test_workdir_adoption.py" \
+     && grep -Fq 'SNAPSHOT_ADOPT_WORK_TARGETS' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R2985（D6）：run_py 只跑模块；删空测试类后 `Ran 0 tests` 仍返回 0。行为测试
 # 本体必须和生产字面量一起钉住，否则「门禁自保护」只锁了一半。
 ck "R2985 R2959/R2960 行为测试类与方法仍在（门禁自保护）" \

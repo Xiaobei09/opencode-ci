@@ -301,13 +301,20 @@ default policy warns, keeps the restored tree and refreshes the index. Set
 
 Targets live under `TARGETS_DIR`. Projects opened from another work path (for
 example `$HOME/work/Car`) are not covered by `$HOME/work` and would disappear
-with the rest of the work directory. Keep such a project inside `TARGETS_DIR`
-and record the original path in `workspace-snapshots/aliases.json`
+with the rest of the work directory. At run end the save step therefore adopts
+direct child git repositories of `TARGETS_DIR.parent`: a real directory whose
+`.git` is a real directory is moved into `TARGETS_DIR`, the original path is
+replaced with a relative symlink, and the pair is appended to
+`workspace-snapshots/aliases.json`
 (`{"version":1,"links":[{"target":"Car","link":"Car"}]}`). Records carry that
 file, and after target restore the alias pass recreates the relative symlink
-`$HOME/work/Car -> targets/Car`. Missing targets, absolute/escaping links and
-infrastructure paths (`targets`, `sessions`, `opencode-ci`, `_*`) are ignored;
-an existing real directory is never replaced.
+`$HOME/work/Car -> targets/Car`. Symlinks, linked worktrees/submodules (`.git`
+file), plain directories, infrastructure paths (`targets`, `sessions`,
+`opencode-ci`, `_*`) and name collisions with an existing target are left
+untouched; an existing real directory is never replaced. Set
+`SNAPSHOT_ADOPT_WORK_TARGETS=0` to disable adoption and keep the alias table
+manual. Missing targets, absolute/escaping links and infrastructure paths are
+ignored by restore.
 
 If every target candidate fails, the fresh git baseline is kept and a warning is
 emitted. `CI_RECOVERY=1` deliberately skips target restore and clears

@@ -22,9 +22,11 @@ result never depends on scheduling.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
+import shutil
 import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,10 +38,12 @@ from .util import (
     SnapshotError,
     atomic_write_json,
     ensure_dir,
+    env_flag,
     git,
     git_text,
     log,
     read_json,
+    remove_tree,
     warn,
 )
 
@@ -314,8 +318,187 @@ def save_index(cfg: Config, index: dict[str, Any]) -> None:
     atomic_write_json(path, index)
 
 
+# R3184（D6）：`$HOME/work` 是运营者新建项目的默认位置，但环境快照明确排除
+# `./work`，只有 `TARGETS_DIR` 里的工作区会被记录。新一轮若在 `$HOME/work/<name>`
+# 建了 git 仓库，下一轮恢复就会整目录消失。保存时把这类直接子目录自动迁入
+# `TARGETS_DIR`，原路径改成相对符号链接并写入同一份别名表（restore 会重建）。
+ALIASES_NAME = "aliases.json"
+_ALIAS_INFRA_NAMES = frozenset({"targets", "sessions", "opencode-ci"})
+
+
+def _aliases_path(cfg: Config) -> Path:
+    return cfg.sessions_dir / "workspace-snapshots" / ALIASES_NAME
+
+
+def _load_alias_links(cfg: Config) -> list[dict[str, str]] | None:
+    """Return the durable alias table, or None when it exists but is unusable.
+
+    R3184：自动收养要追加别名，但绝不能把运营者手写的坏表覆盖成只剩新条目。
+    文件不存在 → 空表；存在但结构不对 → 警告并返回 None，调用方跳过写入
+    （目标仍会留在 TARGETS_DIR，数据不丢，只是本轮不新增别名）。
+    """
+    path = _aliases_path(cfg)
+    if not path.exists():
+        return []
+    data = read_json(path)
+    links = data.get("links") if isinstance(data, dict) else None
+    if not isinstance(links, list):
+        warn(f"workspace alias table is invalid; not modifying it ({path})")
+        return None
+    out: list[dict[str, str]] = []
+    for item in links:
+        if not isinstance(item, dict):
+            warn(f"ignoring malformed target alias entry {item!r}")
+            continue
+        target = item.get("target")
+        link = item.get("link")
+        if not isinstance(target, str) or not isinstance(link, str):
+            warn(f"ignoring malformed target alias entry {item!r}")
+            continue
+        out.append({"target": target, "link": link})
+    return out
+
+
+def _record_alias(cfg: Config, target: str, link: str) -> None:
+    links = _load_alias_links(cfg)
+    if links is None:
+        return
+    if any(item["target"] == target and item["link"] == link for item in links):
+        return
+    links.append({"target": target, "link": link})
+    atomic_write_json(_aliases_path(cfg), {"version": 1, "links": links})
+
+
+def _move_work_tree(src: Path, dst: Path) -> None:
+    """Move a workspace, falling back to copy+remove across filesystems."""
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    try:
+        shutil.move(str(src), str(dst))
+    except BaseException:
+        # A failed cross-device copy can leave half a tree at dst; remove it so
+        # the original stays the only complete copy and a later retry can run.
+        if dst.exists() and not dst.is_symlink():
+            remove_tree(dst)
+        raise
+
+
+def adopt_work_targets(cfg: Config) -> list[str]:
+    """R3184：把工作根下新建的 git 仓库自动纳入目标快照。
+
+    Scans direct children of ``TARGETS_DIR.parent`` (normally ``$HOME/work``).
+    A real directory whose ``.git`` is a real directory is moved into
+    ``TARGETS_DIR`` atomically, the original path is replaced with a relative
+    symlink, and ``{target, link}`` is appended to ``aliases.json`` so the
+    restore pass recreates the link after the next round.
+
+    Deliberately skipped: symlinks (an existing alias), linked worktrees and
+    submodules (``.git`` file), plain directories, infrastructure names and
+    name collisions with an existing target.  ``SNAPSHOT_ADOPT_WORK_TARGETS=0``
+    is the kill switch.
+    """
+    if not env_flag("SNAPSHOT_ADOPT_WORK_TARGETS", True):
+        return []
+    root = cfg.targets_dir.parent
+    # Never scan the filesystem root: a misconfigured TARGETS_DIR=/targets
+    # would otherwise make every top-level directory a candidate.
+    if not root.is_dir() or root.anchor == str(root):
+        return []
+    try:
+        children = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        warn(f"cannot scan {root} for new target workspaces: {exc}")
+        return []
+
+    # Names alone are not enough: SESSIONS_DIR and GITHUB_WORKSPACE are
+    # configurable and may live directly under the work root under another
+    # name.  Never move the live session repository, the CI checkout (or its
+    # parent) into TARGETS_DIR.
+    try:
+        infra_paths = [
+            cfg.targets_dir.resolve(),
+            cfg.sessions_dir.resolve(),
+            cfg.workspace.resolve(),
+        ]
+    except OSError as exc:
+        warn(f"cannot resolve snapshot infrastructure paths: {exc}")
+        return []
+
+    def _is_infra(path: Path) -> bool:
+        try:
+            real = path.resolve()
+        except OSError:
+            return True
+        return any(real == infra or real in infra.parents for infra in infra_paths)
+
+    ensure_dir(cfg.targets_dir)
+    adopted: list[str] = []
+    for child in children:
+        name = child.name
+        if name in _ALIAS_INFRA_NAMES or name.startswith(("_", ".")):
+            continue
+        if not SAFE_DIR_RE.fullmatch(name):
+            continue
+        try:
+            if child.is_symlink() or not child.is_dir():
+                continue
+        except OSError:
+            continue
+        if _is_infra(child):
+            continue
+        try:
+            git_dir = child / ".git"
+            # A `.git` file belongs to a linked worktree or submodule; moving
+            # the checkout would break the parent repository's worktrees
+            # metadata and cannot be represented by a simple symlink.  Bare
+            # repositories and plain directories have no `.git` directory.
+            if git_dir.is_symlink() or not git_dir.is_dir():
+                continue
+        except OSError:
+            continue
+
+        dst = cfg.targets_dir / name
+        if dst.exists() or dst.is_symlink():
+            warn(f"cannot adopt {child}: target path {dst} already exists")
+            continue
+        try:
+            _move_work_tree(child, dst)
+        except OSError as exc:
+            warn(f"cannot adopt {child}: {exc}")
+            continue
+
+        try:
+            child.symlink_to(os.path.relpath(dst, root), target_is_directory=True)
+        except OSError as exc:
+            # Do not leave the user's original path missing.  Put the repo back
+            # before giving up; if even that fails, say where the data is.
+            try:
+                _move_work_tree(dst, child)
+            except OSError as rollback_exc:
+                warn(
+                    f"adopted {child} but could not create the alias symlink "
+                    f"({exc}); workspace is preserved at {dst} "
+                    f"(rollback failed: {rollback_exc})"
+                )
+            else:
+                warn(f"cannot adopt {child}: cannot create alias symlink: {exc}")
+            continue
+
+        _record_alias(cfg, name, name)
+        adopted.append(name)
+        log(f"adopted {child} -> {dst} (alias {name})")
+    return adopted
+
+
 def index_targets(cfg: Config) -> dict[str, Any]:
     """Refresh every existing target's entry and write the index atomically."""
+    # R3184：先收养 `$HOME/work` 下新建的仓库，再扫描 TARGETS_DIR；否则本轮
+    # save-workspace 看不到它们，下一轮恢复后原路径和项目一起消失。
+    adopt_work_targets(cfg)
     ensure_dir(cfg.sessions_dir / "workspace-snapshots")
     ensure_dir(cfg.targets_dir)
     index = load_index(cfg)
@@ -436,6 +619,11 @@ def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
     `_rebuild_slim()` 按旧 commit 重建 .git，恢复后 fp 被静默改回旧 HEAD。
     检测到任一重建元数据漂移就回退到 index_targets()，与 restore 同源。
     """
+    # R3184：run-end 的第一次 save-workspace 可能被跳过（workflow 后台启动
+    # 失败会改走 snapshot 内的同步路径），pre-pack refresh 必须自己收养新仓库，
+    # 否则新目标只被移动、没有 index 条目，捕获时仍会漏掉。已收养则整表重建。
+    if adopt_work_targets(cfg):
+        return index_targets(cfg)
     index = load_index(cfg)
     snapshots = index.get("snapshots") or []
     if not snapshots:
