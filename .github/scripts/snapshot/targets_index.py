@@ -390,6 +390,7 @@ def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:
         # A bundled current branch, stash or ref without a bundle is broken.
         needs_bundle = bool(
             info.get("stashes")
+            or info.get("bundle_shallow")
             or str(info.get("current_source") or "") == "bundle"
             or any(
                 isinstance(item, dict) and str(item.get("source") or "") == "bundle"
@@ -796,6 +797,7 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             "bundle_sha256": "",
             "bundle_bytes": 0,
             "bundle_prereqs": [],
+            "bundle_shallow": [],
             "current_source": "",
             "refs": [],
             "stashes": [],
@@ -817,6 +819,7 @@ def index_targets(cfg: Config) -> dict[str, Any]:
                 "bundle_sha256",
                 "bundle_bytes",
                 "bundle_prereqs",
+                "bundle_shallow",
             ):
                 entry[key] = top_plan[key]
             entry["nested_seen"] = _nested_keys(nested_candidate)

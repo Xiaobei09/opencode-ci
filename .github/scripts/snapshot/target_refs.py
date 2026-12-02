@@ -191,6 +191,51 @@ def _boundary(repo_dir: Path, revs: list[str]) -> list[str] | None:
     return sorted(set(out))
 
 
+def _git_path(repo_dir: Path, name: str) -> Path | None:
+    proc = git(repo_dir, "rev-parse", "--git-path", name, timeout=15)
+    if proc.returncode != 0:
+        return None
+    rel = _text(proc).strip()
+    if not rel:
+        return None
+    path = Path(rel)
+    return path if path.is_absolute() else repo_dir / path
+
+
+def _shallow_commits(repo_dir: Path, revs: list[str]) -> list[str] | None:
+    """Shallow boundary commits reachable from ``revs`` (R3229).
+
+    ``git bundle create`` in a shallow clone writes commits whose parent is
+    absent from the pack.  A normal destination traverses that parent during
+    ``git fetch`` and aborts with "did not send all necessary objects" even
+    though ``git bundle verify`` calls the bundle complete.  Record the
+    boundary commits so restore can fetch them (depth=1) and mark them in
+    ``.git/shallow`` before unbundling, reproducing the source's shallow state.
+    """
+    shallow_path = _git_path(repo_dir, "shallow")
+    if shallow_path is None:
+        return None
+    try:
+        shallow = {
+            line.strip()
+            for line in shallow_path.read_text(encoding="utf-8").splitlines()
+            if _is_sha(line.strip())
+        }
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if not shallow:
+        return []
+    proc = git(repo_dir, "rev-list", *revs, timeout=120)
+    if proc.returncode != 0:
+        return None
+    reachable = {
+        line.strip() for line in _text(proc).splitlines() if _is_sha(line.strip())
+    }
+    return sorted(reachable & shallow)
+
+
 def _create_bundle(
     repo_dir: Path,
     bundle_dir: Path,
@@ -317,11 +362,17 @@ def plan_refs(
         "bundle_sha256": "",
         "bundle_bytes": 0,
         "bundle_prereqs": [],
+        "bundle_shallow": [],
     }
     if bundle_revs:
         created = _create_bundle(repo_dir, bundle_dir, label, bundle_revs)
         if created is None:
             return None
+        shallow = _shallow_commits(repo_dir, bundle_revs)
+        if shallow is None:
+            warn(f"cannot compute shallow boundaries for {repo_dir.name} local-ref bundle")
+            return None
+        created["bundle_shallow"] = shallow
         bundle.update(created)
 
     return {
@@ -348,6 +399,35 @@ def _has_commit(repo_dir: Path, commit: str) -> bool:
         return False
     proc = git(repo_dir, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
     return proc.returncode == 0
+
+
+def _mark_shallow(repo_dir: Path, commits: list[str]) -> None:
+    """Record shallow boundaries before unbundling (R3229).
+
+    A depth=1 fetch already writes its commit to ``.git/shallow``, but a
+    boundary that was present for another reason still needs the mark;
+    otherwise ``git fetch <bundle>`` traverses its missing parents.
+    """
+    path = _git_path(repo_dir, "shallow")
+    if path is None:
+        raise SnapshotError("slim restore: cannot locate .git/shallow")
+    try:
+        existing = {
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+    except FileNotFoundError:
+        existing = set()
+    except OSError as exc:
+        raise SnapshotError(f"slim restore: cannot read .git/shallow: {exc}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(sorted(existing | set(commits))) + "\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        raise SnapshotError(f"slim restore: cannot write .git/shallow: {exc}")
 
 
 def _fetch_shas(repo_dir: Path, shas: list[str]) -> None:
@@ -468,18 +548,33 @@ def restore_refs(
         if not _is_sha(sha):
             raise SnapshotError(f"slim restore: invalid bundle prerequisite {sha!r}")
 
+    shallow = [str(raw or "") for raw in info.get("bundle_shallow") or []]
+    for sha in shallow:
+        if not _is_sha(sha):
+            raise SnapshotError(f"slim restore: invalid bundle shallow boundary {sha!r}")
+    if shallow and not bundle_rel:
+        raise SnapshotError("slim restore: shallow boundaries recorded without a bundle")
+
     missing: list[str] = []
     for item in refs:
         if str(item.get("source") or "") == "origin":
             sha = str(item.get("commit") or "")
             if not _has_commit(repo_dir, sha):
                 missing.append(sha)
-    for sha in prereqs:
+    for sha in (*prereqs, *shallow):
         if not _has_commit(repo_dir, sha):
             missing.append(sha)
     missing = list(dict.fromkeys(missing))
     if missing:
         _fetch_shas(repo_dir, missing)
+
+    if shallow:
+        _mark_shallow(repo_dir, shallow)
+        for sha in shallow:
+            if not _has_commit(repo_dir, sha):
+                raise SnapshotError(
+                    f"slim restore: shallow boundary is missing: {sha[:12]}"
+                )
 
     if bundle_rel:
         bundle = resolve_bundle(bundle_root, bundle_rel)

@@ -298,6 +298,9 @@ def _entry_carry_key(entry: dict) -> str:
             "refs_digest": str(entry.get("refs_digest") or ""),
             "bundle": str(entry.get("bundle") or ""),
             "bundle_sha256": str(entry.get("bundle_sha256") or ""),
+            # R3229（D6）：shallow 边界决定 bundle 能否被正常 fetch；旧索引
+            # 没有该字段，carry 时不能把修复前的包当成等价物。
+            "bundle_shallow": [str(x) for x in entry.get("bundle_shallow") or []],
             "current_source": str(entry.get("current_source") or ""),
             "nested_seen": nested_seen,
             "nested": nested,
