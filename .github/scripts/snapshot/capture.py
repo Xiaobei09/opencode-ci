@@ -51,6 +51,12 @@ HOME_EXCLUDES: tuple[str, ...] = (
     "./.rustup",
     "./.dotnet",
     "./.opencode/.v2lib-live",
+    # R3196: per-run repo notification archives (~460 MB on 2026-12-02) are
+    # derived from git; nothing reads them after a restore, and the card only
+    # shows the status JSON.  Exclude them from the release env so a full
+    # capture does not tar/upload an incompressible copy every round.  Keep this
+    # in sync with env-sync.sh/env-backup.sh (the drift test enforces it).
+    "./.config/opencode/repo-bundles",
     "./go/pkg/mod",
     "./go/pkg/sumdb",
     "*/cleanip_probe/profiles/*/Default/Cache",

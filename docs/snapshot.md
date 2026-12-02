@@ -170,16 +170,24 @@ is measured at ~60-90s versus ~226s for the branch clone.
 `opencode/config/scripts/env-sync.sh`; a drift test fails the offline suite if
 they diverge. It excludes caches, toolchains, secrets (`~/.ssh`, `~/.config/gh`,
 `~/.gitconfig`, `~/.git-credentials`), `work/`, the OpenCode binary, logs,
-service state/locks and the database.
+service state/locks, the database and the local repo-bundle archives.
 
-Before the env-sync push and before this tar, `snapshotctl snapshot` prunes
-`~/.config/opencode/repo-bundles` to the newest archive per repository label
-(`SNAPSHOT_REPO_BUNDLE_KEEP`, default 1; 0 disables).  These files are per-run
-notification archives, not environment state: on 2026-12-02 one round left 57
-files / 1.06 GiB, which inflated the env-sync branch tip to 2.93 GiB and made a
-fallback restore clone for ~4-5 minutes.  The newest archive is kept because
-`repo-bundle-status.json` still references it; older ones are deleted before
-either save path copies the directory.
+`snapshotctl snapshot` also prunes `~/.config/opencode/repo-bundles` to the
+newest archive per repository label (`SNAPSHOT_REPO_BUNDLE_KEEP`, default 1; 0
+disables). These files are per-run notification archives, not environment
+state: on 2026-12-02 one round left 57 files / 1.06 GiB, which inflated the
+env-sync branch tip to 2.93 GiB and made a fallback restore clone for ~4-5
+minutes. R3196 additionally excludes the whole directory from both save paths
+(`env-sync.sh` rsync and the release `env` tar): the archives are regenerated
+from git on demand, the bridge card reads only `repo-bundle-status.json` (the
+`archive` field is informational and written only for bundles built in the same
+invocation), and a live directory of ~460 MB was otherwise re-tarred and
+re-uploaded in every `always` capture. Because rsync `--delete` protects
+excluded destinations, `env-sync.sh` also removes any pre-exclude copy from the
+payload explicitly, so the archive cannot stay on the branch forever. The newest
+archive is still kept in the live home directory so a running round can inspect
+it; older ones are deleted to bound disk use, and a restore regenerates one from
+git if needed.
 
 `env_db` is produced with the SQLite backup API (not a live file copy), then
 compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`
