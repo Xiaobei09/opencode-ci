@@ -578,6 +578,48 @@ class SlimModeGitStateTest(unittest.TestCase):
         )
         self.assertEqual(git_text(restored, "status", "--short"), "")
 
+    def test_nested_bundled_current_with_stash_survives_restore(self) -> None:
+        """R3229（D6）：嵌套仓当前分支和用户 stash 同时由 bundle 重建。"""
+        nested_origin = self.root / "nested-stash-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(nested_origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(nested_origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        nested = self.repo / "nested-stash"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        git(nested, "checkout", "-q", "-b", "main")
+        (nested / "base.txt").write_text("base\n", encoding="utf-8")
+        git(nested, "add", "base.txt")
+        git(nested, "commit", "-q", "-m", "base")
+        git(nested, "remote", "add", "origin", str(nested_origin))
+        git(nested, "push", "-q", "-u", "origin", "main")
+        (nested / "ahead.txt").write_text("ahead\n", encoding="utf-8")
+        git(nested, "add", "ahead.txt")
+        git(nested, "commit", "-q", "-m", "local ahead")
+        nested_commit = git_text(nested, "rev-parse", "HEAD")
+        (nested / "stashed.txt").write_text("stashed\n", encoding="utf-8")
+        git(nested, "add", "stashed.txt")
+        git(nested, "stash", "push", "-q", "-m", "keep-nested")
+        stash_sha = git_text(nested, "rev-parse", "refs/stash")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        nested_entry = entry["nested"][0]
+        self.assertEqual(nested_entry["current_source"], "bundle")
+        self.assertEqual(len(nested_entry["stashes"]), 1)
+        self.assertEqual(nested_entry["stashes"][0]["commit"], stash_sha)
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo" / "nested-stash"
+        self.assertEqual(git_text(restored, "rev-parse", "HEAD"), nested_commit)
+        self.assertEqual(git_text(restored, "rev-parse", "refs/stash"), stash_sha)
+        self.assertEqual(git_text(restored, "status", "--short"), "")
+        self.assertEqual(
+            git_text(restored, "stash", "list", "--format=%gs"),
+            "On main: keep-nested",
+        )
+
     def test_missing_bundle_fails_closed(self) -> None:
         """R3229（D6）：bundle 缺失时必须报错，不能静默丢本地分支。"""
         self._local_branch_with_commit()

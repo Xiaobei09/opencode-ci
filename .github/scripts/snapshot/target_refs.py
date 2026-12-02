@@ -162,7 +162,7 @@ def state_digest(state: dict[str, Any]) -> str:
 def _bundle_label(name: str, nested_dir: str = "") -> str:
     if not nested_dir:
         return name
-    digest = hashlib.sha1(nested_dir.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    digest = hashlib.sha256(nested_dir.encode("utf-8", "surrogateescape")).hexdigest()[:12]
     return f"{name}__nested-{digest}"
 
 
