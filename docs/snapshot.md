@@ -124,6 +124,17 @@ abort the whole restore. The next valid generation is tried.
 2. Check required tools (`gh`, `git`, `tar`, `split`).
 3. Check free space for the build directory.
 4. Checkpoint the live SQLite WAL when possible (`wal_checkpoint(TRUNCATE)`).
+5. Stop leftover `opencode` / `opencode-pty` processes (R3226). The run-end
+   snapshot assumes the bridge has exited. A finished step can leave the
+   daemon running; its interval env-sync would add a branch commit after the
+   run-end push (making the freshly packed release look stale to the next
+   restore) and its writes during capture would mix two moments of `$HOME`.
+   The post-OpenCode phase calls this first, before rollover-claim recovery and
+   request writing, so nothing can consume a request written for the successor;
+   the snapshot preflight repeats it as a no-op. A push already in flight is
+   allowed to finish and release the env-sync lock; if its child died with the
+   daemon, the orphaned lock is removed so the run-end push is not rejected with
+   `rc=75`. A normal round has nothing to stop.
 
 A missing tool or insufficient disk space fails immediately, before a large
 upload or restore begins.
@@ -310,7 +321,9 @@ Candidates are sorted by content age. Within a tie the primary tag stays first.
   repository baseline is used instead, except that a branch integrity failure
   (corrupt DB/checksum) still fails closed.
 * **Release is at least as new as the branch** → skip the expensive branch
-  clone and restore the release.
+  clone and restore the release. The R3226 preflight stops leftover OpenCode
+  processes before the run-end push, so the packed release is normally the last
+  word and this path is not left to chance.
 * **Branch missing** → release fallback is allowed. If the newest release env is
   older than `SNAPSHOT_ENV_MAX_AGE_HOURS` (default 24h), the restore fails
   closed instead of booting an environment the bridge would overwrite.

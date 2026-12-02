@@ -31,6 +31,15 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # would make a failed push look durable, so remove it before doing any work.
 rm -f "${RUNNER_TEMP:-/tmp}/snapshot-env.durable" 2>/dev/null || true
 
+# R3226: the OpenCode step can return while its bridge daemon is still alive.
+# Its interval env-sync would push another branch commit after our run-end push,
+# and the release packed below would then be stale for the next restore. Stop
+# leftovers first; on a normal round this is a no-op. GITHUB_ACTIONS gates the
+# process scan so a local snapshot never kills a developer's OpenCode.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  bash "$HERE/stop-stale-bridges.sh" || true
+fi
+
 python3 "$HERE/snapshotctl.py" snapshot "$@"
 rc=$?
 if [ "$rc" != 0 ]; then

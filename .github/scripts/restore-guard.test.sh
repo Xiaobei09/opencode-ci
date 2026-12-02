@@ -244,6 +244,16 @@ ck "R3225 流式恢复：页 rename 落盘、校验后才喂给 tar" \
      && grep -Fq 'part_ready(part)' "$HERE/snapshot/pack.py" \
      && grep -Fq '_stage_section(' "$HERE/snapshot/restore.py" \
      && echo 1 || echo 0)"
+# R3226（D9）：run-end snapshot 假定 bridge 已退出，但 Run OpenCode 结束（或取消/
+# 超时）后 opencode/opencode-pty 仍可能存活。它的 interval env-sync 可能在
+# run-end push 之后再推一版，导致 release 相对分支变旧，下一轮被迫 clone；打包
+# 期间继续写 $HOME 还会让快照不自洽。
+ck "R3226 快照前停止残留 OpenCode，run-end push 后不再有 interval push" \
+  "$(grep -Fq 'stop-stale-bridges.sh' "$HERE/snapshot-environment.sh" \
+     && grep -Fq 'GITHUB_ACTIONS' "$HERE/snapshot-environment.sh" \
+     && grep -Fq 'names=(opencode opencode-pty)' "$HERE/stop-stale-bridges.sh" \
+     && grep -Fq 'pgrep -x' "$HERE/stop-stale-bridges.sh" \
+     && echo 1 || echo 0)"
 ck "restore failure annotation names task/rc/elapsed/last line" \
   "$(grep -Fq 'failed rc=$rc after ${elapsed}s${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
 
@@ -353,7 +363,8 @@ ck "readers ignore manifests without every referenced object" \
   "$(grep -Fq 'def valid_manifests' "$HERE/snapshot/store.py" && echo 1 || echo 0)"
 
 for s in restore-workspace.sh restore-env.sh restore-targets.sh save-workspace-snapshots.sh \
-         snapshot-environment.sh restore-env-bootstrap.sh fetch-asset.sh restore-guard.test.sh; do
+         snapshot-environment.sh restore-env-bootstrap.sh fetch-asset.sh stop-stale-bridges.sh \
+         restore-guard.test.sh; do
   ck "bash -n $s" "$(bash -n "$HERE/$s" >/dev/null 2>&1 && echo 1 || echo 0)"
 done
 
