@@ -741,6 +741,41 @@ class SlimModeGitStateTest(unittest.TestCase):
             "worktree",
         )
 
+    def test_dangling_gitfile_does_not_force_full_mode(self) -> None:
+        """R3229（D6）：指向已消失 gitdir 的 .git 文件没有可丢的元数据。
+
+        proxyip 里残留七个 worktree 指针，其父仓 ``.git/worktrees`` 已被
+        prune。它们不能把整份 ``.git`` 钉进全量包；指针本身按普通文件随
+        工作树归档，恢复后保持原样。
+        """
+        stale = self.repo / "pcb-r9999"
+        stale.mkdir()
+        (stale / "keep.txt").write_text("keep\n", encoding="utf-8")
+        pointer = "gitdir: /nonexistent/worktrees/pcb-r9999\n"
+        (stale / ".git").write_text(pointer, encoding="utf-8")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar-slim",
+            "失效 worktree 指针不携带 .git 元数据，不应强制全量",
+        )
+        self.assertEqual(entry["nested"], [])
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertTrue((restored / ".git").is_dir(), "顶层 .git 应重建为目录")
+        self.assertEqual(
+            (restored / "pcb-r9999" / ".git").read_text(encoding="utf-8"),
+            pointer,
+            "失效指针必须原样保留，不能静默删除",
+        )
+        self.assertEqual(
+            (restored / "pcb-r9999" / "keep.txt").read_text(encoding="utf-8"),
+            "keep\n",
+        )
+        self.assertEqual(git_text(restored, "status", "--short"), "?? pcb-r9999/")
+
     def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore(self) -> None:
         """R3159（D6）：slim 只从记录的 origin 取对象，upstream 可达不算数。"""
         upstream = self.root / "upstream.git"

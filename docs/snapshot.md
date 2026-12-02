@@ -250,16 +250,16 @@ packing so a file appended during env-sync is represented by the archive.
 
 * `dirtar-slim` — the current branch is reachable from `origin` (top level) or
   can be reconstructed from a bundle (nested), there is no staged/unmerged/
-  linked-worktree state, and every other local ref is either fetchable by SHA
-  (`refs/heads/*` reachable from `origin`) or packable into a bundle. `.git` is
-  omitted; restore fetches the current commit and rebuilds the extra refs and
-  stashes from the records-carried bundle. Nested repositories are planned one
-  by one: one that cannot be rebuilt keeps its `.git` inside the target tar
-  while the parent still stays slim.
+  live-linked-worktree state, and every other local ref is either fetchable by
+  SHA (`refs/heads/*` reachable from `origin`) or packable into a bundle.
+  `.git` is omitted; restore fetches the current commit and rebuilds the extra
+  refs and stashes from the records-carried bundle. Nested repositories are
+  planned one by one: one that cannot be rebuilt keeps its `.git` inside the
+  target tar while the parent still stays slim.
 * `dirtar` — the current branch is not reachable, the repository has a tag,
   note, detached HEAD or other unknown ref namespace, or it holds staged/
-  unmerged state or a linked worktree; the full `.git` is archived so history
-  that cannot be fetched again is preserved.
+  unmerged state or a live linked worktree; the full `.git` is archived so
+  history that cannot be fetched again is preserved.
 
 R3229 之前，任何本地分支/tag/stash 都会把目标钉在全量模式，proxyip 与 PCB
 的 `.git` 各约 844MB/860MB（其中 `.probe/pcb-data` 的嵌套 `.git` 约 542MB），
@@ -275,17 +275,23 @@ R3229 之前，任何本地分支/tag/stash 都会把目标钉在全量模式，
 索引清理，避免上一代的 bundle 被下一代误用。
 
 2026-12-02 用线上四个目标实测：上一代 targets 段为 2,290,644,681 B
-（8 个 256MiB 分片 + 尾片）；R3229 计划后实际 `tar.zst` 为 206,649,515 B
-（197.1 MiB，4.6s），bundle 一起打进的 records 段为 49,474,134 B
-（47.2 MiB，未清理内部 stash 的上界）。同一批 bundle 在全新空仓库里用
-真实 origin 恢复通过：proxyip 的本地分支/5 个 stash、PCB 的 2 个本地分支/
-6 个 stash，以及 `.probe/pcb-data`（519MB `.git`，25MB bundle）和 `pcb`
-（8.8MB `.git`，6.8MB bundle）的当前分支都逐 SHA 一致。targets+bundles
-从约 2.29GB 降到约 244MB（内部 stash 清理后更低），低于 300MB 目标。
+（8 个 256MiB 分片 + 尾片）。清理内部快照 stash 后按真实索引重跑，Car
+因 tag 保持 `dirtar`，PCB/proxyip/mihomo-js 均为 `dirtar-slim`；实际
+`tar.zst` 为 194,496,906 B（185.5 MiB，1 个分片，4.1s），四个仓库的
+bundle 合计 39,901,706 B（38.1 MiB）。未清理内部 stash 时对应值为
+targets 206,649,515 B、bundle 上界 49,474,134 B。同一批 bundle 在全新空
+仓库里用真实 origin 恢复通过：proxyip 的本地分支、PCB 的 2 个本地分支
+（当时 6 个 stash 中 5 个是内部快照 stash，清理后只剩 1 个用户 stash，
+由回归测试覆盖），以及 `.probe/pcb-data`（519MB `.git`，25MB bundle）
+和 `pcb`（8.8MB `.git`，6.8MB bundle）的当前分支都逐 SHA 一致。
+targets+bundles 从约 2.29GB 降到约 234MB（约 224MiB），低于 300MB 目标。
 
 tag、note 和未知 ref 命名空间没有重建契约，仍回退全量；不认识的 ref
 静默丢弃比多打一份 `.git` 更危险。staged blob、未合并索引和 linked
 worktree 的 `worktrees` 元数据也无法由 ref/bundle 重建，同样回退全量。
+只有 gitdir 仍然存在的 `.git` 指针才算 linked worktree；proxyip 里残留
+七个指向已 prune 的 `.git/worktrees/<name>` 的旧指针，没有可恢复的仓库
+元数据，按普通文件随工作树归档，不再把整份 `.git` 钉进全量包。
 
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部

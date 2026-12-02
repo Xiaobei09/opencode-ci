@@ -258,20 +258,50 @@ def index_digest(repo_dir: Path) -> str:
     return hashlib.sha256(proc.stdout or b"").hexdigest()
 
 
+def _live_gitfile_dir(path: Path) -> Path | None:
+    """Return the gitdir a ``.git`` file points at, or ``None`` when dangling.
+
+    Only a resolvable pointer proves repository metadata exists elsewhere.
+    A stale pointer (its ``.git/worktrees/<name>`` was pruned) has no state
+    left to lose: the worktree content and the pointer file itself still
+    travel inside the slim archive.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    first = lines[0] if lines else ""
+    if not first.startswith("gitdir:"):
+        return None
+    raw = first[len("gitdir:") :].strip()
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = path.parent / target
+    return target if target.exists() else None
+
+
 def _has_linked_worktree(repo_dir: Path) -> bool:
-    """True when a linked worktree or submodule checkout lives below root.
+    """True when a live linked worktree or submodule checkout lives below root.
 
     A linked worktree's ``.git`` is a file pointing at the parent repository's
     ``.git/worktrees/<name>``.  ``dirtar-slim`` drops that metadata and leaves
     the worktree unusable after restore.  Nested submodule checkouts have the
     same ``.git`` file shape; the root ``.gitmodules`` check already forces
     those to full mode, while a nested repo's own ``.gitmodules`` may not.
+
+    R3229（D6）：只有 gitdir 仍然存在的指针才算。proxyip 里残留七个指向
+    已 prune 的 ``.git/worktrees/<name>`` 的旧指针；它们不携带任何可恢复
+    状态，却曾把整个 800MB ``.git`` 钉进全量包。失效指针按普通文件随
+    工作树归档，恢复后保持原样。
     """
     for dirpath, dirnames, filenames in os.walk(repo_dir):
         rel = Path(dirpath).relative_to(repo_dir)
         dirnames[:] = [d for d in dirnames if d != ".git"]
         if rel.parts and ".git" in filenames:
-            return True
+            if _live_gitfile_dir(Path(dirpath) / ".git") is not None:
+                return True
     return False
 
 
