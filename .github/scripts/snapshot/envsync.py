@@ -306,7 +306,8 @@ def apply(cfg: Config, branch: Path, info: BranchInfo) -> BranchInfo:
         except FileNotFoundError:
             pass
     # `.part*` covers raw chunks (chunks) and per-chunk zstd (chunks-zstd).
-    for chunk in db_path.parent.glob("opencode.db.[0-9][0-9].part*"):
+    # R3206: indices are not fixed at two digits (5-digit/1MiB chunks).
+    for chunk in db_path.parent.glob("opencode.db.[0-9]*.part*"):
         try:
             chunk.unlink()
         except OSError:

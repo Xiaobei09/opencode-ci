@@ -210,12 +210,17 @@ so restore can verify the decompressed file independently of the archive
 checksum.
 
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
-env-sync branch may use `chunks-zstd`: each 32 MiB chunk is an independent zstd
-frame (`opencode.db.NN.part.zst`). A 1.1 GB database touches ~14 chunks per
-tick; raw chunks re-upload ~450 MB while per-chunk zstd re-uploads ~98 MB and
-shrinks the branch tree from ~1.7 GB to ~0.9 GB. The writer only emits this
-format when the run's checked-out `pack.py` knows how to read it, so a run
-dispatched before the reader change keeps writing raw `chunks`.
+env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
+R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few
+hundred SQLite pages, but each touched 32 MiB chunk was re-uploaded whole
+(measured 82–120 MB/tick). The same page set in 1 MiB chunks compresses to
+6–9 MB; the branch tree grows from ~247 MB to ~279 MB. A 1.1 GB DB needs 1101
+chunks, so indices are zero-padded to five digits (`opencode.db.NNNNN.part.zst`).
+`pack.reconstruct_db` parses indices numerically (the legacy two-digit/32 MiB
+branches still restore) and fails closed on a gap. The writer only emits either
+multi-digit form when the run's checked-out `pack.py` carries the
+`env-sync-chunks-multidigit` marker, so a run dispatched before the reader
+change keeps writing two-digit/32 MiB or raw `chunks`.
 
 If the live DB is missing or the backup fails, the env section is not published
 as a restart source. The build keeps targets/records usable and the previous env

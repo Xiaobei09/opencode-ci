@@ -174,7 +174,7 @@ class EnvSyncTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT x FROM fresh_messages").fetchone()[0], "from-branch")
         finally:
             conn.close()
-        self.assertFalse(list(live.parent.glob("opencode.db.[0-9][0-9].part")))
+        self.assertFalse(list(live.parent.glob("opencode.db.[0-9]*.part")))
 
     def test_zstd_chunked_db_is_reconstructed_and_verified(self) -> None:
         """R3202: per-chunk zstd frames concatenate back to the exact DB."""
@@ -210,7 +210,45 @@ class EnvSyncTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT x FROM fresh_messages").fetchone()[0], "from-branch")
         finally:
             conn.close()
-        self.assertFalse(list(live.parent.glob("opencode.db.[0-9][0-9].part*")))
+        self.assertFalse(list(live.parent.glob("opencode.db.[0-9]*.part*")))
+
+    def test_multidigit_zstd_chunks_are_reconstructed_and_removed(self) -> None:
+        """R3206: 5-digit/1MiB chunk names restore and never leak into $HOME."""
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        branch = self._branch()
+        payload_db = branch / "payload/.local/share/opencode/opencode.db"
+        raw = payload_db.read_bytes()
+        payload_db.unlink()
+        count = 12
+        size = max(1, (len(raw) + count - 1) // count)
+        written = 0
+        for index in range(count):
+            block = raw[index * size : (index + 1) * size]
+            if not block:
+                break
+            chunk = payload_db.with_name(f"opencode.db.{index:05d}.part.zst")
+            proc = subprocess.run(
+                ["zstd", "-3", "-q", "-c"],
+                input=block,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            chunk.write_bytes(proc.stdout)
+            written += 1
+        self.assertGreater(written, 1)
+        manifest = json.loads((branch / "env-sync.json").read_text())
+        manifest["db_format"] = "chunks-zstd"
+        manifest["db_bytes"] = len(raw)
+        (branch / "env-sync.json").write_text(json.dumps(manifest) + "\n")
+
+        apply(self.cfg, branch, BranchInfo(available=True, commit="f" * 40))
+        live = self.home / ".local/share/opencode/opencode.db"
+        self.assertEqual(live.read_bytes(), raw)
+        # The representation must not survive into the restored $HOME.
+        self.assertFalse(list(live.parent.glob("opencode.db.[0-9]*.part*")))
 
     def test_chunks_zstd_without_chunks_fails_closed(self) -> None:
         branch = self._branch()

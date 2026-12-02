@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -506,6 +507,46 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
         _remove_sqlite_family(incoming)
 
 
+_CHUNK_RE = re.compile(r"^opencode\.db\.(\d+)\.part$")
+_ZCHUNK_RE = re.compile(r"^opencode\.db\.(\d+)\.part\.zst$")
+
+
+def _numbered_db_chunks(db: Path, *, compressed: bool) -> list[Path]:
+    """Return env-sync DB chunks in index order.
+
+    Capability marker for opencode/config/scripts/env-sync.sh:
+    env-sync-chunks-multidigit
+
+    R3206: the writer pads the index to five digits so a 1.1GB DB can use
+    ~1MiB chunks (1101 files) without hitting the old two-digit ceiling.  The
+    legacy two-digit/32MiB representation must keep restoring, so the index is
+    parsed numerically instead of assuming a fixed-width glob.  A gap means a
+    torn representation; fail closed rather than silently truncating the DB.
+    """
+    pattern = _ZCHUNK_RE if compressed else _CHUNK_RE
+    found: list[tuple[int, Path]] = []
+    seen: set[int] = set()
+    for path in db.parent.iterdir():
+        match = pattern.match(path.name)
+        if not match or not path.is_file():
+            continue
+        index = int(match.group(1))
+        if index in seen:
+            raise SnapshotError(
+                f"duplicate env-sync db chunk index {index}: {path.name}"
+            )
+        seen.add(index)
+        found.append((index, path))
+    found.sort(key=lambda item: item[0])
+    for expected, (index, path) in enumerate(found):
+        if index != expected:
+            raise SnapshotError(
+                "env-sync db chunk sequence has a gap: "
+                f"expected {expected}, found {index} ({path.name})"
+            )
+    return [path for _, path in found]
+
+
 def reconstruct_db(
     payload_root: Path,
     *,
@@ -518,8 +559,6 @@ def reconstruct_db(
     db = payload_root / ".local/share/opencode/opencode.db"
     zst = db.with_name(db.name + ".zst")
     gz = db.with_name(db.name + ".gz")
-    chunks = sorted(db.parent.glob("opencode.db.[0-9][0-9].part"))
-    zchunks = sorted(db.parent.glob("opencode.db.[0-9][0-9].part.zst"))
     ensure_dir(dest.parent)
     tmp = dest.with_name(dest.name + ".tmp")
     try:
@@ -537,6 +576,7 @@ def reconstruct_db(
             # keeps git's file-level delta boundary while cutting the same
             # changed set to ~98MB; concatenating the frames reproduces the
             # exact database bytes.
+            zchunks = _numbered_db_chunks(db, compressed=True)
             if not zchunks:
                 raise SnapshotError(
                     "env-sync db_format=chunks-zstd but no compressed chunks exist"
@@ -545,6 +585,7 @@ def reconstruct_db(
                 for chunk in zchunks:
                     decompress_append(chunk, out)
         elif fmt == "chunks":
+            chunks = _numbered_db_chunks(db, compressed=False)
             if not chunks:
                 raise SnapshotError("env-sync db_format=chunks but no chunks exist")
             with open(tmp, "wb") as out:

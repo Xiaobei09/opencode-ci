@@ -44,6 +44,17 @@ run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index
 run_py "python: R3183 工作区别名符号链接恢复" snapshot.tests.test_target_aliases
 run_py "python: R3184 工作根新仓库自动收养" snapshot.tests.test_workdir_adoption
+# R3206（D6）：32MiB 块把 4KiB 页变化放大成整块重推。1MiB/5 位块名要求读侧
+# 按数字解析（旧 2 位兼容），缺口 fail-closed，且块表示不得漏进恢复后的 $HOME。
+ck "R3206 多位数 env-sync 块恢复本体/夹具仍在" \
+  "$(grep -Fq 'env-sync-chunks-multidigit' "$HERE/snapshot/pack.py" \
+     && grep -Fq 'def _numbered_db_chunks(db: Path, *, compressed: bool) -> list[Path]:' "$HERE/snapshot/pack.py" \
+     && grep -Fq 'env-sync db chunk sequence has a gap' "$HERE/snapshot/pack.py" \
+     && grep -Fq 'opencode.db.[0-9]*.part*' "$HERE/snapshot/envsync.py" \
+     && grep -Fq 'class ReconstructDbChunksTest(unittest.TestCase):' "$HERE/snapshot/tests/test_pack.py" \
+     && grep -Fq 'def test_chunk_index_gap_fails_closed' "$HERE/snapshot/tests/test_pack.py" \
+     && grep -Fq 'def test_multidigit_zstd_chunks_are_reconstructed_and_removed' "$HERE/snapshot/tests/test_envsync.py" \
+     && echo 1 || echo 0)"
 # R3184（D6）：`$HOME/work` 被 env 快照排除，新建仓库不自动迁入 TARGETS_DIR 就会
 # 在下一轮恢复后消失。收养、别名合并、索引/refresh 接线、回滚与文档必须一起钉住。
 ck "R3184 工作根新仓库自动收养/别名/索引接线仍在" \

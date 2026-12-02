@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +32,7 @@ from snapshot.pack import (  # noqa: E402
     _install_journal,
     extract_tar,
     install_sqlite_file,
+    reconstruct_db,
     recover_sqlite_install,
 )
 from snapshot.util import SnapshotError, remove_tree, sha256_file  # noqa: E402
@@ -300,6 +303,77 @@ class SqliteInstallTest(unittest.TestCase):
             remove_tree("..")
         with self.assertRaises(SnapshotError):
             remove_tree("")
+
+
+class ReconstructDbChunksTest(unittest.TestCase):
+    """R3206: chunk indices are numeric, not a fixed two-digit width.
+
+    A 1.1GB DB split into ~1MiB chunks needs four-digit indices (and the writer
+    uses five).  The legacy 32MiB/two-digit representation must keep restoring,
+    and a gap must fail closed instead of silently assembling a short DB.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="snap-chunks-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        self.payload = self.tmp / "payload"
+        self.db = self.payload / ".local/share/opencode/opencode.db"
+        _db(self.db, "messages", "from-chunks", padding=20000)
+        self.raw = self.db.read_bytes()
+        self.db.unlink()
+
+    def _write(self, name: str, data: bytes, *, zstd: bool) -> None:
+        if zstd:
+            proc = subprocess.run(
+                ["zstd", "-3", "-q", "-c"],
+                input=data,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = proc.stdout
+        (self.db.parent / name).write_bytes(data)
+
+    def _split(self, count: int) -> list[bytes]:
+        size = max(1, (len(self.raw) + count - 1) // count)
+        return [
+            self.raw[index * size : (index + 1) * size]
+            for index in range(count)
+            if self.raw[index * size : (index + 1) * size]
+        ]
+
+    def test_five_digit_chunk_names_reconstruct(self) -> None:
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        blocks = self._split(12)
+        for index, block in enumerate(blocks):
+            self._write(f"opencode.db.{index:05d}.part.zst", block, zstd=True)
+        dest = self.tmp / "out.db"
+        reconstruct_db(
+            self.payload,
+            fmt="chunks-zstd",
+            expected_bytes=len(self.raw),
+            dest=dest,
+        )
+        self.assertEqual(dest.read_bytes(), self.raw)
+        self.assertEqual(_value(dest, "messages"), "from-chunks" + "x" * 20000)
+
+    def test_unpadded_indices_are_sorted_numerically(self) -> None:
+        blocks = self._split(12)
+        for index, block in enumerate(blocks):
+            self._write(f"opencode.db.{index}.part", block, zstd=False)
+        dest = self.tmp / "out.db"
+        reconstruct_db(self.payload, fmt="chunks", expected_bytes=len(self.raw), dest=dest)
+        self.assertEqual(dest.read_bytes(), self.raw)
+
+    def test_chunk_index_gap_fails_closed(self) -> None:
+        blocks = self._split(4)
+        self._write("opencode.db.00000.part", blocks[0], zstd=False)
+        self._write("opencode.db.00002.part", blocks[2], zstd=False)
+        with self.assertRaises(SnapshotError) as caught:
+            reconstruct_db(self.payload, fmt="chunks", dest=self.tmp / "out.db")
+        self.assertIn("gap", str(caught.exception))
 
 
 class ArchiveErrorTest(unittest.TestCase):
