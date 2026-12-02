@@ -93,7 +93,7 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
       [ -n "$got" ] || got=0
       echo "[fetch-asset] $name: progress $((got / 1048576))/$((size / 1048576)) MiB"
     done
-  ) &
+  ) 2>/dev/null &
   prog_pid=$!
   # R3220: kill the monitor's current `sleep` before the monitor itself.  A
   # child that outlives the subshell is reparented and keeps the inherited
@@ -127,8 +127,8 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
     # output must never be visible under the final name.
     tmp="$OUT/.$name.tmp.$$"
     if cat "$parts"/part-* > "$tmp" 2>/dev/null \
-       && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" = "$size" ]; then
-      mv -f "$tmp" "$OUT/$name"
+       && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" = "$size" ] \
+       && mv -f "$tmp" "$OUT/$name"; then
       echo "[fetch-asset] $name: $size bytes via $nchunks parallel range(s) in $(( $(date +%s) - t0 ))s" >&2
       rm -rf "$parts"
       return 0
@@ -167,8 +167,8 @@ while IFS=$'\t' read -r name id size; do
     mkdir -p "$single"
     if timeout --signal=TERM --kill-after=15 "$st" \
          gh release download "$TAG" --repo "$REPO" --pattern "$name" --dir "$single" --clobber >/dev/null 2>&1 \
-       && [ -f "$single/$name" ]; then
-      mv -f "$single/$name" "$OUT/$name"
+       && [ -f "$single/$name" ] \
+       && mv -f "$single/$name" "$OUT/$name"; then
       rm -rf "$single"
       echo "[fetch-asset] $name: single-stream download ok ($size bytes) in $(( $(date +%s) - T0 ))s total" >&2
     else
