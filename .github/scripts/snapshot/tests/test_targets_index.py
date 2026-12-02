@@ -632,6 +632,17 @@ class SlimModeGitStateTest(unittest.TestCase):
 
         self._capture_and_restore(index, expect_error=True)
 
+    def test_tampered_bundle_during_restore_fails_closed(self) -> None:
+        """R3229（D6）：恢复时 bundle 校验不符必须报错，不能静默丢本地分支。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
+        self.assertTrue(bundle.is_file())
+        bundle.write_bytes(bundle.read_bytes() + b"tamper")
+
+        self._capture_and_restore(index, expect_error=True)
+
     def test_missing_target_keeps_its_bundle(self) -> None:
         """R3229（D6）：目标临时缺失时索引保留旧条目，bundle 不能被清理。"""
         self._local_branch_with_commit()
