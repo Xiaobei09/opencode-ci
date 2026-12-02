@@ -283,7 +283,10 @@ aborts when no env and no targets were captured at all.
 
 ### 3.6 Publish
 
-1. Upload every packed object in batches (`SNAPSHOT_UPLOAD_JOBS`, default 4).
+1. Upload every packed object with up to `SNAPSHOT_UPLOAD_JOBS` concurrent
+   `gh release upload` processes (default 4). `gh` transfers the files of one
+   invocation sequentially, so each process carries exactly one object;
+   measured 1/2/4/8 workers = 13.3/7.8/5.8/5.6s per GiB (R3228).
 2. Verify remote sizes for the uploaded objects and for every carried object
    named by the manifest.
 3. Upload the manifest last.
@@ -571,7 +574,7 @@ chosen source. This preserves `/addbots` tokens when a release fallback is used.
 | `SNAPSHOT_ENV_FULL_CAPTURE` | `auto` | `auto` / `always` / `never` |
 | `SNAPSHOT_ENV_PACK_INTERVAL_HOURS` | `12` | carry window for `auto` |
 | `SNAPSHOT_REPO_BUNDLE_KEEP` | `1` | newest `repo-bundles` archive(s) to keep per label; `0` disables pruning |
-| `SNAPSHOT_UPLOAD_JOBS` | `4` | parallel upload batch size |
+| `SNAPSHOT_UPLOAD_JOBS` | `4` | concurrent single-object `gh release upload` processes |
 | `SNAPSHOT_PRUNE_JOBS` | `4` | parallel delete batch size |
 | `SNAPSHOT_STRICT_TARGET_FP` | `0` | `1` makes a fingerprint mismatch fatal |
 | `SNAPSHOT_TARGET_STASH_GC` | `1` | `0` keeps reclaimed stash objects (no one-time `git gc`) |

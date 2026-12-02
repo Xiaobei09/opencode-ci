@@ -612,9 +612,28 @@ class ReleaseStore:
                 f"{human_bytes(sum(p.stat().st_size for p in to_upload))}"
             )
             jobs = max(1, min(8, int(os.environ.get("SNAPSHOT_UPLOAD_JOBS", "4"))))
-            batches = [to_upload[i : i + jobs] for i in range(0, len(to_upload), jobs)]
-            for batch in batches:
-                self._upload_batch(batch)
+            # R3228: `gh release upload` transfers files from one invocation
+            # sequentially.  Batching several objects per call therefore kept
+            # the upload on one connection; measured 1/2/4/8 worker processes
+            # = 13.3/7.8/5.8/5.6s per GiB.  One object per invocation, with
+            # `jobs` invocations in flight, is what parallelises the transfer.
+            failures: list[tuple[str, Exception]] = []
+            workers = min(jobs, len(to_upload))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(self._upload_batch, [path]): path for path in to_upload
+                }
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append((futures[future].name, exc))
+            if failures:
+                names = ", ".join(name for name, _ in failures[:4])
+                raise SnapshotError(
+                    f"upload failed for {len(failures)} object(s) ({names}): "
+                    f"{failures[0][1]}"
+                )
         self._verify_remote_sizes(assets)
         # The manifest may also reference carried objects that were not part of
         # this upload.  Re-check every referenced name before publishing the

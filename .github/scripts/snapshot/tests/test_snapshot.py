@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -821,6 +822,54 @@ class ReleaseStoreProbeTest(unittest.TestCase):
     def test_release_with_id_is_used(self) -> None:
         with mock.patch.object(store, "gh_json", return_value={"id": 123, "tag_name": "env"}):
             self.assertEqual(store.ReleaseStore(self._Cfg()).release_id(), 123)
+
+
+class UploadConcurrencyTest(unittest.TestCase):
+    """R3228: `gh release upload` serialises files inside one invocation."""
+
+    class _Cfg:
+        repo = "owner/repo"
+        tag = "env"
+
+    def test_objects_are_uploaded_one_per_process_in_parallel(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="upload-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        assets = []
+        for i in range(4):
+            path = tmp / f"g1.targets.{i:03d}.zst"
+            path.write_bytes(b"x" * 16)
+            assets.append(path)
+        manifest_path = tmp / "snapshot.1.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+
+        release = store.ReleaseStore(self._Cfg())
+        barrier = threading.Barrier(len(assets))
+        started: list[str] = []
+        lock = threading.Lock()
+
+        def upload(paths) -> None:
+            self.assertEqual(len(paths), 1, "each gh invocation must carry one object")
+            if paths[0] == manifest_path:
+                return
+            with lock:
+                started.append(paths[0].name)
+            # Four object uploads must be in flight at once.  A sequential
+            # batch loop never reaches four callers and fails on the timeout.
+            barrier.wait(timeout=5)
+
+        with (
+            mock.patch.dict(os.environ, {"SNAPSHOT_UPLOAD_JOBS": "4"}),
+            mock.patch.object(release, "ensure_release"),
+            mock.patch.object(release, "refresh"),
+            mock.patch.object(release, "assets", return_value={}),
+            mock.patch.object(release, "_verify_remote_sizes"),
+            mock.patch.object(release, "_verify_manifest_objects"),
+            mock.patch.object(release, "fetch_manifest"),
+            mock.patch.object(release, "_upload_batch", side_effect=upload),
+        ):
+            release.publish(mock.MagicMock(), manifest_path, assets)
+
+        self.assertEqual(len(started), len(assets), started)
 
 
 if __name__ == "__main__":

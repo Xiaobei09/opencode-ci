@@ -167,6 +167,18 @@ ck "R3227 内部 snapshot stash 清理不得误删用户 stash 或暂存 blob" \
      && grep -Fq 'def test_dirty_worktree_survives_without_snapshot_stash' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'R3227' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3228（D6）：`gh release upload` 单次调用内部串行传文件；按批调用只是把
+# 串行搬进一次 CLI。必须一对象一进程并发，manifest 仍然最后上传。
+# 实测 1/2/4/8 进程每个 GiB 13.3/7.8/5.8/5.6s。
+ck "R3228 对象上传必须一进程一对象并发，manifest 仍最后" \
+  "$(grep -Fq 'R3228' "$HERE/snapshot/store.py" \
+     && grep -Fq 'workers = min(jobs, len(to_upload))' "$HERE/snapshot/store.py" \
+     && grep -Fq 'pool.submit(self._upload_batch, [path]): path for path in to_upload' "$HERE/snapshot/store.py" \
+     && grep -Fq 'f"upload failed for {len(failures)} object(s)' "$HERE/snapshot/store.py" \
+     && grep -Fq 'class UploadConcurrencyTest(unittest.TestCase):' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'def test_objects_are_uploaded_one_per_process_in_parallel' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'R3228' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \
