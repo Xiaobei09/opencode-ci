@@ -17,7 +17,10 @@ import calendar
 import json
 import os
 import re
+import signal
+import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -25,7 +28,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .config import Config
-from .manifest import Manifest, Section, manifest_asset_name
+from .manifest import Manifest, Part, Section, manifest_asset_name
 from .util import (
     IntegrityError,
     SnapshotError,
@@ -48,6 +51,104 @@ class Asset:
     id: int
     size: int
     created_at: str = ""
+
+
+@dataclass
+class PendingFetch:
+    """A `fetch-asset.sh` process that is still writing section pages.
+
+    Streaming restore consumes each page as soon as it is complete, so the
+    archive extraction runs beside the download instead of after it.  The
+    process gets its own session: on failure the whole curl/xargs tree is
+    killed before a fallback download starts, otherwise orphans would keep
+    writing into the same directory.
+    """
+
+    section: Section
+    dest_dir: Path
+    proc: subprocess.Popen
+    reader: threading.Thread
+    recent: list[str]
+    deadline: float
+
+    def wait_part(self, part: Part) -> None:
+        """Block until ``part`` is published and verify it before tar reads it.
+
+        ``fetch-asset.sh`` publishes every page with rename(2), so the final
+        name only appears once the transfer is complete.  The size/SHA check
+        still guards against a stale or tampered page, and a dead downloader
+        is reported with its own output instead of making the feeder wait for
+        the full deadline.
+        """
+        path = self.dest_dir / part.name
+        while not path.is_file():
+            code = self.proc.poll()
+            if code is not None:
+                if code != 0:
+                    self.wait(0)  # raises with the fetch's exit code and tail
+                raise SnapshotError(
+                    f"fetch {self.section.label}: {part.name} missing "
+                    f"although fetch exited {code}"
+                )
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise SnapshotError(
+                    f"fetch {self.section.label}: timed out waiting for {part.name}"
+                )
+            time.sleep(min(0.25, left))
+        size = path.stat().st_size
+        if size != part.bytes:
+            raise IntegrityError(
+                f"{self.section.label}: {part.name} size {size} != {part.bytes}"
+            )
+        if sha256_file(path) != part.sha256:
+            raise IntegrityError(f"{self.section.label}: {part.name} sha256 mismatch")
+
+    def wait(self, timeout: float | None = None) -> None:
+        if timeout is None:
+            # All pages have been fed by the time the caller gets here, so the
+            # script only has its epilogue left; a short grace is enough even
+            # when the overall network deadline has already elapsed.
+            timeout = max(30.0, self.deadline - time.monotonic())
+        try:
+            rc = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.kill()
+            raise SnapshotError(
+                f"fetch {self.section.label} timed out after {timeout:.0f}s"
+            ) from None
+        self.reader.join(timeout=15)
+        if rc != 0:
+            tail = " | ".join(self.recent[-3:]) or "no output"
+            raise SnapshotError(f"fetch {self.section.label} failed rc={rc}: {tail}")
+        # Every page was verified while it was fed to tar; this only guards
+        # against a page disappearing or being truncated after the feed.
+        for part in self.section.parts:
+            path = self.dest_dir / part.name
+            size = path.stat().st_size if path.is_file() else -1
+            if size != part.bytes:
+                raise SnapshotError(
+                    f"fetch {self.section.label}: {part.name} size {size} != {part.bytes}"
+                )
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    self.proc.kill()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.reader.join(timeout=5)
 
 
 @dataclass
@@ -337,20 +438,79 @@ class ReleaseStore:
                     time.sleep(1.5 * attempt)
         raise SnapshotError(f"download {name} failed after 3 attempts: {last}")
 
-    def download_section(self, section: Section, dest_dir: Path) -> list[Path]:
-        ensure_dir(dest_dir)
+    def _section_fetch_plan(self, section: Section) -> tuple[dict[str, Part], str, int]:
         expected = {p.name: p for p in section.parts}
         if not expected:
             raise SnapshotError(f"section {section.label} has no objects")
         total = sum(p.bytes for p in section.parts)
-        ensure_dir(dest_dir)
-        require_space(dest_dir, total + (64 << 20), f"download {section.label}")
         # Object names are g<generation>.<section>.<NNN>.<suffix>.  Build the
         # glob from the part name instead of os.path.commonprefix, which could
         # stop in the middle of the index and accidentally match another
         # section (env vs env_db).
         first = section.parts[0].name
         pattern = first if len(expected) == 1 else first.rsplit(".", 2)[0] + ".*"
+        return expected, pattern, total
+
+    def start_fetch(self, section: Section, dest_dir: Path) -> PendingFetch | None:
+        """Start ``fetch-asset.sh`` without waiting for it.
+
+        Returns ``None`` when the script is absent so callers keep the plain
+        download path.  The caller feeds verified pages to tar while this runs.
+        """
+        if not self.cfg.fetch_asset.is_file():
+            return None
+        expected, pattern, total = self._section_fetch_plan(section)
+        ensure_dir(dest_dir)
+        require_space(dest_dir, total + (64 << 20), f"download {section.label}")
+        log(
+            f"fetch {section.label}: {len(expected)} object(s), {human_bytes(total)} "
+            f"(pattern={pattern}, streaming extract)"
+        )
+        proc = subprocess.Popen(
+            [
+                "bash",
+                str(self.cfg.fetch_asset),
+                self.cfg.repo,
+                self.tag,
+                pattern,
+                str(dest_dir),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        recent: list[str] = []
+
+        def pump() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    line = line.rstrip()
+                    if not line:
+                        continue
+                    print(line, flush=True)
+                    recent.append(line)
+                    del recent[:-40]
+            finally:
+                proc.stdout.close()
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        return PendingFetch(
+            section,
+            dest_dir,
+            proc,
+            reader,
+            recent,
+            time.monotonic() + self.cfg.network_deadline,
+        )
+
+    def download_section(self, section: Section, dest_dir: Path) -> list[Path]:
+        ensure_dir(dest_dir)
+        expected, pattern, total = self._section_fetch_plan(section)
+        require_space(dest_dir, total + (64 << 20), f"download {section.label}")
         log(
             f"fetch {section.label}: {len(expected)} object(s), {human_bytes(total)} "
             f"(pattern={pattern})"

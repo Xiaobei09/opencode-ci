@@ -20,7 +20,7 @@ from typing import Any, Sequence
 from .config import Config
 from .envsync import BranchInfo, apply as apply_branch, prepare as prepare_branch, probe as probe_branch
 from .envsync import seed_after_apply, token_overlay, token_overlay_api
-from .manifest import Manifest
+from .manifest import Manifest, Section
 from .pack import (
     Codec,
     decompress_file,
@@ -944,6 +944,52 @@ class TargetStage:
             remove_tree(root)
 
 
+def _stage_section(
+    store: ReleaseStore,
+    section: Section,
+    downloads: Path,
+    dest: Path,
+    label: str,
+) -> None:
+    """Download one archive section and extract it while the transfer runs.
+
+    ``fetch-asset.sh`` publishes each page with rename(2); ``extract_tar``'s
+    feeder waits for that page and checks size/SHA-256 before handing it to
+    tar.  The first page is therefore verified and extracted while the next
+    pages are still on the wire, instead of paying the download and the
+    extraction back to back (R3225).  Any failure resets the staging
+    directory and re-runs the plain download-then-extract path once, so a
+    torn page costs a retry instead of rejecting the generation.
+    """
+    pending = store.start_fetch(section, downloads)
+    if pending is None:
+        parts = store.download_section(section, downloads)
+        extract_tar(parts, dest, section.format, label=f"{label} extract")
+        return
+    by_name = {part.name: part for part in section.parts}
+    ordered = [downloads / part.name for part in section.parts]
+
+    def ready(path: Path) -> None:
+        pending.wait_part(by_name[path.name])
+
+    try:
+        extract_tar(
+            ordered,
+            dest,
+            section.format,
+            label=f"{label} extract",
+            part_ready=ready,
+        )
+        pending.wait()
+    except Exception as exc:  # noqa: BLE001 - one retry through the plain path
+        pending.kill()
+        warn(f"{label}: streaming fetch+extract failed ({exc}); retrying download then extract")
+        remove_tree(dest)
+        ensure_dir(dest)
+        parts = store.download_section(section, downloads)
+        extract_tar(parts, dest, section.format, label=f"{label} extract")
+
+
 def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
     assert candidate.manifest and candidate.store
     manifest = candidate.manifest
@@ -975,8 +1021,13 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
             "records extraction",
         )
         if manifest.records:
-            parts = candidate.store.download_section(manifest.records, downloads / "records")
-            extract_tar(parts, rec_root, manifest.records.format, label="records extract")
+            _stage_section(
+                candidate.store,
+                manifest.records,
+                downloads / "records",
+                rec_root,
+                "records",
+            )
         elif (cfg.sessions_dir / "workspace-snapshots/index.json").is_file():
             # A targets-only generation is unusual (save step always writes
             # records).  The live index is still a safe manifest of what the
@@ -987,8 +1038,13 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
                 rec_root / "workspace-snapshots/index.json",
             )
         if manifest.targets:
-            parts = candidate.store.download_section(manifest.targets, downloads / "targets")
-            extract_tar(parts, tgt_root, manifest.targets.format, label="targets extract")
+            _stage_section(
+                candidate.store,
+                manifest.targets,
+                downloads / "targets",
+                tgt_root,
+                "targets",
+            )
     except BaseException:
         remove_tree(rec_root)
         remove_tree(tgt_root)

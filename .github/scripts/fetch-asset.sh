@@ -50,6 +50,11 @@ AUTH_H="Authorization: Bearer $TOKEN"
 
 meta="$(timeout --kill-after=10 30 gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets[] | [.name, .id, .size] | @tsv' 2>/dev/null)" || exit 1
 [ -n "$meta" ] || exit 1
+# Tar must consume the pages in manifest order.  Sorting the listing by name
+# (g<gen>.<section>.<NNN>.*) makes page 000 arrive first, so a streaming
+# extractor can start while the later pages are still downloading instead of
+# waiting for whichever order the release API happened to return.
+meta="$(LC_ALL=C sort -t $'\t' -k1,1 <<< "$meta")"
 
 fetch_parallel() {  # name id size -> 0 ok / 1 failed
   local name="$1" id="$2" size="$3" chunk parts nchunks t0 left mt
@@ -117,12 +122,18 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
              exit "$rc"
            '; then
     stop_progress
-    if cat "$parts"/part-* > "$OUT/$name" 2>/dev/null \
-       && [ "$(stat -c%s "$OUT/$name" 2>/dev/null || echo 0)" = "$size" ]; then
+    # R3225: publish the completed page with rename(2).  Streaming restore
+    # waits for this exact name before feeding it to tar; a half-written
+    # output must never be visible under the final name.
+    tmp="$OUT/.$name.tmp.$$"
+    if cat "$parts"/part-* > "$tmp" 2>/dev/null \
+       && [ "$(stat -c%s "$tmp" 2>/dev/null || echo 0)" = "$size" ]; then
+      mv -f "$tmp" "$OUT/$name"
       echo "[fetch-asset] $name: $size bytes via $nchunks parallel range(s) in $(( $(date +%s) - t0 ))s" >&2
       rm -rf "$parts"
       return 0
     fi
+    rm -f "$tmp"
   fi
   stop_progress
   rm -rf "$parts" "$OUT/$name" 2>/dev/null
@@ -150,10 +161,18 @@ while IFS=$'\t' read -r name id size; do
     fi
     st="$SINGLE_TIMEOUT"; [ "$st" -gt "$left" ] && st="$left"
     echo "[fetch-asset] $name: single-stream fallback (${st}s cap)" >&2
+    # Keep the same atomic publish as the parallel path so a streaming reader
+    # never observes a partial fallback download under the final name.
+    single="$OUT/.single.$$"
+    mkdir -p "$single"
     if timeout --signal=TERM --kill-after=15 "$st" \
-         gh release download "$TAG" --repo "$REPO" --pattern "$name" --dir "$OUT" --clobber >/dev/null 2>&1; then
+         gh release download "$TAG" --repo "$REPO" --pattern "$name" --dir "$single" --clobber >/dev/null 2>&1 \
+       && [ -f "$single/$name" ]; then
+      mv -f "$single/$name" "$OUT/$name"
+      rm -rf "$single"
       echo "[fetch-asset] $name: single-stream download ok ($size bytes) in $(( $(date +%s) - T0 ))s total" >&2
     else
+      rm -rf "$single"
       echo "::warning::[fetch-asset] $name: single-stream download failed/timed out (${st}s cap)" >&2
       fail=1
     fi

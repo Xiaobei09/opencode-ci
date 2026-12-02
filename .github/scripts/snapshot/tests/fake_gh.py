@@ -122,10 +122,12 @@ def release_json(repo: str, tag: str, rid: int) -> dict:
 
 def cmd_api(args: list[str]) -> int:
     path = ""
-    for value in args:
+    jq = ""
+    for i, value in enumerate(args):
         if value.startswith("repos/"):
             path = value
-            break
+        elif value == "--jq" and i + 1 < len(args):
+            jq = args[i + 1]
     if not path:
         print("fake gh: unsupported api call", file=sys.stderr)
         return 1
@@ -139,6 +141,11 @@ def cmd_api(args: list[str]) -> int:
     if rest.startswith("releases/tags/"):
         tag = rest.split("/", 2)[2]
         rid = ensure_release(repo, tag)
+        if "--jq" in args and ".assets" in jq and "@tsv" in jq:
+            # fetch-asset.sh asks for the exact (name, id, size) table.
+            for asset in asset_items(repo, tag):
+                print(f"{asset['name']}\t{asset['id']}\t{asset['size']}")
+            return 0
         print(json.dumps(release_json(repo, tag, rid)))
         return 0
     if rest.startswith("releases/") and rest.endswith("/assets"):

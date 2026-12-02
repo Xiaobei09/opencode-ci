@@ -234,8 +234,17 @@ class SnapshotFlowTest(unittest.TestCase):
             conn.close()
         self.assertFalse(Path(str(db) + "-wal").exists())
 
+        # R3225: exercise the real fetch-asset handshake for the records and
+        # targets restore.  Without the script the restorer silently uses the
+        # exact-download fallback and the streaming path stays untested.
+        scripts = self.workspace / ".github/scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(SCRIPTS / "fetch-asset.sh", scripts / "fetch-asset.sh")
         proc = _run([sys.executable, CLI, "restore-targets"], cwd=self.tmp, env=restore_env, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        restore_out = proc.stdout + proc.stderr
+        self.assertIn("streaming extract", restore_out)
+        self.assertNotIn("retrying download then extract", restore_out)
         alpha = restored_targets / "alpha"
         beta = restored_targets / "beta"
         self.assertEqual((alpha / "untracked.txt").read_text(), "alpha untracked\n")

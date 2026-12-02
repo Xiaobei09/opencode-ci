@@ -342,7 +342,10 @@ Downloads use `fetch-asset.sh` (parallel bounded range requests, one progress
 line per 10s). The progress monitor wakes in short ticks and redirects its own
 `sleep`, so terminating it can never leave an orphan that holds the caller's
 stdout/stderr pipe (R3220: four fetches per restore used to add ~9s of EOF wait
-each even though the transfer itself took ~1s).
+each even though the transfer itself took ~1s). Every completed page is
+published with rename(2), and the asset listing is sorted by object name, so a
+streaming reader never sees a partial page under its final name and the page
+tar needs first is the first one downloaded (R3225).
 
 Candidate discovery is also kept off the per-generation path (R3223): the asset
 listing already names every manifest, so `valid_manifests` fetches them with one
@@ -367,6 +370,14 @@ If the branch and every release candidate fail:
   repository baseline, preserving the historical availability contract.
 
 ### 4.4 Records and targets
+
+Records and targets stream download and extraction together (R3225). Each
+page is verified (size and SHA-256) inside the tar feeder right after
+`fetch-asset.sh` publishes it, so large targets are extracted while the later
+pages are still on the wire instead of paying the transfer and the unpack back
+to back. If a page never arrives, fails verification, or the downloader dies,
+the stream is aborted with that diagnosis, the staging directory is reset, and
+the section is retried once through the plain download-then-extract path.
 
 Records are applied first: each of `workspace-snapshots`, `state`, `tasks`,
 `sessions`, `loop-state.md` is moved into place with a backup, then the target

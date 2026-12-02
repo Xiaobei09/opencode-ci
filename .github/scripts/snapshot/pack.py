@@ -14,7 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
 from .manifest import Part, Section, object_name
 from .util import (
@@ -667,6 +667,7 @@ def extract_tar(
     *,
     timeout: float = 900,
     label: str = "extract",
+    part_ready: Callable[[Path], None] | None = None,
 ) -> None:
     """Stream verified archive parts into tar without concatenating them on disk.
 
@@ -674,6 +675,11 @@ def extract_tar(
     deadline.  stderr goes to a temporary file: a pipe would deadlock as soon as
     tar emits more diagnostics than the pipe buffer (corrupt archive, thousands
     of permission errors), which used to hang the whole restore.
+
+    ``part_ready`` is called in the feeder thread before each part is opened.
+    Restore uses it to wait for the next downloaded page and to verify its
+    digest, so extraction overlaps the still-running download while every byte
+    that reaches tar has already been checked against the manifest.
     """
     ensure_dir(dest)
     if fmt not in ("tar", "tar.gz", "tar.zst", "tar.xz", "tar.bz2"):
@@ -690,7 +696,9 @@ def extract_tar(
     cmd.extend(["-xf", "-", "-C", str(dest)])
     with tempfile.TemporaryFile() as errfh:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errfh)
-        rc = _feed_and_wait(proc, parts, errfh, timeout=timeout, label=label)
+        rc = _feed_and_wait(
+            proc, parts, errfh, timeout=timeout, label=label, part_ready=part_ready
+        )
         errfh.seek(0)
         stderr = errfh.read()
     if rc != 0:
@@ -705,6 +713,7 @@ def _feed_and_wait(
     *,
     timeout: float,
     label: str,
+    part_ready: Callable[[Path], None] | None = None,
 ) -> int:
     """Feed archive parts to ``proc.stdin`` without pipe deadlocks or hangs."""
     import threading
@@ -715,11 +724,18 @@ def _feed_and_wait(
         try:
             assert proc.stdin is not None
             for part in parts:
+                if part_ready is not None:
+                    # Raises when the page never arrives, fails verification,
+                    # or the fetch process died.  Closing stdin below makes tar
+                    # exit promptly; the exception is re-raised after the wait.
+                    part_ready(part)
                 with open(part, "rb") as fh:
                     shutil.copyfileobj(fh, proc.stdin, 8 << 20)
         except (BrokenPipeError, OSError) as exc:
             # tar exited early (corrupt input) and closed the pipe; its rc and
             # stderr are the useful diagnostic, not this secondary error.
+            feed_error.append(exc)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
             feed_error.append(exc)
         finally:
             try:
@@ -745,6 +761,11 @@ def _feed_and_wait(
         # blocked on a pipe while the caller proceeds.
         proc.kill()
         raise SnapshotError(f"{label}: input feeder did not finish after tar exited")
+    if feed_error and not isinstance(feed_error[0], (BrokenPipeError, OSError)):
+        # part_ready's own diagnosis (missing page, digest mismatch, dead
+        # fetch) is more actionable than the tar rc it caused.  A broken pipe
+        # is still secondary: keep tar's stderr-based error in that case.
+        raise feed_error[0]
     return rc
 
 
