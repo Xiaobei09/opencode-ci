@@ -267,7 +267,8 @@ R3229 之前，任何本地分支/tag/stash 都会把目标钉在全量模式，
 `current_source`、`refs`、`stashes`、`refs_digest` 与 `bundle`/
 `bundle_sha256`/`bundle_prereqs`：origin 可达的分支按 SHA 取回，其余分支
 和用户 stash（按 reflog 从旧到新）写入
-`workspace-snapshots/target-bundles/<target>.bundle`。bundle 属于 records
+`workspace-snapshots/target-bundles/<target>.bundle`（嵌套仓使用
+`<target>__nested-<hash>.bundle` 避免重名）。bundle 属于 records
 段，恢复时先应用 records 再应用 targets，因此解包目标时一定已经就位。
 `refs_digest` 是 `branch`/`commit`/refs/stash reflog 的摘要；`refresh_fingerprints`
 发现 ref 漂移、bundle 丢失或校验不符时会整表重建。旧 bundle 在重建后由
