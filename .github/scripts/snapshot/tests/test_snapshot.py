@@ -264,6 +264,32 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(any(name.startswith("snapshot.") for name in added), added)
         self.assertFalse(any(".env." in name or ".targets." in name for name in added), added)
 
+    def test_sync_failure_carries_env_but_refreshes_db(self) -> None:
+        # Run-end env-sync often loses the bridge lock race.  The previous
+        # $HOME package is still fresh, so re-tarring 2 GB is waste; the DB is
+        # the section that changes every round and must be repacked.
+        self.publish()
+        first = self.manifests()[0]
+        self.assertEqual(first["env"]["state"], "packed")
+        self.assertEqual(first["env_db"]["state"], "packed")
+        self.publish()
+        newest = self.manifests()[0]
+        self.assertNotEqual(newest["generation"], first["generation"])
+        self.assertEqual(newest["env"]["state"], "carried")
+        self.assertEqual(newest["env"]["carried_from"], first["generation"])
+        self.assertEqual(newest["env_db"]["state"], "packed")
+        self.assertEqual(newest["sources"]["env"], f"carried:{first['generation']}")
+        self.assertEqual(newest["sources"]["env_db"], "live-home")
+        self.assertEqual(newest["sources"]["env_sync"], "unavailable")
+        self.assertEqual(
+            [p["name"] for p in newest["env"]["parts"]],
+            [p["name"] for p in first["env"]["parts"]],
+        )
+        self.assertNotEqual(
+            [p["name"] for p in newest["env_db"]["parts"]],
+            [p["name"] for p in first["env_db"]["parts"]],
+        )
+
     def test_slim_target_losing_remote_reachability_forces_targets_repack(self) -> None:
         # R3009（D6）：beta 第一代是 dirtar-slim（commit 可从 remote 到达）。
         # 若 save→pack 窗口内远端分支与本地 remote-tracking 都被删除，索引会把

@@ -134,8 +134,9 @@ The bridge's own `opencode/config/scripts/env-sync.sh` is run with
 attempts are made. Exit code 75 means the bridge holds the lock; it is retried.
 
 On success, `$RUNNER_TEMP/snapshot-env.durable` is written. The rollover relay
-waits for this marker. On failure, the run continues and captures a release
-environment from `$HOME` instead.
+waits for this marker. On failure, the run continues: it carries a fresh
+previous env when possible and refreshes `env_db` from `$HOME`, so the release
+fallback still has the current session database.
 
 The push is best effort: a missing script, a timeout or a non-zero exit is logged
 and does not abort the release capture.
@@ -146,9 +147,16 @@ The decision is made by `SNAPSHOT_ENV_FULL_CAPTURE`:
 
 | Value | Behaviour |
 | --- | --- |
-| `auto` (default) | carry the previous env when the branch push succeeded and the previous env is younger than `SNAPSHOT_ENV_PACK_INTERVAL_HOURS` (default 12h); otherwise pack |
+| `auto` (default) | carry the previous env while it is younger than `SNAPSHOT_ENV_PACK_INTERVAL_HOURS` (default 12h); a failed branch push still refreshes `env_db` from `$HOME`, and a stale or missing package is fully repacked |
 | `always` | always pack a fresh env |
 | `never` | carry when a complete previous env exists; pack only when there is no usable previous env |
+
+When the run-end env-sync cannot take the bridge lock, the branch push is only
+delayed: a previous env package inside the carry window is reused, while
+`env_db` is still repacked from `$HOME` so the release fallback has the current
+session database.  A full re-tar of unchanged `$HOME` (and its upload) is
+avoided; the previous package is only repacked when it is older than the carry
+window or its objects are missing remotely.
 
 `env` is a tar of `$HOME` with `HOME_EXCLUDES`. The list is kept in sync with
 `opencode/config/scripts/env-sync.sh`; a drift test fails the offline suite if

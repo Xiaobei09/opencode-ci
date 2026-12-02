@@ -199,22 +199,41 @@ def _compress_db(build: Build, db_path: Path, cfg: Config) -> Section:
     return section
 
 
+def _backup_live_db(cfg: Config, build: Build) -> Path | None:
+    """Copy the live DB with the SQLite backup API, never as a live file copy."""
+    live_db = cfg.home / ".local/share/opencode/opencode.db"
+    if not live_db.is_file():
+        warn("no live opencode.db found; env fallback will not contain a session database")
+        return None
+    db_path = build.tmp / "opencode.db"
+    try:
+        sqlite_backup(live_db, db_path)
+    except Exception as exc:  # noqa: BLE001 - a corrupt live DB is a real failure
+        raise SnapshotError(f"sqlite backup failed for {live_db}: {exc}") from exc
+    return db_path
+
+
+def capture_db_from_home(cfg: Config, build: Build) -> Section:
+    """Pack only the fresh session DB (the $HOME tar is carried).
+
+    Run-end env-sync can fail on the bridge's lock even though the previous
+    $HOME package is minutes old.  Re-tarring 2 GB of unchanged home just to
+    refresh the DB is pure cost; the DB, however, changes every round and must
+    stay fresh in the release fallback.
+    """
+    db_path = _backup_live_db(cfg, build)
+    if db_path is None:
+        raise SnapshotError("refusing to publish env_db without a consistent opencode.db")
+    return _compress_db(build, db_path, cfg)
+
+
 def capture_env_from_home(cfg: Config, build: Build) -> tuple[Section, Section]:
     """Build the fallback env package directly from $HOME.
 
     Only used when env-sync failed or the previous fallback is too old.  The
     SQLite DB is still copied with the backup API, never tarred live.
     """
-    live_db = cfg.home / ".local/share/opencode/opencode.db"
-    db_path = build.tmp / "opencode.db"
-    if live_db.is_file():
-        try:
-            sqlite_backup(live_db, db_path)
-        except Exception as exc:  # noqa: BLE001 - a corrupt live DB is a real failure
-            raise SnapshotError(f"sqlite backup failed for {live_db}: {exc}") from exc
-    else:
-        warn("no live opencode.db found; env fallback will not contain a session database")
-        db_path = None  # type: ignore[assignment]
+    db_path = _backup_live_db(cfg, build)
 
     codec = best_tar_codec()
     archive = build.tmp / f"env.{codec.suffix}"

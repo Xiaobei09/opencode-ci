@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from snapshot.capture import (  # noqa: E402
     Build,
+    capture_db_from_home,
     capture_env_from_home,
     capture_records,
     capture_targets,
@@ -203,21 +204,38 @@ def _remote_has(store: ReleaseStore, section: Section | None) -> bool:
     )
 
 
-def _env_pack_due(cfg: Config, previous: Manifest | None, sync_ok: bool) -> bool:
+def _env_capture_plan(
+    cfg: Config, previous: Manifest | None, sync_ok: bool
+) -> tuple[bool, bool]:
+    """Return ``(pack_home, pack_db)`` for this generation.
+
+    ``auto`` carries the previous $HOME package while it is inside the carry
+    window.  The old rule forced a full re-tar whenever the run-end env-sync
+    could not take the bridge lock, even when the previous package was minutes
+    old and the branch push was merely delayed.  That re-tarred and re-uploaded
+    ~2 GB of unchanged home every round.
+
+    The DB is different: it changes every round, so a failed branch push still
+    refreshes it from $HOME (the release is the fallback when the branch is
+    unavailable).  Only a complete previous env can be carried; the caller
+    forces a full pack when the objects are missing remotely.
+    """
     if cfg.env_full_capture == "always":
-        return True
+        return True, True
     if cfg.env_full_capture == "never":
-        return False
-    if not sync_ok:
-        # No fresh branch push this round: the release must carry the state.
-        return True
+        return False, False
     if previous is None or previous.env is None or previous.env_db is None:
-        return True
+        return True, True
     packed = _parse_iso(previous.env_packed_at())
     if not packed:
-        return True
+        return True, True
     interval = float(os.environ.get("SNAPSHOT_ENV_PACK_INTERVAL_HOURS", "12"))
-    return (time.time() - packed) >= interval * 3600
+    fresh = (time.time() - packed) < interval * 3600
+    if sync_ok:
+        return (False, False) if fresh else (True, True)
+    # No fresh branch push: keep the release fallback useful without paying
+    # for an unchanged $HOME tar.  Refresh the DB, which is the changing part.
+    return (False, True) if fresh else (True, True)
 
 
 def _entry_carry_key(entry: dict) -> str:
@@ -415,42 +433,69 @@ def cmd_snapshot(cfg: Config, args) -> int:
     env_section: Section | None = None
     env_db_section: Section | None = None
     env_source = "none"
+    env_db_source = "none"
     env_at = ""
+    env_db_at = ""
     try:
         # ---------------------------------------------------------- environment
-        pack_env = _env_pack_due(cfg, previous if previous_env_complete else None, sync_ok)
-        if (
-            not pack_env
-            and previous_env_complete
+        pack_env, pack_db = _env_capture_plan(
+            cfg, previous if previous_env_complete else None, sync_ok
+        )
+        prev_env_available = bool(
+            previous_env_complete
             and _remote_has(store, previous.env)
             and _remote_has(store, previous.env_db)
-        ):
+        )
+        if not prev_env_available:
+            # Carrying objects that are missing remotely would publish a
+            # manifest that cannot be restored; pack both sections instead.
+            pack_env, pack_db = True, True
+        if not pack_env:
             env_section = previous.env.carried(previous.generation)
-            env_db_section = previous.env_db.carried(previous.generation)
             env_source = f"carried:{previous.generation}"
             env_at = previous.env_packed_at()
-            log(
-                f"env carried from {previous.generation} "
-                f"(packed {env_at}); env-sync branch is the fresh source"
-            )
+            if not pack_db:
+                env_db_section = previous.env_db.carried(previous.generation)
+                env_db_source = f"carried:{previous.generation}"
+                env_db_at = previous.env_db.packed_at or env_at
+                log(
+                    f"env carried from {previous.generation} "
+                    f"(packed {env_at}); env-sync branch is the fresh source"
+                )
+            else:
+                try:
+                    env_db_section = capture_db_from_home(cfg, build)
+                    env_db_source = "live-home"
+                    env_db_at = env_db_section.packed_at
+                    log(
+                        f"env carried from {previous.generation} (packed {env_at}); "
+                        f"db refreshed from $HOME: {human_bytes(env_db_section.bytes)}"
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep the previous DB
+                    warn(f"db capture failed ({exc}); carrying the previous env_db")
+                    env_db_section = previous.env_db.carried(previous.generation)
+                    env_db_source = f"carried-after-error:{previous.generation}"
+                    env_db_at = previous.env_db.packed_at or env_at
         else:
             try:
                 env_section, env_db_section = capture_env_from_home(cfg, build)
                 env_source = "live-home" if not sync_ok else "live-home-after-sync"
+                env_db_source = "live-home"
                 env_at = _now()
+                env_db_at = env_db_section.packed_at
                 log(
                     f"env captured from $HOME: {human_bytes(env_section.bytes)} packed, "
                     f"db {human_bytes(env_db_section.bytes)}"
                 )
             except Exception as exc:  # noqa: BLE001 - keep targets/records usable
-                if previous_env_complete and _remote_has(
-                    store, previous.env
-                ) and _remote_has(store, previous.env_db):
+                if prev_env_available:
                     warn(f"env capture failed ({exc}); carrying the previous env")
                     env_section = previous.env.carried(previous.generation)
                     env_db_section = previous.env_db.carried(previous.generation)
                     env_source = f"carried-after-error:{previous.generation}"
+                    env_db_source = f"carried-after-error:{previous.generation}"
                     env_at = previous.env_packed_at()
+                    env_db_at = previous.env_db.packed_at or env_at
                 else:
                     warn(f"env capture failed ({exc}); publishing without an env section")
 
@@ -530,6 +575,8 @@ def cmd_snapshot(cfg: Config, args) -> int:
             sources={
                 "env": env_source,
                 "env_packed_at": env_at,
+                "env_db": env_db_source,
+                "env_db_packed_at": env_db_at,
                 "env_sync": "ok" if sync_ok else "unavailable",
                 "env_sync_commit": branch_commit,
                 "targets_fp": target_fp,
