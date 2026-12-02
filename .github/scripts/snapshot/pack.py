@@ -115,10 +115,25 @@ def tar_create(
     raise SnapshotError(f"{label} failed rc={proc.returncode}: {err[-1200:]}")
 
 
-def compress_file(src: Path, dst: Path, codec: Codec, *, timeout: float = 600) -> None:
+def compress_file(
+    src: Path,
+    dst: Path,
+    codec: Codec,
+    *,
+    level: int = 3,
+    long_window: int = 0,
+    timeout: float = 600,
+) -> None:
     ensure_dir(dst.parent)
     if codec.name == "zstd":
-        cmd = ["zstd", "-q", "-T0", "-3", "-c", str(src)]
+        cmd = ["zstd", "-q", "-T0", f"-{level}"]
+        if long_window:
+            # R3230: the default level-3 window is a few MiB, so repeated chat
+            # records that are far apart in a >1 GiB SQLite file are missed.
+            # A long window is still a plain zstd frame: `zstd -d` reads it
+            # without extra flags.
+            cmd.append(f"--long={long_window}")
+        cmd.extend(["-c", str(src)])
     elif codec.name == "gzip":
         cmd = ["gzip", "-n", "-6", "-c", str(src)]
     elif codec.name == "raw":

@@ -34,6 +34,14 @@ from .util import (
 # is checked by snapshot/tests/test_snapshot.py (a drift test), so a change in
 # one place fails the offline test suite instead of silently producing a
 # different environment from the release fallback.
+# R3230: env_db is the largest release object (~268 MB at zstd -3 on
+# 2026-12-02).  The database is highly repetitive JSON, but level 3 only sees
+# the last few MiB.  Level 12 with a 128 MiB window measured 168.8 MB / 22.4 s
+# end to end on the same 1.25 GB database; level 19 reaches 141.7 MB but costs
+# ~3.5 min.  Keep the cheaper setting: upload savings outweigh the extra CPU.
+DB_ZSTD_LEVEL = 12
+DB_ZSTD_LONG_WINDOW = 27
+
 HOME_EXCLUDES: tuple[str, ...] = (
     "./work",
     "./.cache",
@@ -203,7 +211,13 @@ def _compress_db(build: Build, db_path: Path, cfg: Config) -> Section:
     raw_sha = sha256_file(db_path)
     raw_bytes = file_size(db_path)
     out = build.tmp / f"env_db.{codec.suffix}"
-    compress_file(db_path, out, codec)
+    compress_file(
+        db_path,
+        out,
+        codec,
+        level=DB_ZSTD_LEVEL,
+        long_window=DB_ZSTD_LONG_WINDOW,
+    )
     section = _section_from_archive(
         build,
         "env_db",

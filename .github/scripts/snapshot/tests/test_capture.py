@@ -22,12 +22,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-from snapshot.capture import HOME_EXCLUDES  # noqa: E402
+from snapshot import capture  # noqa: E402
+from snapshot.capture import Build, HOME_EXCLUDES  # noqa: E402
 from snapshot import pack as pack_mod  # noqa: E402
 from snapshot.pack import Codec, tar_create, tar_list  # noqa: E402
 from snapshot.util import SnapshotError  # noqa: E402
@@ -156,6 +157,41 @@ class HomeExcludesTest(unittest.TestCase):
         self.assertFalse(leaked, f"excluded files leaked into the env archive: {leaked}")
         for rel in kept:
             self.assertIn("./" + rel, names, f"needed file missing from the env archive: {rel}")
+
+
+class EnvDbCompressionTest(unittest.TestCase):
+    """R3230：env_db 必须用高压缩率的长窗口，而不是通用流的 -3。"""
+
+    def test_env_db_passes_long_window_to_compressor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build = Build(
+                generation="g-r3230",
+                root=root,
+                assets=root / "assets",
+                tmp=root / "tmp",
+            )
+            build.assets.mkdir()
+            build.tmp.mkdir()
+            db = root / "opencode.db"
+            db.write_bytes(b"sqlite-ish payload")
+            calls: dict[str, object] = {}
+
+            def fake_compress(src: Path, dst: Path, codec: Codec, **kwargs: object) -> None:
+                calls.update(kwargs)
+                calls["codec"] = codec.name
+                dst.write_bytes(b"fake-zstd-frame")
+
+            cfg = Mock(split_size=1 << 20)
+            with patch.object(capture, "compress_file", side_effect=fake_compress):
+                section = capture._compress_db(build, db, cfg)
+
+            self.assertEqual(calls["level"], capture.DB_ZSTD_LEVEL)
+            self.assertEqual(calls["long_window"], capture.DB_ZSTD_LONG_WINDOW)
+            self.assertGreaterEqual(capture.DB_ZSTD_LEVEL, 9)
+            self.assertGreaterEqual(capture.DB_ZSTD_LONG_WINDOW, 27)
+            self.assertEqual(section.label, "env_db")
+            self.assertEqual(section.extra["db_bytes"], len(b"sqlite-ish payload"))
 
 
 class FingerprintCompatibilityTest(unittest.TestCase):

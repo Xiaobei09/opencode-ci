@@ -221,6 +221,17 @@ compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`
 so restore can verify the decompressed file independently of the archive
 checksum.
 
+R3230 把 `env_db` 的 zstd 从通用流的 `-3` 提到 `-12 --long=27`。数据库是高度
+重复的 JSON，但 -3 的窗口只有几 MiB，1.2GB 文件里相距很远的重复记录匹配不到。
+2026-12-02 对 1,248,862,208 B 的 live DB 实测：旧 `-3` 压缩为 267,829,257 B
+（2.0s，仅压缩）；新代码走完整 `capture_db_from_home` 为 168,848,262 B
+（22.4s，含 SQLite backup/压缩/分片，省 36.9%），恢复端解压 0.8s 且
+SHA-256/`quick_check` 通过。`-19 --long=27` 只有 141,746,176 B 但约 3.5
+分钟——继续压的收益不抵快照时间，故不采用。长窗口帧
+仍是标准 zstd 帧，恢复端原有的 `zstd -d` 无需加参数；gzip 回退路径不变。
+`snapshot/tests/test_pack.py` 做长窗口帧往返，`test_capture.py` 锁定 env_db
+必须把 level/window 传给压缩器。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few
@@ -733,11 +744,11 @@ Test coverage highlights:
   packages, tampered objects, manifest validation, generation immutability,
   repo-bundle archive retention.
 * `test_capture.py` — `HOME_EXCLUDES` drift against `env-sync.sh`, real tar
-  omission, historical fingerprint formula.
+  omission, historical fingerprint formula, env_db long-window compression.
 * `test_pack.py` — SQLite same-size replacement, WAL-source incoming-sidecar
   cleanup, stale rollback-journal removal, crash recovery before/after rename,
   invalid journal safety, verified-source move/EXDEV fallback, corrupt tar
-  stderr.
+  stderr, long-window zstd round trip.
 * `test_pin_refs.py` — real `pin-snapshot-refs.sh` runs against a fake
   `SNAP_ROOT`/DB: first-boot pin, incremental second boot, pruned-ref replay,
   rolled-back DB replay without deleting refs, unreadable DB fails open.

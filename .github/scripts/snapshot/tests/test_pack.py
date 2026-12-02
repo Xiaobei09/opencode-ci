@@ -30,7 +30,10 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 from snapshot.pack import (  # noqa: E402
+    Codec,
     _install_journal,
+    compress_file,
+    decompress_file,
     extract_tar,
     install_sqlite_file,
     reconstruct_db,
@@ -422,6 +425,29 @@ class ReconstructDbChunksTest(unittest.TestCase):
         with self.assertRaises(SnapshotError) as caught:
             reconstruct_db(self.payload, fmt="chunks", dest=self.tmp / "out.db")
         self.assertIn("gap", str(caught.exception))
+
+
+class StreamCompressionTest(unittest.TestCase):
+    def test_long_window_zstd_frame_round_trips(self) -> None:
+        # R3230: env_db uses a 128 MiB zstd window. The frame must stay readable
+        # by the plain `zstd -d` command used on restore (and by older runs).
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "opencode.db"
+            src.write_bytes(b'{"type":"tool","text":"repeated"}\n' * 200_000)
+            dst = root / "opencode.db.zst"
+            out = root / "restored.db"
+            compress_file(
+                src,
+                dst,
+                Codec("zstd", "", "zst"),
+                level=12,
+                long_window=27,
+            )
+            decompress_file(dst, out, Codec("zstd", "", "zst"))
+            self.assertEqual(src.read_bytes(), out.read_bytes())
 
 
 class ArchiveErrorTest(unittest.TestCase):
