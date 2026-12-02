@@ -25,6 +25,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from snapshot import store  # noqa: E402
 from snapshot.manifest import Manifest, manifest_asset_name  # noqa: E402
+from snapshot.retention import prune_repo_bundles  # noqa: E402
 
 CLI = SCRIPTS / "snapshotctl.py"
 FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
@@ -247,6 +248,35 @@ class SnapshotFlowTest(unittest.TestCase):
             (self.sessions / "workspace-snapshots/index.json").read_text(encoding="utf-8")
         )
         self.assertEqual({e["dir"] for e in restored_index["snapshots"]}, {"alpha", "beta"})
+
+    def test_snapshot_prunes_stale_repo_bundles_before_capture(self) -> None:
+        # R3192: repo-bundle archives are per-run notifications.  Keeping every
+        # historical archive inflated the branch tip and the release env by
+        # ~1 GiB per round.  The snapshot must keep the newest per label.
+        bundle_dir = self.home / ".config/opencode/repo-bundles"
+        bundle_dir.mkdir(parents=True)
+        old_sessions = bundle_dir / "20261201-010101-sessions-branches.tar.gz"
+        new_sessions = bundle_dir / "20261202-010101-sessions-branches.tar.gz"
+        old_car = bundle_dir / "20261201-020202-targets-Car-branches.tar.gz"
+        new_car = bundle_dir / "20261202-020202-targets-Car-branches.tar.gz"
+        unrelated = bundle_dir / "notes.txt"
+        for path, payload in (
+            (old_sessions, b"old-sessions" * 512),
+            (new_sessions, b"new-sessions" * 512),
+            (old_car, b"old-car" * 512),
+            (new_car, b"new-car" * 512),
+            (unrelated, b"keep me\n"),
+        ):
+            path.write_bytes(payload)
+
+        proc = self.publish()
+        text = proc.stdout + proc.stderr
+        self.assertIn("repo bundles: pruned 2 stale archive(s)", text)
+        self.assertFalse(old_sessions.exists())
+        self.assertFalse(old_car.exists())
+        self.assertTrue(new_sessions.exists())
+        self.assertTrue(new_car.exists())
+        self.assertTrue(unrelated.exists())
 
     def test_second_generation_carries_env_and_unchanged_targets(self) -> None:
         self.publish()
@@ -701,6 +731,64 @@ class LegacyCompatibilityTest(unittest.TestCase):
         restored = self.targets / "legacy-alpha"
         self.assertEqual((restored / "file.txt").read_text(), "legacy target\n")
         self.assertTrue((restored / ".git").is_dir())
+
+
+class RepoBundleRetentionTest(unittest.TestCase):
+    """R3192: stale per-run archives must not grow the saved environment."""
+
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp(prefix="repo-bundles-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _write(self, name: str, size: int) -> Path:
+        path = self.dir / name
+        path.write_bytes(b"x" * size)
+        return path
+
+    def test_keeps_newest_archive_per_label(self) -> None:
+        old_a = self._write("20261201-010101-sessions-branches.tar.gz", 11)
+        new_a = self._write("20261202-010101-sessions-branches.tar.gz", 13)
+        old_b = self._write("20261201-020202-targets-proxyip-branches.tar.gz", 17)
+        new_b = self._write("20261202-020202-targets-proxyip-branches.tar.gz", 19)
+        unrelated = self._write("notes.txt", 23)
+        wrong_suffix = self._write("20261202-030303-sessions-branches.tar", 29)
+        malformed_stamp = self._write("2026120-040404-sessions-branches.tar.gz", 31)
+
+        self.assertEqual(prune_repo_bundles(self.dir), (2, 28))
+        self.assertFalse(old_a.exists())
+        self.assertFalse(old_b.exists())
+        for path in (new_a, new_b, unrelated, wrong_suffix, malformed_stamp):
+            self.assertTrue(path.exists(), path)
+        # Idempotent: a second snapshot in the same round deletes nothing.
+        self.assertEqual(prune_repo_bundles(self.dir), (0, 0))
+
+    def test_keep_two_retains_one_previous_generation(self) -> None:
+        first = self._write("20261201-000000-sessions-branches.tar.gz", 5)
+        second = self._write("20261202-000000-sessions-branches.tar.gz", 7)
+        third = self._write("20261202-010000-sessions-branches.tar.gz", 9)
+        self.assertEqual(prune_repo_bundles(self.dir, keep=2), (1, 5))
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        self.assertTrue(third.exists())
+
+    def test_zero_disables_pruning(self) -> None:
+        old = self._write("20261201-000000-sessions-branches.tar.gz", 5)
+        new = self._write("20261202-000000-sessions-branches.tar.gz", 7)
+        self.assertEqual(prune_repo_bundles(self.dir, keep=0), (0, 0))
+        self.assertTrue(old.exists())
+        self.assertTrue(new.exists())
+
+    def test_missing_directory_is_a_noop(self) -> None:
+        self.assertEqual(prune_repo_bundles(self.dir / "missing"), (0, 0))
+
+    def test_symlink_is_not_treated_as_an_archive(self) -> None:
+        target = self._write("real.tar.gz", 5)
+        link = self.dir / "20261201-000000-sessions-branches.tar.gz"
+        link.symlink_to(target)
+        newer = self._write("20261202-000000-sessions-branches.tar.gz", 7)
+        self.assertEqual(prune_repo_bundles(self.dir), (0, 0))
+        self.assertTrue(link.exists())
+        self.assertTrue(newer.exists())
 
 
 class ReleaseStoreProbeTest(unittest.TestCase):

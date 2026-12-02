@@ -15,6 +15,7 @@ The implementation lives in:
 .github/scripts/snapshot/store.py       GitHub Release transport (immutable objects)
 .github/scripts/snapshot/restore.py     source selection, verification, atomic apply
 .github/scripts/snapshot/envsync.py     live env-sync branch adapter + seed cache
+.github/scripts/snapshot/retention.py   per-run archive retention (repo bundles)
 .github/scripts/snapshot/targets_index.py  target indexing and fingerprints
 .github/scripts/snapshot/util.py        process, filesystem and GitHub helpers
 ```
@@ -170,6 +171,15 @@ is measured at ~60-90s versus ~226s for the branch clone.
 they diverge. It excludes caches, toolchains, secrets (`~/.ssh`, `~/.config/gh`,
 `~/.gitconfig`, `~/.git-credentials`), `work/`, the OpenCode binary, logs,
 service state/locks and the database.
+
+Before the env-sync push and before this tar, `snapshotctl snapshot` prunes
+`~/.config/opencode/repo-bundles` to the newest archive per repository label
+(`SNAPSHOT_REPO_BUNDLE_KEEP`, default 1; 0 disables).  These files are per-run
+notification archives, not environment state: on 2026-12-02 one round left 57
+files / 1.06 GiB, which inflated the env-sync branch tip to 2.93 GiB and made a
+fallback restore clone for ~4-5 minutes.  The newest archive is kept because
+`repo-bundle-status.json` still references it; older ones are deleted before
+either save path copies the directory.
 
 `env_db` is produced with the SQLite backup API (not a live file copy), then
 compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`
@@ -430,6 +440,7 @@ chosen source. This preserves `/addbots` tokens when a release fallback is used.
 | `SNAPSHOT_ENV_MAX_AGE_HOURS` | `24` | fail-closed age for release-only boot |
 | `SNAPSHOT_ENV_FULL_CAPTURE` | `auto` | `auto` / `always` / `never` |
 | `SNAPSHOT_ENV_PACK_INTERVAL_HOURS` | `12` | carry window for `auto` |
+| `SNAPSHOT_REPO_BUNDLE_KEEP` | `1` | newest `repo-bundles` archive(s) to keep per label; `0` disables pruning |
 | `SNAPSHOT_UPLOAD_JOBS` | `4` | parallel upload batch size |
 | `SNAPSHOT_PRUNE_JOBS` | `4` | parallel delete batch size |
 | `SNAPSHOT_STRICT_TARGET_FP` | `0` | `1` makes a fingerprint mismatch fatal |
@@ -527,7 +538,8 @@ workflow timeout, immutable long-lived scripts, manifest-last publish order,
 Test coverage highlights:
 
 * `test_snapshot.py` — publish/restore end to end, carried sections, legacy
-  packages, tampered objects, manifest validation, generation immutability.
+  packages, tampered objects, manifest validation, generation immutability,
+  repo-bundle archive retention.
 * `test_capture.py` — `HOME_EXCLUDES` drift against `env-sync.sh`, real tar
   omission, historical fingerprint formula.
 * `test_pack.py` — SQLite same-size replacement, sidecar removal, crash

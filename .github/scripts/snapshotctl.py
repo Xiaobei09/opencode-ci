@@ -38,6 +38,7 @@ from snapshot.capture import (  # noqa: E402
 from snapshot.config import Config, main_config  # noqa: E402
 from snapshot.manifest import Manifest, Section, manifest_asset_name  # noqa: E402
 from snapshot.restore import restore_env, restore_targets  # noqa: E402
+from snapshot.retention import prune_repo_bundles  # noqa: E402
 from snapshot.store import ReleaseStore  # noqa: E402
 from snapshot.targets_index import (  # noqa: E402
     entries_for_capture,
@@ -75,6 +76,24 @@ def _parse_iso(value: str) -> int:
         return int(calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _repo_bundle_keep() -> int:
+    """R3192: number of archives per repository label to carry.
+
+    ``0`` disables pruning; invalid values fall back to the default instead of
+    failing the run-end snapshot.
+    """
+    raw = (os.environ.get("SNAPSHOT_REPO_BUNDLE_KEEP") or "1").strip()
+    try:
+        keep = int(raw)
+    except ValueError:
+        warn(f"SNAPSHOT_REPO_BUNDLE_KEEP={raw!r} is not an integer; using 1")
+        return 1
+    if keep < 0:
+        warn(f"SNAPSHOT_REPO_BUNDLE_KEEP={keep} is negative; using 1")
+        return 1
+    return keep
 
 
 def _tail(data: bytes, lines: int = 12) -> str:
@@ -391,6 +410,26 @@ def cmd_snapshot(cfg: Config, args) -> int:
             warn(f"sqlite WAL checkpoint skipped: {exc}")
     else:
         log("sqlite WAL checkpoint skipped (no WAL)")
+
+    # R3192: repo-bundle.mjs keeps one archive per changed repository but never
+    # deletes older ones.  A round generated 57 files / 1.06 GiB; both the
+    # env-sync branch push and the release capture used to carry all of them.
+    # Prune the live directory before either save path copies it.  The status
+    # file still points at the newest archive, so keep one per label and leave
+    # this best-effort (a failed prune must not lose the snapshot).
+    keep = _repo_bundle_keep()
+    if keep:
+        try:
+            removed, freed = prune_repo_bundles(
+                cfg.home / ".config/opencode/repo-bundles", keep
+            )
+            if removed:
+                log(
+                    f"repo bundles: pruned {removed} stale archive(s), "
+                    f"freed {human_bytes(freed)} (keep {keep}/label)"
+                )
+        except Exception as exc:  # noqa: BLE001 - retention is an optimization
+            warn(f"repo bundle prune failed: {exc}")
 
     sync_ok = False
     if not args.skip_env_sync:
