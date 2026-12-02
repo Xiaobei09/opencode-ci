@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
@@ -212,6 +213,119 @@ class SlimModeGitStateTest(unittest.TestCase):
         stage.mkdir(exist_ok=True)
         extract_tar([archive], stage, section.format, label="R3120 extract")
         restore._apply_targets(self.cfg, stage, index)
+
+    def _store_snapshot_stash(self) -> str:
+        """Recreate the stash an older snapshot round left behind."""
+        (self.repo / "f.txt").write_text("snapshot-wip\n", encoding="utf-8")
+        sha = git_text(self.repo, "stash", "create", "snapshot-1700000000")
+        self.assertTrue(sha, "dirty worktree should produce a stash commit")
+        git(self.repo, "stash", "store", "-m", "snapshot", sha)
+        return sha
+
+    def test_internal_snapshot_stash_is_pruned_and_user_stash_survives(self) -> None:
+        """R3227（D6）：只清理 snapshot 自己建的 stash，用户 stash 原样保留。"""
+        (self.repo / "f.txt").write_text("user-wip\n", encoding="utf-8")
+        git(self.repo, "stash", "push", "-q", "-m", "keep-stash")
+        self._store_snapshot_stash()
+        self.assertEqual(len(git_text(self.repo, "stash", "list").splitlines()), 2)
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar", "用户 stash 仍必须回退全量")
+        listing = git_text(self.repo, "stash", "list")
+        self.assertIn("keep-stash", listing)
+        self.assertNotIn("snapshot-", listing, "内部快照 stash 不得继续堆积")
+        self.assertEqual(
+            git(self.repo, "show", "refs/stash:f.txt").stdout, "user-wip\n"
+        )
+
+    def test_user_stash_whose_message_starts_with_snapshot_is_preserved(self) -> None:
+        """R3227（D6）：消息里带 snapshot-数字 的用户 stash 不是内部标记。"""
+        (self.repo / "f.txt").write_text("user-wip\n", encoding="utf-8")
+        git(self.repo, "stash", "push", "-q", "-m", "snapshot-123")
+
+        index_targets(self.cfg)
+        listing = git_text(self.repo, "stash", "list")
+        self.assertIn("snapshot-123", listing)
+        self.assertEqual(
+            git(self.repo, "show", "refs/stash:f.txt").stdout, "user-wip\n"
+        )
+
+    def test_internal_stash_no_longer_forces_full_mode(self) -> None:
+        """R3227（D6）：清掉内部 stash 后，可达 commit 可回到 slim 包。"""
+        self._store_snapshot_stash()
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar-slim",
+            "内部 snapshot stash 不应再被当作需要保留的本地 ref",
+        )
+        self.assertEqual(git_text(self.repo, "stash", "list"), "")
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(
+            (restored / "f.txt").read_text(encoding="utf-8").strip(), "snapshot-wip"
+        )
+        self.assertEqual(git_text(restored, "stash", "list"), "")
+
+    def test_dirty_worktree_survives_without_snapshot_stash(self) -> None:
+        """R3227（D6）：tar 已带工作树，索引不得再复制一份到 .git。"""
+        git(self.repo, "branch", "keep-local")
+        (self.repo / "f.txt").write_text("worktree-wip\n", encoding="utf-8")
+        (self.repo / "new.txt").write_text("untracked\n", encoding="utf-8")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar")
+        self.assertEqual(
+            git_text(self.repo, "stash", "list"), "", "索引阶段不得创建内部 stash"
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(
+            (restored / "f.txt").read_text(encoding="utf-8").strip(), "worktree-wip"
+        )
+        self.assertEqual(
+            (restored / "new.txt").read_text(encoding="utf-8").strip(), "untracked"
+        )
+
+    def test_stash_cleanup_keeps_index_only_blobs(self) -> None:
+        """R3227（D6）：有暂存 blob 时不得 gc，否则 index 会悬空。"""
+        self._store_snapshot_stash()
+        (self.repo / "f.txt").write_text("staged-only\n", encoding="utf-8")
+        git(self.repo, "add", "f.txt")
+        (self.repo / "f.txt").write_text("worktree\n", encoding="utf-8")
+        blob = git_text(self.repo, "rev-parse", ":f.txt")
+
+        index_targets(self.cfg)
+        self.assertEqual(git_text(self.repo, "stash", "list"), "")
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo), "cat-file", "-e", blob],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            "暂存 blob 只被 .git/index 引用，清理 stash 后不得被 gc 删除",
+        )
+
+    def test_stash_gc_can_be_disabled(self) -> None:
+        """R3227（D6）：gc 只回收空间，必须能用一个开关整体关掉。"""
+        sha = self._store_snapshot_stash()
+
+        with mock.patch.dict(os.environ, {"SNAPSHOT_TARGET_STASH_GC": "0"}):
+            index_targets(self.cfg)
+        self.assertEqual(git_text(self.repo, "stash", "list"), "")
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo), "cat-file", "-e", sha],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            proc.returncode, 0, "禁用 gc 时旧 stash 对象应原样保留"
+        )
 
     def test_staged_index_forces_full_mode_and_survives_restore(self) -> None:
         (self.repo / "f.txt").write_text("staged\n", encoding="utf-8")

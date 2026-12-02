@@ -150,9 +150,88 @@ def _has_staged_changes(repo_dir: Path) -> bool:
 
     ``dirtar-slim`` drops ``.git``.  A staged version that is no longer in the
     worktree would therefore disappear on restore.  Full mode keeps ``.git``
-    (and the stash object created below), so the index survives the round trip.
+    (including ``.git/index`` and its objects), so the index survives the
+    round trip.
     """
     return git(repo_dir, "diff", "--cached", "--quiet", timeout=30).returncode != 0
+
+
+# R3227（D6）：索引阶段过去用 `git stash create/store` 把脏工作树复制进
+# refs/stash。tar 已经带工作树和 .git/index，恢复从不读 stash；这些内部
+# stash 只会让 .git 每轮多存一份修改，并把目标永久钉在 dirtar 全量模式
+# （_has_local_refs 看到 refs/stash 就回退全量）。只清理本工具创建的条目：
+# `stash create` 的提交标题是 "On <branch>: snapshot-<epoch>"，`stash store`
+# 的 reflog 消息固定是 "snapshot"；用户自己 `git stash push -m snapshot-123`
+# 的 reflog 是 "On <branch>: ..."，两条同时匹配才删除。
+_SNAPSHOT_STASH_SUBJECT_RE = re.compile(r"^On .+: snapshot-[0-9]+$")
+
+
+def _snapshot_stash_refs(repo_dir: Path) -> list[str]:
+    """Return stash refs created by older snapshots, newest first."""
+    proc = git(repo_dir, "stash", "list", "--format=%gd%x00%gs%x00%s", timeout=30)
+    if proc.returncode != 0:
+        return []
+    refs: list[str] = []
+    for raw in (proc.stdout or b"").decode("utf-8", "replace").splitlines():
+        parts = raw.split("\0")
+        if len(parts) != 3:
+            continue
+        ref, reflog, subject = parts
+        if reflog == "snapshot" and _SNAPSHOT_STASH_SUBJECT_RE.fullmatch(subject):
+            refs.append(ref)
+    return refs
+
+
+def _stash_index(ref: str) -> int:
+    match = re.fullmatch(r"stash@\{(\d+)\}", ref)
+    return int(match.group(1)) if match else -1
+
+
+def _prune_snapshot_stashes(repo_dir: Path) -> int:
+    """Drop snapshot-owned stashes; user stashes are never touched."""
+    refs = _snapshot_stash_refs(repo_dir)
+    dropped = 0
+    # Drop from the highest index so the remaining refs keep their names.
+    for ref in sorted(refs, key=_stash_index, reverse=True):
+        if git(repo_dir, "stash", "drop", "--quiet", ref, timeout=60).returncode == 0:
+            dropped += 1
+        else:
+            warn(f"failed to drop internal snapshot stash {ref} in {repo_dir.name}")
+    return dropped
+
+
+def _reclaim_stash_objects(repo_dir: Path) -> None:
+    """Repack after dropping internal stashes so the archive actually shrinks.
+
+    `gc --prune=now` is only safe when the index cannot be the sole owner of a
+    blob: a staged file writes its blob to .git/objects but references it from
+    .git/index, not from a commit.  The archived index is restored together
+    with the pack, so pruning that blob would leave a dangling index.  Skip
+    gc for staged or unmerged trees; a later clean round reclaims the objects.
+
+    Branch reflogs are deliberately left alone: they may be the only remaining
+    reference to a commit that a target reset away from, and that history is
+    not ours to discard.
+    """
+    if not (repo_dir / ".git").is_dir():
+        # Linked worktree: .git is a file; do not guess where objects live.
+        return
+    if not env_flag("SNAPSHOT_TARGET_STASH_GC", True):
+        log(f"skip gc for {repo_dir.name}: SNAPSHOT_TARGET_STASH_GC=0")
+        return
+    if _has_staged_changes(repo_dir) or _has_unmerged(repo_dir):
+        log(f"keep objects for {repo_dir.name}: staged/unmerged changes protect them")
+        return
+    try:
+        proc = git(repo_dir, "gc", "--prune=now", "--quiet", timeout=300)
+    except SnapshotError:
+        # Reclaiming space must never fail the snapshot itself.
+        warn(f"git gc after stash prune timed out in {repo_dir.name}; archive keeps old objects")
+        return
+    if proc.returncode != 0:
+        warn(f"git gc after stash prune failed in {repo_dir.name}; archive keeps old objects")
+        return
+    log(f"reclaimed internal snapshot stash objects in {repo_dir.name}")
 
 
 def index_digest(repo_dir: Path) -> str:
@@ -523,6 +602,11 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         prior_mode = str(prior.get("mode") or "")
         prior_commit = str(prior.get("commit") or "")
 
+        # R3227（D6）：先清理旧的内部 stash，再判断 slim。它们只是旧快照
+        # 复制进 .git 的工作树副本（tar 已带工作树和 index），却会让
+        # `_has_local_refs` 永远看到 refs/stash，把目标锁死在全量模式。
+        pruned_stashes = _prune_snapshot_stashes(target)
+
         # R3120（D6）：slim 包不带 .git。暂存 blob（index 与工作树分叉）和
         # 链接工作树的 worktrees 元数据都只存在于 .git 里；这类目标必须回退
         # 全量模式，否则恢复后 staged 版本消失、linked worktree 的 .git 悬空。
@@ -563,12 +647,10 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             slim = _commit_on_remote(target, commit)
 
         mode = "dirtar-slim" if slim else "dirtar"
-        if mode == "dirtar":
-            # Preserve staged/untracked state in the archive via a stash object,
-            # exactly as the old snapshot did.  A clean tree produces no stash.
-            stash = git_text(target, "stash", "create", f"snapshot-{int(time.time())}", timeout=60)
-            if stash:
-                git(target, "stash", "store", "-m", "snapshot", stash, timeout=30)
+        if pruned_stashes and mode == "dirtar":
+            # Only full archives carry .git; repacking a slim target buys
+            # nothing (restore rebuilds .git) and would cost a full gc.
+            _reclaim_stash_objects(target)
         nested = nested_candidate if mode == "dirtar-slim" else []
         fp = fingerprint(target)
         by_dir[name] = {

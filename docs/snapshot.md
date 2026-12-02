@@ -254,6 +254,17 @@ packing so a file appended during env-sync is represented by the archive.
   stashes/notes; the full `.git` is archived so history that cannot be fetched
   again is preserved.
 
+索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
+（R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
+条目只会让 `.git` 每轮多存一份修改，并让 `refs/stash` 永久把目标留在全量
+模式。索引会清理旧版本留下的内部条目，判据必须同时满足 reflog 消息为
+`snapshot` 且提交标题匹配 `On <branch>: snapshot-<epoch>`；用户自己的 stash
+（包括消息里带 `snapshot-数字` 的）保持不动。清理后如果仓库没有暂存/未合并
+内容，会对全量目标执行一次 `git gc --prune=now` 回收对象（`SNAPSHOT_TARGET_STASH_GC=0`
+可关闭）；有暂存内容时跳过，因为暂存 blob 可能只被 `.git/index` 引用，提前 gc
+会让恢复出的 index 悬空。
+分支 reflog 不清理：它可能是目标 reset 掉的提交仅剩的引用。
+
 A workspace is carried when its index fingerprint matches the previous
 generation and the previous targets objects still exist remotely. The fingerprint
 formula is byte-compatible with the previous shell implementation:
@@ -563,6 +574,7 @@ chosen source. This preserves `/addbots` tokens when a release fallback is used.
 | `SNAPSHOT_UPLOAD_JOBS` | `4` | parallel upload batch size |
 | `SNAPSHOT_PRUNE_JOBS` | `4` | parallel delete batch size |
 | `SNAPSHOT_STRICT_TARGET_FP` | `0` | `1` makes a fingerprint mismatch fatal |
+| `SNAPSHOT_TARGET_STASH_GC` | `1` | `0` keeps reclaimed stash objects (no one-time `git gc`) |
 | `SNAPSHOT_DISABLE_ENV_SYNC` | `0` | `1` skips the branch push (debug) |
 
 ### Restore / network

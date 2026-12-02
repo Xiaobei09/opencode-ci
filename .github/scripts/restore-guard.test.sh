@@ -149,6 +149,24 @@ ck "R3159 slim 可达性必须只认 origin" \
   "$(grep -Fq 'line.strip().startswith("origin/")' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
+# R3227（D6）：内部快照 stash 只是工作树副本，tar/index 已覆盖；它们会让 .git
+# 每轮膨胀并永久触发全量模式。清理只认 snapshot 自己的 reflog/标题，gc 必须
+# 避开只有 index 引用的暂存 blob。生产判据、用户 stash 保护、gc 跳过与文档一起锁。
+ck "R3227 内部 snapshot stash 清理不得误删用户 stash 或暂存 blob" \
+  "$(grep -Fq 'def _snapshot_stash_refs(repo_dir: Path) -> list[str]:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'if reflog == "snapshot" and _SNAPSHOT_STASH_SUBJECT_RE.fullmatch(subject):' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _prune_snapshot_stashes(repo_dir: Path) -> int:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'pruned_stashes = _prune_snapshot_stashes(target)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _reclaim_stash_objects(repo_dir: Path) -> None:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'SNAPSHOT_TARGET_STASH_GC' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'if _has_staged_changes(repo_dir) or _has_unmerged(repo_dir):' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def test_internal_snapshot_stash_is_pruned_and_user_stash_survives' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_user_stash_whose_message_starts_with_snapshot_is_preserved' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_stash_cleanup_keeps_index_only_blobs' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_stash_gc_can_be_disabled' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_dirty_worktree_survives_without_snapshot_stash' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'R3227' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \
