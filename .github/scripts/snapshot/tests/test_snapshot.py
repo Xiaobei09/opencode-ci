@@ -97,6 +97,12 @@ class SnapshotFlowTest(unittest.TestCase):
                 "RUNNER_TEMP": str(self.runner_temp),
                 "GITHUB_WORKSPACE": str(self.workspace),
                 "SPLIT_SIZE": "2k",
+                # The workflow exports SNAPSHOT_ENV_FULL_CAPTURE=always for the
+                # production tail.  Tests must not inherit it: the carry/repack
+                # cases below assert the `auto` policy, and inheriting `always`
+                # silently turns every second publish into a full pack.
+                "SNAPSHOT_ENV_FULL_CAPTURE": "auto",
+                "SNAPSHOT_ENV_PACK_INTERVAL_HOURS": "12",
                 "SNAPSHOT_KEEP_GENERATIONS": "2",
                 "SNAPSHOT_PRUNE_GRACE_HOURS": "0",
                 "GITHUB_RUN_ID": "4242",
