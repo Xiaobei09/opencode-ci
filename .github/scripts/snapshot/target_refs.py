@@ -1,0 +1,543 @@
+"""Reconstruct target-local refs for ``dirtar-slim`` snapshots (R3229).
+
+A slim target archive contains only the worktree; ``.git`` is rebuilt from
+``origin`` on restore.  Before R3229 any local branch, tag, stash or note made
+the target fall back to a full ``.git`` archive, which dominates the release
+payload (proxyip/PCB alone were ~1.7 GiB compressed).
+
+Local branches that are reachable from ``origin`` can be fetched again by SHA.
+Everything else that only exists locally (usually a user stash or an
+experiment branch) is packed into a small ``git bundle`` under the records
+section; the bundle's prerequisites are recorded so restore can fetch the
+origin-side objects before unbundling.  Tags, notes and unknown ref namespaces
+still force the full representation: there is no compatibility contract for
+reconstructing them yet, and silently dropping them is worse than a larger
+archive.
+
+The bundle is written next to the target index (``workspace-snapshots/
+target-bundles``) because records are applied before targets on restore.  The
+records archive already carries the index, so the bundle and the metadata that
+describes it travel in the same generation and are verified together.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .util import (
+    SnapshotError,
+    assert_safe_relpath,
+    ensure_dir,
+    git,
+    git_text,
+    sha256_file,
+    warn,
+)
+
+BUNDLE_DIRNAME = "target-bundles"
+STASH_SOURCE_REF = "refs/snapshot-restore/stash"
+UNBORN_HEAD_REF = "refs/snapshot-restore/unborn"
+
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def _text(proc) -> str:
+    return (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()
+
+
+def _is_sha(value: str) -> bool:
+    return bool(_SHA_RE.fullmatch(value))
+
+
+def _ref_kind(name: str) -> str:
+    if name.startswith("refs/heads/"):
+        return "head"
+    if name.startswith("refs/tags/"):
+        return "tag"
+    if name.startswith("refs/notes/"):
+        return "note"
+    if name.startswith("refs/remotes/"):
+        return "remote"
+    return "other"
+
+
+def commit_on_remote(repo_dir: Path, commit: str) -> bool:
+    """True when ``origin`` (the only remote slim restore fetches) has the commit.
+
+    R3159（D6）：`git branch -r --contains` also lists `upstream` and any other
+    remote.  A commit reachable only from a non-origin remote made the target
+    look slim-safe, but restore fetches from the recorded origin URL and fell
+    back to a synthetic local commit, silently replacing the real history.
+    Only origin's remote-tracking refs prove restore can fetch it.
+    """
+    if not commit or not _is_sha(commit):
+        return False
+    proc = git(repo_dir, "branch", "-r", "--contains", commit, timeout=30)
+    text = (proc.stdout or b"").decode("utf-8", "replace")
+    return any(
+        line.strip().startswith("origin/")
+        for line in text.splitlines()
+        if line.strip()
+    )
+
+
+def _stash_entries(repo_dir: Path) -> list[dict[str, str]]:
+    """Return refs/stash reflog entries, oldest first.
+
+    ``refs/stash`` only points at the newest entry; older stashes live in the
+    reflog.  Persisting just the ref would silently drop them, so the reflog is
+    the source of truth here.  Stash messages are stored so restore can rebuild
+    ``git stash list`` with ``git stash store -m``.
+    """
+    proc = git(repo_dir, "stash", "list", "--format=%H%x00%gs", timeout=30)
+    if proc.returncode != 0:
+        # An unreadable stash list must not look like "no stashes": a slim
+        # archive would then drop the user's work without a trace.
+        raise SnapshotError(f"cannot list stashes in {repo_dir}")
+    entries: list[dict[str, str]] = []
+    for raw in (proc.stdout or b"").decode("utf-8", "replace").splitlines():
+        commit, sep, message = raw.partition("\0")
+        if not sep or not _is_sha(commit):
+            continue
+        entries.append({"commit": commit, "message": message})
+    entries.reverse()
+    return entries
+
+
+def ref_state(repo_dir: Path) -> dict[str, Any]:
+    """Describe the refs that a slim restore has to reconstruct.
+
+    Remote-tracking refs are included in the digest (they decide whether an
+    extra branch counts as fetchable) but never recreated except for the
+    current branch.  ``refs/stash`` is represented by the reflog entries, not
+    the ref itself.
+    """
+    branch = git_text(repo_dir, "symbolic-ref", "--short", "HEAD", timeout=15)
+    commit = git_text(repo_dir, "rev-parse", "HEAD", timeout=15)
+    refs: list[dict[str, str]] = []
+    proc = git(
+        repo_dir,
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(objecttype)",
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        # Enumerating refs is how the slim plan proves nothing is dropped.
+        # Treat a failure as "cannot prove", never as "no refs".
+        raise SnapshotError(f"cannot enumerate refs in {repo_dir}")
+    for raw in (proc.stdout or b"").decode("utf-8", "replace").splitlines():
+        name, sep1, rest = raw.partition("\0")
+        sha, sep2, object_type = rest.partition("\0")
+        if not (sep1 and sep2) or not name or name == "refs/stash":
+            continue
+        refs.append(
+            {
+                "name": name,
+                "commit": sha,
+                "kind": _ref_kind(name),
+                "type": object_type,
+            }
+        )
+    refs.sort(key=lambda item: item["name"])
+    return {
+        "branch": branch,
+        "commit": commit,
+        "refs": refs,
+        "stashes": _stash_entries(repo_dir),
+    }
+
+
+def state_digest(state: dict[str, Any]) -> str:
+    payload = json.dumps(
+        state, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(payload.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _bundle_label(name: str, nested_dir: str = "") -> str:
+    if not nested_dir:
+        return name
+    digest = hashlib.sha1(nested_dir.encode("utf-8", "surrogateescape")).hexdigest()[:12]
+    return f"{name}__nested-{digest}"
+
+
+def bundle_label(name: str, nested_dir: str = "") -> str:
+    """Public wrapper used by the index for deterministic bundle names."""
+    return _bundle_label(name, nested_dir)
+
+
+def _boundary(repo_dir: Path, revs: list[str]) -> list[str] | None:
+    proc = git(
+        repo_dir,
+        "rev-list",
+        "--boundary",
+        *revs,
+        "--not",
+        "--remotes=origin",
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        return None
+    out: list[str] = []
+    for raw in (proc.stdout or b"").decode("utf-8", "replace").splitlines():
+        line = raw.strip()
+        if line.startswith("-") and _is_sha(line[1:]):
+            out.append(line[1:])
+    return sorted(set(out))
+
+
+def _create_bundle(
+    repo_dir: Path,
+    bundle_dir: Path,
+    label: str,
+    revs: list[str],
+) -> dict[str, Any] | None:
+    ensure_dir(bundle_dir)
+    dest = bundle_dir / f"{label}.bundle"
+    tmp = bundle_dir / f".{label}.bundle.tmp-{os.getpid()}"
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    proc = git(
+        repo_dir,
+        "bundle",
+        "create",
+        str(tmp),
+        *revs,
+        "--not",
+        "--remotes=origin",
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        warn(f"cannot bundle local refs for {repo_dir.name}: {_text(proc)[-500:]}")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+    verify = git(repo_dir, "bundle", "verify", str(tmp), timeout=120)
+    if verify.returncode != 0:
+        warn(f"local-ref bundle for {repo_dir.name} failed verification: {_text(verify)[-500:]}")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+    prereqs = _boundary(repo_dir, revs)
+    if prereqs is None:
+        warn(f"cannot compute prerequisites for {repo_dir.name} local-ref bundle")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+    digest = sha256_file(tmp)
+    size = tmp.stat().st_size
+    os.replace(tmp, dest)
+    return {
+        "bundle": f"{BUNDLE_DIRNAME}/{dest.name}",
+        "bundle_sha256": digest,
+        "bundle_bytes": size,
+        "bundle_prereqs": prereqs,
+    }
+
+
+def plan_refs(
+    repo_dir: Path,
+    bundle_dir: Path,
+    label: str,
+    *,
+    allow_bundled_current: bool = False,
+) -> dict[str, Any] | None:
+    """Plan how a slim restore can rebuild this repository's refs.
+
+    Returns ``None`` when the repository must stay in full mode (detached
+    HEAD, a tag/note/unknown ref namespace, a missing origin remote, or a
+    bundle that cannot be created/verified).  A nested repository may bundle
+    its *current* branch (``.probe/pcb-data`` is one ahead of ``origin``);
+    the top-level current branch must remain origin-reachable because restore
+    uses it for the working checkout.
+    """
+    try:
+        state = ref_state(repo_dir)
+    except SnapshotError as exc:
+        warn(f"cannot plan local refs for {repo_dir.name}: {exc}")
+        return None
+    branch = str(state.get("branch") or "")
+    commit = str(state.get("commit") or "")
+    if not branch or not commit:
+        return None
+
+    refs: list[dict[str, str]] = []
+    bundle_revs: list[str] = []
+    current_ref = f"refs/heads/{branch}"
+    for item in state.get("refs") or []:
+        name = str(item.get("name") or "")
+        sha = str(item.get("commit") or "")
+        kind = str(item.get("kind") or "")
+        if name == "refs/stash" or name.startswith("refs/remotes/"):
+            continue
+        if kind != "head":
+            # Tags, notes and unknown ref namespaces have no reconstruction
+            # contract yet.  Fail closed instead of dropping them.
+            return None
+        if name == current_ref:
+            continue
+        if not _is_sha(sha):
+            return None
+        source = "origin" if commit_on_remote(repo_dir, sha) else "bundle"
+        refs.append({"name": name, "commit": sha, "source": source})
+        if source == "bundle":
+            bundle_revs.append(name)
+
+    current_source = "origin" if commit_on_remote(repo_dir, commit) else "bundle"
+    if current_source == "bundle":
+        if not allow_bundled_current:
+            return None
+        bundle_revs.append(current_ref)
+
+    stashes = list(state.get("stashes") or [])
+    if stashes:
+        # `refs/stash` gives the bundle a named ref fetch can ask for; the
+        # individual reflog commits keep every older stash in the pack.
+        bundle_revs.append("refs/stash")
+        bundle_revs.extend(str(item.get("commit") or "") for item in stashes)
+
+    # Keep the first occurrence; duplicate revs are harmless but make the
+    # bundle header noisy and the boundary scan slower.
+    bundle_revs = list(dict.fromkeys(bundle_revs))
+    bundle: dict[str, Any] = {
+        "bundle": "",
+        "bundle_sha256": "",
+        "bundle_bytes": 0,
+        "bundle_prereqs": [],
+    }
+    if bundle_revs:
+        created = _create_bundle(repo_dir, bundle_dir, label, bundle_revs)
+        if created is None:
+            return None
+        bundle.update(created)
+
+    return {
+        "commit": commit,
+        "current_source": current_source,
+        "refs": refs,
+        "stashes": stashes,
+        "refs_digest": state_digest(state),
+        **bundle,
+    }
+
+
+def resolve_bundle(root: Path, rel: str) -> Path:
+    """Resolve a bundle path recorded in the index and keep it under root."""
+    assert_safe_relpath(rel)
+    parts = Path(rel).parts
+    if not parts or parts[0] != BUNDLE_DIRNAME:
+        raise SnapshotError(f"unsafe local-ref bundle path: {rel!r}")
+    return root / rel
+
+
+def _has_commit(repo_dir: Path, commit: str) -> bool:
+    if not _is_sha(commit):
+        return False
+    proc = git(repo_dir, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
+    return proc.returncode == 0
+
+
+def _fetch_shas(repo_dir: Path, shas: list[str]) -> None:
+    if not shas:
+        return
+    proc = git(
+        repo_dir,
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--depth=1",
+        "origin",
+        *shas,
+        timeout=180,
+    )
+    if proc.returncode == 0:
+        return
+    failures: list[str] = []
+    for sha in shas:
+        if _has_commit(repo_dir, sha):
+            continue
+        one = git(
+            repo_dir,
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--depth=1",
+            "origin",
+            sha,
+            timeout=120,
+        )
+        if one.returncode != 0 and not _has_commit(repo_dir, sha):
+            failures.append(sha)
+    if failures:
+        raise SnapshotError(
+            "slim restore: cannot fetch local-ref prerequisites from origin: "
+            + ", ".join(sha[:12] for sha in failures[:6])
+        )
+
+
+def _valid_refname(repo_dir: Path, name: str) -> bool:
+    if not name.startswith(("refs/heads/", "refs/tags/", "refs/notes/")):
+        return False
+    if "\0" in name or ".." in name:
+        return False
+    proc = git(repo_dir, "check-ref-format", name, timeout=10)
+    return proc.returncode == 0
+
+
+def _bundle_refspecs(
+    info: dict[str, Any], current_branch: str, current_source: str
+) -> list[str]:
+    specs: list[str] = []
+    for item in info.get("refs") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("source") or "") != "bundle":
+            continue
+        name = str(item.get("name") or "")
+        specs.append(f"+{name}:{name}")
+    if current_source == "bundle":
+        specs.append(f"+refs/heads/{current_branch}:refs/heads/{current_branch}")
+    if info.get("stashes"):
+        specs.append(f"+refs/stash:{STASH_SOURCE_REF}")
+    return specs
+
+
+def restore_refs(
+    repo_dir: Path,
+    info: dict[str, Any],
+    bundle_root: Path,
+    *,
+    current_branch: str = "",
+    current_source: str = "",
+) -> None:
+    """Recreate extra refs and stashes recorded by :func:`plan_refs`.
+
+    Legacy entries (before R3229) simply have no ``refs``/``stashes``/bundle
+    fields; the call is then a no-op and the old rebuild path is unchanged.
+    Missing or corrupt bundles fail closed: a slim archive has no ``.git`` to
+    fall back to, and silently dropping a user stash would be data loss.
+    """
+    refs = [item for item in (info.get("refs") or []) if isinstance(item, dict)]
+    stashes = [item for item in (info.get("stashes") or []) if isinstance(item, dict)]
+    bundle_rel = str(info.get("bundle") or "")
+    if not refs and not stashes and not bundle_rel:
+        return
+
+    if current_source not in ("", "origin", "bundle"):
+        raise SnapshotError(f"slim restore: unknown current source {current_source!r}")
+    if current_source == "bundle" and not current_branch:
+        raise SnapshotError("slim restore: bundled current branch has no branch name")
+    if (stashes or current_source == "bundle") and not bundle_rel:
+        raise SnapshotError("slim restore: rebuilt refs reference a missing bundle")
+
+    for item in refs:
+        name = str(item.get("name") or "")
+        sha = str(item.get("commit") or "")
+        source = str(item.get("source") or "")
+        if not _valid_refname(repo_dir, name):
+            raise SnapshotError(f"slim restore: unsafe local ref {name!r}")
+        if not _is_sha(sha):
+            raise SnapshotError(f"slim restore: invalid commit for {name!r}")
+        if source not in ("origin", "bundle"):
+            raise SnapshotError(f"slim restore: unknown source for local ref {name!r}")
+        if source == "bundle" and not bundle_rel:
+            raise SnapshotError(f"slim restore: bundled ref {name!r} has no bundle")
+
+    for item in stashes:
+        sha = str(item.get("commit") or "")
+        if not _is_sha(sha):
+            raise SnapshotError(f"slim restore: invalid stash commit {sha!r}")
+        if "\0" in str(item.get("message") or ""):
+            raise SnapshotError("slim restore: invalid stash message")
+
+    prereqs = [str(raw or "") for raw in info.get("bundle_prereqs") or []]
+    for sha in prereqs:
+        if not _is_sha(sha):
+            raise SnapshotError(f"slim restore: invalid bundle prerequisite {sha!r}")
+
+    missing: list[str] = []
+    for item in refs:
+        if str(item.get("source") or "") == "origin":
+            sha = str(item.get("commit") or "")
+            if not _has_commit(repo_dir, sha):
+                missing.append(sha)
+    for sha in prereqs:
+        if not _has_commit(repo_dir, sha):
+            missing.append(sha)
+    missing = list(dict.fromkeys(missing))
+    if missing:
+        _fetch_shas(repo_dir, missing)
+
+    if bundle_rel:
+        bundle = resolve_bundle(bundle_root, bundle_rel)
+        if not bundle.is_file():
+            raise SnapshotError(f"slim restore: local-ref bundle is missing: {bundle_rel}")
+        want = str(info.get("bundle_sha256") or "")
+        if not want:
+            raise SnapshotError(f"slim restore: local-ref bundle has no checksum: {bundle_rel}")
+        if sha256_file(bundle) != want:
+            raise SnapshotError(f"slim restore: local-ref bundle checksum mismatch: {bundle_rel}")
+        specs = _bundle_refspecs(info, current_branch, current_source)
+        if not specs:
+            raise SnapshotError(
+                f"slim restore: local-ref bundle records no refs: {bundle_rel}"
+            )
+        # `git fetch` refuses to update the checked-out branch, and a fresh
+        # `git init` points HEAD at the default branch even before it exists.
+        if current_source == "bundle":
+            git(repo_dir, "symbolic-ref", "HEAD", UNBORN_HEAD_REF, timeout=15)
+        proc = git(
+            repo_dir,
+            "fetch",
+            "--no-tags",
+            str(bundle),
+            *specs,
+            timeout=300,
+        )
+        if proc.returncode != 0:
+            raise SnapshotError(
+                f"slim restore: cannot unbundle local refs ({bundle_rel}): {_text(proc)[-500:]}"
+            )
+
+    for item in refs:
+        name = str(item.get("name") or "")
+        sha = str(item.get("commit") or "")
+        if not _has_commit(repo_dir, sha):
+            raise SnapshotError(f"slim restore: local ref object is missing: {name}")
+        proc = git(repo_dir, "update-ref", name, sha, timeout=15)
+        if proc.returncode != 0:
+            raise SnapshotError(
+                f"slim restore: cannot restore ref {name!r}: {_text(proc)[-300:]}"
+            )
+
+    if current_source == "bundle" and not _has_commit(repo_dir, str(info.get("commit") or "")):
+        raise SnapshotError(
+            f"slim restore: bundled current commit is missing: {str(info.get('commit') or '')[:12]}"
+        )
+
+    for item in stashes:
+        sha = str(item.get("commit") or "")
+        message = str(item.get("message") or "")
+        if not _has_commit(repo_dir, sha):
+            raise SnapshotError(f"slim restore: local stash object is missing: {sha[:12]}")
+        proc = git(repo_dir, "stash", "store", "-m", message, sha, timeout=30)
+        if proc.returncode != 0:
+            raise SnapshotError(
+                f"slim restore: cannot restore stash {sha[:12]}: {_text(proc)[-300:]}"
+            )
+
+    if stashes:
+        git(repo_dir, "update-ref", "-d", STASH_SOURCE_REF, timeout=15)

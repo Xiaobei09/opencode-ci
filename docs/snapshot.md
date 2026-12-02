@@ -17,6 +17,7 @@ The implementation lives in:
 .github/scripts/snapshot/envsync.py     live env-sync branch adapter + seed cache
 .github/scripts/snapshot/retention.py   per-run archive retention (repo bundles)
 .github/scripts/snapshot/targets_index.py  target indexing and fingerprints
+.github/scripts/snapshot/target_refs.py local Git refs/stash bundle plan + restore
 .github/scripts/snapshot/util.py        process, filesystem and GitHub helpers
 ```
 
@@ -247,17 +248,48 @@ packing so a file appended during env-sync is represented by the archive.
 
 `save-workspace-snapshots.sh` indexes every target workspace with a `.git`:
 
-* `dirtar-slim` — the commit is reachable from `origin`, the worktree is clean,
-  and `.git` has no refs beyond the current branch/remote-tracking; `.git` is
-  omitted and rebuilt by fetching the commit/branch on restore.
-* `dirtar` — the commit is not reachable, or `.git` holds local branches/tags/
-  stashes/notes; the full `.git` is archived so history that cannot be fetched
-  again is preserved.
+* `dirtar-slim` — the current branch is reachable from `origin` (top level) or
+  can be reconstructed from a bundle (nested), there is no staged/unmerged/
+  linked-worktree state, and every other local ref is either fetchable by SHA
+  (`refs/heads/*` reachable from `origin`) or packable into a bundle. `.git` is
+  omitted; restore fetches the current commit and rebuilds the extra refs and
+  stashes from the records-carried bundle. Nested repositories are planned one
+  by one: one that cannot be rebuilt keeps its `.git` inside the target tar
+  while the parent still stays slim.
+* `dirtar` — the current branch is not reachable, the repository has a tag,
+  note, detached HEAD or other unknown ref namespace, or it holds staged/
+  unmerged state or a linked worktree; the full `.git` is archived so history
+  that cannot be fetched again is preserved.
+
+R3229 之前，任何本地分支/tag/stash 都会把目标钉在全量模式，proxyip 与 PCB
+的 `.git` 各约 844MB/860MB（其中 `.probe/pcb-data` 的嵌套 `.git` 约 542MB），
+压缩后仍占目标包的大头。现在索引为每个 slim 仓库增加
+`current_source`、`refs`、`stashes`、`refs_digest` 与 `bundle`/
+`bundle_sha256`/`bundle_prereqs`：origin 可达的分支按 SHA 取回，其余分支
+和用户 stash（按 reflog 从旧到新）写入
+`workspace-snapshots/target-bundles/<target>.bundle`。bundle 属于 records
+段，恢复时先应用 records 再应用 targets，因此解包目标时一定已经就位。
+`refs_digest` 是 `branch`/`commit`/refs/stash reflog 的摘要；`refresh_fingerprints`
+发现 ref 漂移、bundle 丢失或校验不符时会整表重建。旧 bundle 在重建后由
+索引清理，避免上一代的 bundle 被下一代误用。
+
+2026-12-02 用线上四个目标实测：上一代 targets 段为 2,290,644,681 B
+（8 个 256MiB 分片 + 尾片）；R3229 计划后实际 `tar.zst` 为 206,649,515 B
+（197.1 MiB，4.6s），bundle 一起打进的 records 段为 49,474,134 B
+（47.2 MiB，未清理内部 stash 的上界）。同一批 bundle 在全新空仓库里用
+真实 origin 恢复通过：proxyip 的本地分支/5 个 stash、PCB 的 2 个本地分支/
+6 个 stash，以及 `.probe/pcb-data`（519MB `.git`，25MB bundle）和 `pcb`
+（8.8MB `.git`，6.8MB bundle）的当前分支都逐 SHA 一致。targets+bundles
+从约 2.29GB 降到约 244MB（内部 stash 清理后更低），低于 300MB 目标。
+
+tag、note 和未知 ref 命名空间没有重建契约，仍回退全量；不认识的 ref
+静默丢弃比多打一份 `.git` 更危险。staged blob、未合并索引和 linked
+worktree 的 `worktrees` 元数据也无法由 ref/bundle 重建，同样回退全量。
 
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
-条目只会让 `.git` 每轮多存一份修改，并让 `refs/stash` 永久把目标留在全量
-模式。索引会清理旧版本留下的内部条目，判据必须同时满足 reflog 消息为
+条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
+bundle）。索引会清理旧版本留下的内部条目，判据必须同时满足 reflog 消息为
 `snapshot` 且提交标题匹配 `On <branch>: snapshot-<epoch>`；用户自己的 stash
 （包括消息里带 `snapshot-数字` 的）保持不动。清理后如果仓库没有暂存/未合并
 内容，会对全量目标执行一次 `git gc --prune=now` 回收对象（`SNAPSHOT_TARGET_STASH_GC=0`
@@ -412,8 +444,14 @@ workspaces are swapped. If any target swap fails, both the target moves and the
 records moves are rolled back.
 
 For each slim target, restore rebuilds `.git` by fetching the recorded commit
-(falling back to the branch). If the remote is unavailable, the extracted
-worktree is committed locally so the next save does not drop the workspace.
+(falling back to the branch). Legacy entries without the R3229 ref metadata keep
+the old behaviour: if the remote is unavailable, the extracted worktree is
+committed locally so the next save does not drop the workspace. R3229 entries
+restore extra branches by SHA and re-create stashes from the records bundle
+(`git stash store` oldest first); a bundled current branch is fetched after
+detaching HEAD so Git will update it. A missing bundle, bad checksum, missing
+prerequisite or failed unbundle raises `SnapshotError` and rolls the target
+swap back instead of silently dropping local history.
 
 Fingerprints are checked after the swap. A mismatch means a writer touched the
 worktree while it was packed; the package itself was checksum-verified, so the

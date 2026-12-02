@@ -18,6 +18,7 @@ from snapshot.capture import Build, capture_targets  # noqa: E402
 from snapshot.config import Config  # noqa: E402
 from snapshot.pack import extract_tar  # noqa: E402
 from snapshot import restore  # noqa: E402
+from snapshot.util import SnapshotError, sha256_file  # noqa: E402
 from snapshot.targets_index import (  # noqa: E402
     entries_for_capture,
     fingerprint,
@@ -199,7 +200,7 @@ class SlimModeGitStateTest(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", str(self.origin))
         git(self.repo, "push", "-q", "-u", "origin", "main")
 
-    def _capture_and_restore(self, index: dict) -> None:
+    def _capture_and_restore(self, index: dict, *, expect_error: bool = False) -> None:
         build = Build.create(self.cfg, "r3120")
         self.addCleanup(build.cleanup)
         section = capture_targets(self.cfg, index, build)
@@ -212,7 +213,11 @@ class SlimModeGitStateTest(unittest.TestCase):
         stage = self.root / "stage"
         stage.mkdir(exist_ok=True)
         extract_tar([archive], stage, section.format, label="R3120 extract")
-        restore._apply_targets(self.cfg, stage, index)
+        if expect_error:
+            with self.assertRaises(SnapshotError):
+                restore._apply_targets(self.cfg, stage, index)
+        else:
+            restore._apply_targets(self.cfg, stage, index)
 
     def _store_snapshot_stash(self) -> str:
         """Recreate the stash an older snapshot round left behind."""
@@ -220,6 +225,16 @@ class SlimModeGitStateTest(unittest.TestCase):
         sha = git_text(self.repo, "stash", "create", "snapshot-1700000000")
         self.assertTrue(sha, "dirty worktree should produce a stash commit")
         git(self.repo, "stash", "store", "-m", "snapshot", sha)
+        return sha
+
+    def _local_branch_with_commit(self, branch: str = "keep-local") -> str:
+        """Create a local branch whose tip is not on origin (needs a bundle)."""
+        git(self.repo, "checkout", "-q", "-b", branch)
+        (self.repo / f"{branch}.txt").write_text("local\n", encoding="utf-8")
+        git(self.repo, "add", f"{branch}.txt")
+        git(self.repo, "commit", "-q", "-m", f"{branch} commit")
+        sha = git_text(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
         return sha
 
     def test_internal_snapshot_stash_is_pruned_and_user_stash_survives(self) -> None:
@@ -230,12 +245,24 @@ class SlimModeGitStateTest(unittest.TestCase):
         self.assertEqual(len(git_text(self.repo, "stash", "list").splitlines()), 2)
 
         entry = index_targets(self.cfg)["snapshots"][0]
-        self.assertEqual(entry["mode"], "dirtar", "用户 stash 仍必须回退全量")
+        self.assertEqual(entry["mode"], "dirtar-slim", "用户 stash 应由 bundle 携带")
+        self.assertTrue(entry["bundle"], "用户 stash 必须写入本地 ref bundle")
+        self.assertEqual(
+            [s["message"] for s in entry["stashes"]], ["On main: keep-stash"]
+        )
         listing = git_text(self.repo, "stash", "list")
         self.assertIn("keep-stash", listing)
         self.assertNotIn("snapshot-", listing, "内部快照 stash 不得继续堆积")
         self.assertEqual(
             git(self.repo, "show", "refs/stash:f.txt").stdout, "user-wip\n"
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertIn("keep-stash", git_text(restored, "stash", "list"))
+        self.assertEqual(
+            git(restored, "show", "refs/stash:f.txt").stdout, "user-wip\n",
+            "恢复后的 stash 内容必须原样保留",
         )
 
     def test_user_stash_whose_message_starts_with_snapshot_is_preserved(self) -> None:
@@ -276,7 +303,12 @@ class SlimModeGitStateTest(unittest.TestCase):
         (self.repo / "new.txt").write_text("untracked\n", encoding="utf-8")
 
         entry = index_targets(self.cfg)["snapshots"][0]
-        self.assertEqual(entry["mode"], "dirtar")
+        self.assertEqual(entry["mode"], "dirtar-slim")
+        self.assertEqual(
+            [ref["name"] for ref in entry["refs"]],
+            ["refs/heads/keep-local"],
+            "本地分支必须写进索引（此分支 tip 已在 origin，无需 bundle）",
+        )
         self.assertEqual(
             git_text(self.repo, "stash", "list"), "", "索引阶段不得创建内部 stash"
         )
@@ -288,6 +320,11 @@ class SlimModeGitStateTest(unittest.TestCase):
         )
         self.assertEqual(
             (restored / "new.txt").read_text(encoding="utf-8").strip(), "untracked"
+        )
+        self.assertEqual(
+            git(restored, "branch", "--list", "keep-local").stdout.strip(),
+            "keep-local",
+            "脏工作树不能成为丢本地分支的理由",
         )
 
     def test_stash_cleanup_keeps_index_only_blobs(self) -> None:
@@ -382,8 +419,8 @@ class SlimModeGitStateTest(unittest.TestCase):
             "refresh 回退全量后，恢复出的暂存版本不得被 HEAD 覆盖",
         )
 
-    def test_local_branch_forces_full_mode_and_survives_restore(self) -> None:
-        """R3150（D6）：slim 重建只取当前分支，本地分支/提交不得丢失。"""
+    def test_local_branch_is_bundled_and_survives_restore(self) -> None:
+        """R3229（D6）：本地分支不再强制全量，改由 refs bundle 重建。"""
         git(self.repo, "checkout", "-q", "-b", "keep-local")
         (self.repo / "local.txt").write_text("local\n", encoding="utf-8")
         git(self.repo, "add", "local.txt")
@@ -394,9 +431,21 @@ class SlimModeGitStateTest(unittest.TestCase):
         entry = index_targets(self.cfg)["snapshots"][0]
         self.assertEqual(
             entry["mode"],
-            "dirtar",
-            "本地分支只存在于 .git，slim 包必须回退全量",
+            "dirtar-slim",
+            "本地分支可写入 bundle，不再需要整份 .git",
         )
+        self.assertTrue(entry["bundle"], "本地分支必须写入本地 ref bundle")
+        self.assertEqual(
+            entry["refs"],
+            [
+                {
+                    "name": "refs/heads/keep-local",
+                    "commit": local_commit,
+                    "source": "bundle",
+                }
+            ],
+        )
+        self.assertEqual(entry["current_source"], "origin")
 
         self._capture_and_restore(index_targets(self.cfg))
         restored = self.targets / "demo"
@@ -410,39 +459,185 @@ class SlimModeGitStateTest(unittest.TestCase):
             "local\n",
         )
 
-    def test_local_tag_and_stash_force_full_mode_and_survive_restore(self) -> None:
-        """R3150（D6）：tag/stash 与本地分支同属 slim 无法重建的 .git 状态。"""
+    def test_local_tag_still_forces_full_mode_and_survives_restore(self) -> None:
+        """R3229（D6）：tag/notes 尚无重建契约，仍必须保留整份 .git。"""
         git(self.repo, "tag", "keep-tag")
-        (self.repo / "f.txt").write_text("stashed\n", encoding="utf-8")
-        git(self.repo, "stash", "push", "-q", "-m", "keep-stash")
 
         entry = index_targets(self.cfg)["snapshots"][0]
-        self.assertEqual(entry["mode"], "dirtar", "本地 tag/stash 必须回退全量")
+        self.assertEqual(entry["mode"], "dirtar", "本地 tag 必须回退全量")
+        self.assertTrue(entry["nested"] == [])
 
         self._capture_and_restore(index_targets(self.cfg))
         restored = self.targets / "demo"
         self.assertEqual(git(restored, "tag", "--list", "keep-tag").stdout.strip(), "keep-tag")
-        self.assertIn("keep-stash", git(restored, "stash", "list").stdout)
-        self.assertEqual(git(restored, "show", "refs/stash:f.txt").stdout, "stashed\n")
 
-    def test_refresh_rechecks_local_branch_before_pack(self) -> None:
-        """R3150（D6）：index 到 pack 之间新增本地分支也必须回退全量。"""
+    def test_refresh_reindexes_when_local_branch_appears(self) -> None:
+        """R3229（D6）：index 到 pack 之间新增本地分支必须重建 refs/bundle。"""
         entry = index_targets(self.cfg)["snapshots"][0]
         self.assertEqual(entry["mode"], "dirtar-slim", "干净工作树应先走 slim")
+        self.assertEqual(entry["refs"], [])
 
         git(self.repo, "branch", "keep-local")
         refreshed = refresh_fingerprints(self.cfg)
+        slim = refreshed["snapshots"][0]
+        self.assertEqual(slim["mode"], "dirtar-slim")
         self.assertEqual(
-            refreshed["snapshots"][0]["mode"],
-            "dirtar",
-            "pre-pack refresh 必须重新检查本地 refs，不能沿用旧 slim 模式",
+            [ref["name"] for ref in slim["refs"]],
+            ["refs/heads/keep-local"],
+            "pre-pack refresh 必须把新本地分支写进索引",
         )
+        self.assertEqual(
+            slim["refs"][0]["source"], "origin",
+            "分支 tip 在 origin 上时按 SHA 取回即可，不必生成 bundle",
+        )
+        self.assertEqual(slim["bundle"], "")
 
         self._capture_and_restore(refreshed)
         restored = self.targets / "demo"
         self.assertEqual(
             git(restored, "branch", "--list", "keep-local").stdout.strip(),
             "keep-local",
+        )
+
+    def test_refresh_recreates_tampered_bundle(self) -> None:
+        """R3229（D6）：bundle 在 pack 前损坏/被替换时必须重建。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
+        self.assertTrue(bundle.is_file())
+        bundle.write_bytes(bundle.read_bytes() + b"tamper")
+        self.assertNotEqual(sha256_file(bundle), entry["bundle_sha256"])
+
+        refreshed = refresh_fingerprints(self.cfg)
+        new_entry = refreshed["snapshots"][0]
+        self.assertEqual(new_entry["mode"], "dirtar-slim")
+        self.assertEqual(sha256_file(bundle), new_entry["bundle_sha256"])
+        self.assertEqual(
+            git_text(self.repo, "branch", "--list", "keep-local").strip(),
+            "keep-local",
+            "重建索引不能改动目标仓库",
+        )
+
+    def test_nested_current_branch_is_bundled_and_survives_restore(self) -> None:
+        """R3229（D6）：嵌套仓当前分支不在 origin 时由 bundle 重建。"""
+        nested_origin = self.root / "nested-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(nested_origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(nested_origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        nested = self.repo / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        git(nested, "checkout", "-q", "-b", "main")
+        (nested / "base.txt").write_text("base\n", encoding="utf-8")
+        git(nested, "add", "base.txt")
+        git(nested, "commit", "-q", "-m", "base")
+        git(nested, "remote", "add", "origin", str(nested_origin))
+        git(nested, "push", "-q", "-u", "origin", "main")
+        git(nested, "checkout", "-q", "-b", "nested-local")
+        (nested / "nested-local.txt").write_text("branch\n", encoding="utf-8")
+        git(nested, "add", "nested-local.txt")
+        git(nested, "commit", "-q", "-m", "nested local branch")
+        nested_branch_commit = git_text(nested, "rev-parse", "HEAD")
+        git(nested, "checkout", "-q", "main")
+        (nested / "data.txt").write_text("unpublished\n", encoding="utf-8")
+        git(nested, "add", "data.txt")
+        git(nested, "commit", "-q", "-m", "data")
+        nested_commit = git_text(nested, "rev-parse", "HEAD")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim")
+        self.assertEqual(len(entry["nested"]), 1)
+        nested_entry = entry["nested"][0]
+        self.assertEqual(nested_entry["dir"], "nested")
+        self.assertEqual(nested_entry["current_source"], "bundle")
+        self.assertTrue(nested_entry["bundle"])
+        self.assertEqual(
+            nested_entry["refs"],
+            [
+                {
+                    "name": "refs/heads/nested-local",
+                    "commit": nested_branch_commit,
+                    "source": "bundle",
+                }
+            ],
+            "当前分支由 current_source 携带，额外本地分支单独记录",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo" / "nested"
+        self.assertEqual(git_text(restored, "rev-parse", "HEAD"), nested_commit)
+        self.assertEqual(
+            git_text(restored, "rev-parse", "nested-local"), nested_branch_commit
+        )
+        self.assertEqual(
+            (restored / "data.txt").read_text(encoding="utf-8").strip(),
+            "unpublished",
+        )
+        self.assertEqual(git_text(restored, "status", "--short"), "")
+
+    def test_missing_bundle_fails_closed(self) -> None:
+        """R3229（D6）：bundle 缺失时必须报错，不能静默丢本地分支。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        self.assertTrue(entry["bundle"])
+        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
+        self.assertTrue(bundle.is_file())
+        bundle.unlink()
+
+        self._capture_and_restore(index, expect_error=True)
+
+    def test_missing_target_keeps_its_bundle(self) -> None:
+        """R3229（D6）：目标临时缺失时索引保留旧条目，bundle 不能被清理。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
+        self.assertTrue(bundle.is_file())
+
+        with tempfile.TemporaryDirectory() as outside:
+            backup = Path(outside) / "demo"
+            shutil.move(str(self.repo), str(backup))
+            kept = index_targets(self.cfg)["snapshots"]
+            shutil.move(str(backup), str(self.repo))
+        self.assertEqual([item["dir"] for item in kept], ["demo"])
+        self.assertEqual(kept[0]["bundle"], entry["bundle"])
+        self.assertTrue(
+            bundle.is_file(),
+            "缺失目标的旧条目仍会被恢复使用，bundle 必须保留",
+        )
+
+    def test_local_only_nested_repo_keeps_git_in_parent_tar(self) -> None:
+        """R3229（D6）：无 origin 的嵌套仓无法取回 prereq，必须保留 .git。"""
+        nested = self.repo / "localnested"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        git(nested, "checkout", "-q", "-b", "main")
+        (nested / "n.txt").write_text("nested\n", encoding="utf-8")
+        git(nested, "add", "n.txt")
+        git(nested, "commit", "-q", "-m", "nested")
+        nested_commit = git_text(nested, "rev-parse", "HEAD")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim", "顶层仍可从 origin 重建")
+        self.assertEqual(
+            entry["nested"],
+            [],
+            "纯本地嵌套仓没有 owner 可作 prereq 来源，不能计划成 bundle",
+        )
+        self.assertEqual(
+            [item["dir"] for item in entry["nested_seen"]], [],
+            "未计划的嵌套仓不应出现在 seen 里",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo" / "localnested"
+        self.assertEqual(git_text(restored, "rev-parse", "HEAD"), nested_commit)
+        self.assertEqual(
+            (restored / "n.txt").read_text(encoding="utf-8").strip(), "nested"
         )
 
     def test_linked_worktree_forces_full_mode_and_survives_restore(self) -> None:

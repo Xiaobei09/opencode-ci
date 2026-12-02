@@ -273,6 +273,13 @@ def _entry_carry_key(entry: dict) -> str:
         (n for n in nested if isinstance(n, dict)),
         key=lambda n: str(n.get("dir") or ""),
     )
+    nested_seen = entry.get("nested_seen") or []
+    if not isinstance(nested_seen, list):
+        nested_seen = []
+    nested_seen = sorted(
+        (n for n in nested_seen if isinstance(n, dict)),
+        key=lambda n: str(n.get("dir") or ""),
+    )
     return json.dumps(
         {
             "dir": str(entry.get("dir") or ""),
@@ -285,6 +292,14 @@ def _entry_carry_key(entry: dict) -> str:
             "commit": str(entry.get("commit") or ""),
             "repo": str(entry.get("repo") or ""),
             "branch": str(entry.get("branch") or ""),
+            # R3229（D6）：slim 包不再携带 .git，本地分支/stash 只由 refs_digest
+            # 和 target-bundles/ 里的 bundle 描述。carry key 不含这些字段时，
+            # 本地 ref 变化后旧 slim 包会被复用，新 ref 在恢复后静默丢失。
+            "refs_digest": str(entry.get("refs_digest") or ""),
+            "bundle": str(entry.get("bundle") or ""),
+            "bundle_sha256": str(entry.get("bundle_sha256") or ""),
+            "current_source": str(entry.get("current_source") or ""),
+            "nested_seen": nested_seen,
             "nested": nested,
         },
         sort_keys=True,

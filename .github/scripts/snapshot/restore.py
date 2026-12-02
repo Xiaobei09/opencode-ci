@@ -31,6 +31,7 @@ from .pack import (
     sqlite_quick_check,
 )
 from .store import LegacyMeta, ReleaseStore, _parse_iso
+from .target_refs import restore_refs
 from .targets_index import (
     SAFE_DIR_RE,
     fingerprint,
@@ -693,15 +694,61 @@ def _apply_records(cfg: Config, stage: Path) -> tuple[list[tuple[Path, Path | No
     return moves, backup
 
 
+def _slim_has_refs(info: dict[str, Any]) -> bool:
+    """True when the entry carries the R3229 ref/bundle contract."""
+    return bool(
+        info.get("current_source")
+        or info.get("refs")
+        or info.get("stashes")
+        or info.get("bundle")
+        or info.get("refs_digest")
+    )
+
+
+def _slim_attach(
+    repo: Path, commit: str, branch: str, *, origin_tracking: bool
+) -> None:
+    """Point HEAD at the reconstructed commit and reset the extracted index."""
+    if branch:
+        git(repo, "update-ref", f"refs/heads/{branch}", commit, timeout=15)
+        git(repo, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=15)
+        if origin_tracking:
+            git(repo, "update-ref", f"refs/remotes/origin/{branch}", commit, timeout=15)
+    else:
+        git(repo, "update-ref", "--no-deref", "HEAD", commit, timeout=15)
+    git(repo, "reset", "-q", "--mixed", timeout=30)
+
+
+def _slim_fallback_commit(repo: Path, message: str) -> None:
+    """Keep the worktree usable when a legacy slim entry cannot fetch."""
+    git(repo, "add", "-A", timeout=120)
+    git(
+        repo,
+        "-c",
+        "user.name=opencode-ci",
+        "-c",
+        "user.email=opencode-ci@users.noreply.github.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        message,
+        timeout=120,
+    )
+
+
 def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
     name = str(entry["dir"])
     target = cfg.targets_dir / name
     if not target.is_dir():
         raise SnapshotError(f"slim target {name} missing after extraction")
+    bundle_root = cfg.sessions_dir / "workspace-snapshots"
     if not (target / ".git").exists():
         remote = str(entry.get("repo") or "")
         branch = str(entry.get("branch") or "")
         commit = str(entry.get("commit") or "")
+        current_source = str(entry.get("current_source") or "")
+        extended = _slim_has_refs(entry)
         git(target, "init", "-q", timeout=30)
         if remote:
             git(target, "remote", "add", "origin", remote, timeout=15)
@@ -714,32 +761,38 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
             if proc.returncode == 0 and commit:
                 proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
                 ok = proc2.returncode == 0
-        if ok and commit:
-            if branch:
-                git(target, "update-ref", f"refs/heads/{branch}", commit, timeout=15)
-                git(target, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=15)
-                git(target, "update-ref", f"refs/remotes/origin/{branch}", commit, timeout=15)
-            else:
-                git(target, "update-ref", "--no-deref", "HEAD", commit, timeout=15)
-            git(target, "reset", "-q", "--mixed", timeout=30)
+        if current_source == "bundle":
+            # R3229: the current branch is not on origin; restore_refs() fetches
+            # it from the recorded bundle and detaches HEAD first if needed.
+            pass
+        elif ok and commit:
+            _slim_attach(target, commit, branch, origin_tracking=True)
+        elif extended:
+            raise SnapshotError(
+                f"slim target {name}: cannot fetch current commit from origin "
+                "and the entry has no local-ref bundle for it"
+            )
         else:
             # Never leave a workspace without .git (the next save would drop it
             # from the index).  Keep the worktree as a local commit.
-            git(target, "add", "-A", timeout=120)
-            git(
-                target,
-                "-c",
-                "user.name=opencode-ci",
-                "-c",
-                "user.email=opencode-ci@users.noreply.github.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "snapshot restore fallback: remote fetch failed",
-                timeout=120,
-            )
+            _slim_fallback_commit(target, "snapshot restore fallback: remote fetch failed")
             warn(f"slim target {name}: remote fetch failed; kept a local commit")
+        if extended:
+            restore_refs(
+                target,
+                entry,
+                bundle_root,
+                current_branch=branch,
+                current_source=current_source,
+            )
+            if current_source == "bundle":
+                if not commit or not (
+                    git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+                ):
+                    raise SnapshotError(
+                        f"slim target {name}: bundled current commit is missing: {commit[:12]}"
+                    )
+                _slim_attach(target, commit, branch, origin_tracking=False)
     for nested in entry.get("nested") or []:
         nd = str(nested.get("dir") or "")
         if not nd:
@@ -750,6 +803,8 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         remote = str(nested.get("repo") or "")
         branch = str(nested.get("branch") or "")
         commit = str(nested.get("commit") or "")
+        nested_source = str(nested.get("current_source") or "")
+        extended = _slim_has_refs(nested)
         git(sub, "init", "-q", timeout=30)
         if remote:
             git(sub, "remote", "add", "origin", remote, timeout=15)
@@ -761,30 +816,36 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
             proc = git(sub, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
             if proc.returncode == 0 and commit:
                 ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
-        if ok and commit:
-            if branch:
-                git(sub, "update-ref", f"refs/heads/{branch}", commit, timeout=15)
-                git(sub, "symbolic-ref", "HEAD", f"refs/heads/{branch}", timeout=15)
-                git(sub, "update-ref", f"refs/remotes/origin/{branch}", commit, timeout=15)
-            else:
-                git(sub, "update-ref", "--no-deref", "HEAD", commit, timeout=15)
-            git(sub, "reset", "-q", "--mixed", timeout=30)
-        else:
-            git(sub, "add", "-A", timeout=120)
-            git(
-                sub,
-                "-c",
-                "user.name=opencode-ci",
-                "-c",
-                "user.email=opencode-ci@users.noreply.github.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "slim restore fallback: nested remote fetch failed",
-                timeout=120,
+        if nested_source == "bundle":
+            # R3229: `.probe/pcb-data` is one commit ahead of origin.  Its
+            # current branch is reconstructed from the bundle below.
+            pass
+        elif ok and commit:
+            _slim_attach(sub, commit, branch, origin_tracking=True)
+        elif extended:
+            raise SnapshotError(
+                f"nested slim target {name}/{nd}: cannot fetch current commit "
+                "from origin and the entry has no local-ref bundle for it"
             )
+        else:
+            _slim_fallback_commit(sub, "slim restore fallback: nested remote fetch failed")
             warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
+        if extended:
+            restore_refs(
+                sub,
+                nested,
+                bundle_root,
+                current_branch=branch,
+                current_source=nested_source,
+            )
+            if nested_source == "bundle":
+                if not commit or not (
+                    git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+                ):
+                    raise SnapshotError(
+                        f"nested slim target {name}/{nd}: bundled current commit is missing: {commit[:12]}"
+                    )
+                _slim_attach(sub, commit, branch, origin_tracking=False)
 
 
 ALIASES_NAME = "aliases.json"

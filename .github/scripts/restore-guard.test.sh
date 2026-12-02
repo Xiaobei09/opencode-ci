@@ -107,8 +107,8 @@ ck "R3093 丢失 .git 的现有目标必须从索引移除/恢复不复活旧历
 ck "R3120 slim 丢失暂存/linked worktree 状态必须回退全量" \
   "$(grep -Fq 'def _has_staged_changes(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def _has_linked_worktree(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'slim_base = not _slim_loses_git_state(target, nested_candidate)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _slim_loses_git_state(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'and not _slim_loses_git_state(target)' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def test_staged_index_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_linked_worktree_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
@@ -117,7 +117,7 @@ ck "R3120 slim 丢失暂存/linked worktree 状态必须回退全量" \
 # _slim_loses_git_state 重新判定，否则 slim 包排除 .git 后 staged blob 被 HEAD 覆盖。
 ck "R3130 pre-pack refresh 必须重新检查暂存/linked worktree 状态" \
   "$(grep -Fq 'def refresh_fingerprints(cfg: Config) -> dict[str, Any]:' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'and _slim_loses_git_state(target, nested)' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'and _slim_loses_git_state(target)' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'if _has_unmerged(repo_dir):' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def test_refresh_rechecks_staged_index_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
@@ -131,22 +131,33 @@ ck "R3139 全量目标暂存 index 变化必须重打包 targets" \
      && grep -Fq 'entry["index"] = index_digest(cfg.targets_dir / str(entry.get("dir") or ""))' "$HERE/snapshotctl.py" \
      && grep -Fq 'def test_full_target_staged_index_change_forces_targets_repack' "$HERE/snapshot/tests/test_snapshot.py" \
      && echo 1 || echo 0)"
-# R3150（D6）：slim 只从 origin 重建当前分支；本地分支/tag/stash/notes 只在
-# .git，旧判据只查暂存/冲突/linked worktree，恢复后这些 refs 静默丢失。
-# 锁回退判据、嵌套检查与三条端到端夹具。
-ck "R3150 slim 丢失本地 refs 状态必须回退全量" \
-  "$(grep -Fq 'def _has_local_refs(repo_dir: Path) -> bool:' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'if _has_local_refs(repo_dir):' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'or _has_local_refs(repo_dir / str(n["dir"]))' "$HERE/snapshot/targets_index.py" \
-     && grep -Fq 'def test_local_branch_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_local_tag_and_stash_force_full_mode_and_survive_restore' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_refresh_rechecks_local_branch_before_pack' "$HERE/snapshot/tests/test_targets_index.py" \
+# R3229（D6）：slim 不再因为本地分支/用户 stash 回退全量。origin 可达的 ref
+# 按 SHA 取回，其余 ref 和 stash reflog 写入 target-bundles/；bundle 缺失/
+# 校验失败必须 fail closed。tag/notes 仍无重建契约，继续保留整份 .git。
+# 锁计划/恢复生产本体、嵌套 bundle、carry 摘要、重启漂移与端到端夹具。
+ck "R3229 slim 本地 refs/stash 由 bundle 重建且缺失即失败" \
+  "$(grep -Fq 'def plan_refs(' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'def restore_refs(' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'allow_bundled_current=True' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _refs_drifted(cfg: Config, repo_dir: Path, info: dict[str, Any]) -> bool:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _cleanup_bundles(bundle_dir: Path, keep: set[str]) -> None:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'raise SnapshotError(f"slim restore: local-ref bundle is missing: {bundle_rel}")' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq '"refs_digest": str(entry.get("refs_digest") or "")' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def test_local_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_local_tag_still_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_nested_current_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_missing_bundle_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_missing_target_keeps_its_bundle' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_local_only_nested_repo_keeps_git_in_parent_tar' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_refresh_recreates_tampered_bundle' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'R3229' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
 # R3159（D6）：`git branch -r --contains` 同时列出 upstream 等其它 remote；
 # slim 恢复只从记录的 origin 取对象。commit 仅 upstream 可达时旧判据误选
 # slim，恢复落合成提交、真实历史被替换。锁 origin 过滤与端到端夹具。
 ck "R3159 slim 可达性必须只认 origin" \
-  "$(grep -Fq 'line.strip().startswith("origin/")' "$HERE/snapshot/targets_index.py" \
+  "$(grep -Fq 'line.strip().startswith("origin/")' "$HERE/snapshot/target_refs.py" \
      && grep -Fq 'def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && echo 1 || echo 0)"
 # R3227（D6）：内部快照 stash 只是工作树副本，tar/index 已覆盖；它们会让 .git
@@ -207,7 +218,7 @@ ck "R3023 nested slim 重建行为/生产本体仍在（门禁自保护）" \
   "$(grep -Fq 'def test_nested_slim_rebuild_uses_production_fetch_and_update_ref' "$HERE/snapshot/tests/test_restore_nested.py" \
      && grep -Fq 'restore._rebuild_slim(' "$HERE/snapshot/tests/test_restore_nested.py" \
      && grep -Fq 'git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
-     && grep -Fq 'git(sub, "update-ref", f"refs/heads/{branch}", commit, timeout=15)' "$HERE/snapshot/restore.py" \
+     && grep -Fq '_slim_attach(sub, commit, branch, origin_tracking=True)' "$HERE/snapshot/restore.py" \
      && echo 1 || echo 0)"
 
 # R2972/R2973（D6）：行为测试模块必须和生产字面量一起被钉住，删测试类或

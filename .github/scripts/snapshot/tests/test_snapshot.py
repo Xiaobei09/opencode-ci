@@ -365,6 +365,59 @@ class SnapshotFlowTest(unittest.TestCase):
             "dirtar",
         )
 
+    def test_local_ref_change_forces_targets_repack(self) -> None:
+        # R3229（D6）：本地分支只影响 .git，工作树 fp 不变。carry key 若不含
+        # refs_digest/bundle，旧 slim 包会被复用，新分支在恢复后静默丢失。
+        self.publish()
+        first = self.manifests()[0]
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        beta = self.targets / "beta"
+        branch = _git(beta, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        _git(beta, "checkout", "-q", "-b", "keep-local")
+        (beta / "local.txt").write_text("local\n", encoding="utf-8")
+        _git(beta, "add", "local.txt")
+        _git(beta, "commit", "-qm", "local only")
+        local_sha = _git(beta, "rev-parse", "HEAD").stdout.strip()
+        _git(beta, "checkout", "-q", branch)
+
+        self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
+        newest = self.manifests()[0]
+        self.assertNotEqual(newest["generation"], first["generation"])
+        self.assertEqual(newest["targets"]["state"], "packed")
+        self.assertEqual(
+            newest["sources"]["targets_mode"], "mixed",
+            "alpha 无 remote 仍是全量，beta 的 slim 变化必须触发 targets 重打包",
+        )
+
+        index = json.loads(
+            (self.sessions / "workspace-snapshots/index.json").read_text(encoding="utf-8")
+        )
+        beta_entry = next(e for e in index["snapshots"] if e["dir"] == "beta")
+        self.assertEqual(
+            beta_entry["fp"], first_beta["fp"],
+            "工作树 fp 未变，repack 只能由本地 ref 元数据触发",
+        )
+        self.assertEqual(beta_entry["mode"], "dirtar-slim")
+        self.assertTrue(beta_entry["bundle"])
+        self.assertEqual(
+            beta_entry["refs"],
+            [
+                {
+                    "name": "refs/heads/keep-local",
+                    "commit": local_sha,
+                    "source": "bundle",
+                }
+            ],
+        )
+        self.assertTrue(
+            (self.sessions / "workspace-snapshots" / beta_entry["bundle"]).is_file()
+        )
+
     def test_full_target_staged_index_change_forces_targets_repack(self) -> None:
         # R3139（D6）：alpha 没有 remote，第一代是 dirtar 全量。暂存内容与工作树
         # 相同的 blob 只存在 .git/index；fingerprint 只看 HEAD/branch/工作树，

@@ -34,6 +34,14 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from .target_refs import (
+    BUNDLE_DIRNAME,
+    bundle_label,
+    commit_on_remote as _commit_on_remote,
+    plan_refs,
+    ref_state,
+    state_digest,
+)
 from .util import (
     SnapshotError,
     atomic_write_json,
@@ -44,6 +52,7 @@ from .util import (
     log,
     read_json,
     remove_tree,
+    sha256_file,
     warn,
 )
 
@@ -158,8 +167,8 @@ def _has_staged_changes(repo_dir: Path) -> bool:
 
 # R3227（D6）：索引阶段过去用 `git stash create/store` 把脏工作树复制进
 # refs/stash。tar 已经带工作树和 .git/index，恢复从不读 stash；这些内部
-# stash 只会让 .git 每轮多存一份修改，并把目标永久钉在 dirtar 全量模式
-# （_has_local_refs 看到 refs/stash 就回退全量）。只清理本工具创建的条目：
+# stash 只会让 .git 每轮多存一份修改，并把目标永久钉在 dirtar 全量模式。
+# 只清理本工具创建的条目：
 # `stash create` 的提交标题是 "On <branch>: snapshot-<epoch>"，`stash store`
 # 的 reflog 消息固定是 "snapshot"；用户自己 `git stash push -m snapshot-123`
 # 的 reflog 是 "On <branch>: ..."，两条同时匹配才删除。
@@ -266,70 +275,18 @@ def _has_linked_worktree(repo_dir: Path) -> bool:
     return False
 
 
-# R3150（D6）：dirtar-slim 只从 origin 重建当前分支；本地分支/tag/stash/notes
-# 只存在 .git，必须回退全量，否则恢复后静默丢失。
-def _has_local_refs(repo_dir: Path) -> bool:
-    """True when ``.git`` holds refs beyond the current branch/remote-tracking.
-
-    ``dirtar-slim`` reconstructs only the current branch from origin; local
-    branches, tags, stashes and notes would silently disappear.  Treat any
-    such ref as state the slim archive cannot carry, so those repositories
-    fall back to the full ``dirtar`` representation.
-    """
-    branch = git_text(repo_dir, "symbolic-ref", "--short", "HEAD", timeout=15)
-    if not branch:
-        # Detached HEAD also has no branch to fetch back; keep .git.
-        return True
-    proc = git(repo_dir, "for-each-ref", "--format=%(refname)", timeout=30)
-    if proc.returncode != 0:
-        # Cannot prove the slim archive is complete; fail closed.
-        return True
-    current = f"refs/heads/{branch}"
-    for raw in (proc.stdout or b"").splitlines():
-        ref = raw.decode("utf-8", "replace").strip()
-        if not ref or ref.startswith("refs/remotes/"):
-            continue
-        if ref == current:
-            continue
-        return True
-    return False
-
-
-def _slim_loses_git_state(repo_dir: Path, nested: list[dict[str, str]]) -> bool:
-    """True when the slim archive would drop state the worktree still needs."""
+# R3150（D6）/ R3229（D6）：slim 包不带 .git。暂存 blob、未合并索引和链接
+# 工作树的 worktrees 元数据只存在于 .git 里，无法用 refs/bundle 重建，这类
+# 仓库必须回退全量。本地分支/stash 已改由 target_refs 计划并写入小 bundle。
+def _slim_loses_git_state(repo_dir: Path) -> bool:
+    """True when the slim archive would drop state no bundle can carry."""
     if _has_linked_worktree(repo_dir):
         return True
     if _has_unmerged(repo_dir):
         return True
     if _has_staged_changes(repo_dir):
         return True
-    if _has_local_refs(repo_dir):
-        return True
-    return any(
-        _has_staged_changes(repo_dir / str(n["dir"]))
-        or _has_local_refs(repo_dir / str(n["dir"]))
-        for n in nested
-    )
-
-
-def _commit_on_remote(repo_dir: Path, commit: str) -> bool:
-    """True when ``origin`` (the only remote slim restore fetches) has the commit.
-
-    R3159（D6）：`git branch -r --contains` also lists `upstream` and any other
-    remote.  A commit reachable only from a non-origin remote made the target
-    look slim-safe, but `_rebuild_slim()` fetches from the recorded origin URL
-    and fell back to a synthetic local commit, silently replacing the real
-    history.  Only origin's remote-tracking refs prove restore can fetch it.
-    """
-    if not commit:
-        return False
-    proc = git(repo_dir, "branch", "-r", "--contains", commit, timeout=30)
-    text = (proc.stdout or b"").decode("utf-8", "replace")
-    return any(
-        line.strip().startswith("origin/")
-        for line in text.splitlines()
-        if line.strip()
-    )
+    return False
 
 
 def _nested_repos(repo_dir: Path) -> list[dict[str, str]]:
@@ -353,7 +310,10 @@ def _nested_repos(repo_dir: Path) -> list[dict[str, str]]:
         remote = git_text(nested, "remote", "get-url", "origin", timeout=15)
         branch = git_text(nested, "symbolic-ref", "--short", "HEAD", timeout=15)
         commit = git_text(nested, "rev-parse", "HEAD", timeout=15)
-        if not (remote and branch and commit and _commit_on_remote(nested, commit)):
+        if not (remote and branch and commit):
+            # A detached or purely local nested repository has no fetch base
+            # and may hold reflog-only history.  Keep its .git inside the
+            # parent tar instead of trusting a bundle to be complete.
             continue
         out.append(
             {
@@ -364,6 +324,146 @@ def _nested_repos(repo_dir: Path) -> list[dict[str, str]]:
             }
         )
     return out
+
+
+def _nested_keys(items: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Normalize nested-repo identity for index/carry/drift comparisons."""
+    keys: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        keys.append(
+            {
+                "dir": str(item.get("dir") or ""),
+                "repo": str(item.get("repo") or ""),
+                "branch": str(item.get("branch") or ""),
+                "commit": str(item.get("commit") or ""),
+            }
+        )
+    return sorted(keys, key=lambda item: item["dir"])
+
+
+def _bundle_path(cfg: Config, info: dict[str, Any]) -> Path | None:
+    rel = str(info.get("bundle") or "")
+    if not rel:
+        return None
+    parts = Path(rel).parts
+    if not parts or parts[0] != BUNDLE_DIRNAME:
+        return None
+    return cfg.sessions_dir / "workspace-snapshots" / rel
+
+
+def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:
+    """True when the recorded local-ref bundle exists and matches its digest."""
+    rel = str(info.get("bundle") or "")
+    if not rel:
+        # A bundled current branch, stash or ref without a bundle is broken.
+        needs_bundle = bool(
+            info.get("stashes")
+            or str(info.get("current_source") or "") == "bundle"
+            or any(
+                isinstance(item, dict) and str(item.get("source") or "") == "bundle"
+                for item in info.get("refs") or []
+            )
+        )
+        return not needs_bundle
+    path = _bundle_path(cfg, info)
+    want = str(info.get("bundle_sha256") or "")
+    if path is None or not want or not path.is_file():
+        return False
+    try:
+        return sha256_file(path) == want
+    except OSError:
+        return False
+
+
+def _plan_nested_repos(
+    repo_dir: Path,
+    candidates: list[dict[str, str]],
+    bundle_dir: Path,
+    label: str,
+) -> list[dict[str, Any]]:
+    """Plan nested repos; ones that cannot be rebuilt keep their .git in the tar."""
+    planned: list[dict[str, Any]] = []
+    for candidate in candidates:
+        nd = str(candidate.get("dir") or "")
+        if not nd:
+            continue
+        sub = repo_dir / nd
+        if _slim_loses_git_state(sub):
+            log(f"keep {label}/{nd}/.git in archive: staged/unmerged/linked state")
+            continue
+        plan = plan_refs(
+            sub,
+            bundle_dir,
+            bundle_label(label, nd),
+            # `.probe/pcb-data` is one commit ahead of origin; its current
+            # branch is carried by the bundle instead of forcing full mode.
+            allow_bundled_current=True,
+        )
+        if plan is None:
+            log(f"keep {label}/{nd}/.git in archive: refs cannot be rebuilt")
+            continue
+        item = dict(candidate)
+        item.update(plan)
+        planned.append(item)
+    return planned
+
+
+def _refs_drifted(cfg: Config, repo_dir: Path, info: dict[str, Any]) -> bool:
+    """True when a slim entry's refs/bundle no longer match the live repo."""
+    if not _bundle_intact(cfg, info):
+        return True
+    want = str(info.get("refs_digest") or "")
+    if not want:
+        # Legacy slim entry (pre-R3229): force one reindex so local refs get
+        # a bundle instead of being silently omitted by the old contract.
+        return True
+    try:
+        return state_digest(ref_state(repo_dir)) != want
+    except (OSError, SnapshotError):
+        return True
+
+
+def _nested_drifted(cfg: Config, target: Path, entry: dict[str, Any]) -> bool:
+    """True when nested repositories appeared, vanished or changed refs."""
+    seen = entry.get("nested_seen")
+    if not isinstance(seen, list):
+        return True
+    candidates = _nested_repos(target)
+    if _nested_keys(candidates) != _nested_keys(seen):
+        return True
+    for item in entry.get("nested") or []:
+        if not isinstance(item, dict):
+            return True
+        sub = target / str(item.get("dir") or "")
+        if not sub.is_dir() or not (sub / ".git").exists():
+            return True
+        if _refs_drifted(cfg, sub, item):
+            return True
+    return False
+
+
+def _cleanup_bundles(bundle_dir: Path, keep: set[str]) -> None:
+    """Drop bundles that no index entry references any more.
+
+    save-workspace clears the whole directory before a normal index, but
+    refresh_fingerprints() can call index_targets() mid-run after a ref moved.
+    Without this pass the old bundle would either linger or, worse, be picked
+    up by a later generation whose index no longer describes it.
+    """
+    if not bundle_dir.is_dir():
+        return
+    for child in bundle_dir.iterdir():
+        if child.name in keep:
+            continue
+        try:
+            if child.is_dir() and not child.is_symlink():
+                remove_tree(child)
+            else:
+                child.unlink()
+        except OSError as exc:
+            warn(f"cannot remove stale local-ref bundle {child}: {exc}")
 
 
 def _entry_map(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -578,7 +678,8 @@ def index_targets(cfg: Config) -> dict[str, Any]:
     # R3184：先收养 `$HOME/work` 下新建的仓库，再扫描 TARGETS_DIR；否则本轮
     # save-workspace 看不到它们，下一轮恢复后原路径和项目一起消失。
     adopt_work_targets(cfg)
-    ensure_dir(cfg.sessions_dir / "workspace-snapshots")
+    snap_root = ensure_dir(cfg.sessions_dir / "workspace-snapshots")
+    bundle_dir = ensure_dir(snap_root / BUNDLE_DIRNAME)
     ensure_dir(cfg.targets_dir)
     index = load_index(cfg)
     old = _entry_map(index)
@@ -603,69 +704,100 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         prior_commit = str(prior.get("commit") or "")
 
         # R3227（D6）：先清理旧的内部 stash，再判断 slim。它们只是旧快照
-        # 复制进 .git 的工作树副本（tar 已带工作树和 index），却会让
-        # `_has_local_refs` 永远看到 refs/stash，把目标锁死在全量模式。
+        # 复制进 .git 的工作树副本（tar 已带工作树和 index），却会让目标
+        # 永远留在全量模式。
         pruned_stashes = _prune_snapshot_stashes(target)
 
-        # R3120（D6）：slim 包不带 .git。暂存 blob（index 与工作树分叉）和
-        # 链接工作树的 worktrees 元数据都只存在于 .git 里；这类目标必须回退
-        # 全量模式，否则恢复后 staged 版本消失、linked worktree 的 .git 悬空。
+        # R3120（D6）：slim 包不带 .git。暂存 blob、未合并索引和链接工作树的
+        # worktrees 元数据都只存在于 .git 里；这类目标必须回退全量模式，
+        # 否则恢复后 staged 版本消失、linked worktree 的 .git 悬空。
         slim_base = bool(
             commit
             and branch
             and not (target / ".gitmodules").exists()
-            and not _has_unmerged(target)
+            and not _slim_loses_git_state(target)
         )
-        nested_candidate: list[dict[str, str]] = []
+        nested_candidate = _nested_repos(target) if slim_base else []
+
+        top_plan: dict[str, Any] | None = None
         if slim_base:
-            nested_candidate = _nested_repos(target)
-            slim_base = not _slim_loses_git_state(target, nested_candidate)
+            if not (
+                commit == prior_commit
+                and prior_mode == "dirtar-slim"
+                # R3009（D6）：沿用旧 slim 捷径也必须重新确认 commit 仍可从
+                # remote 到达。远端分支被删/force-push 后 .git 不在包里，
+                # 恢复时 commit 不可达只能落本地 fallback，错误历史被静默采纳。
+                and _commit_on_remote(target, commit)
+            ) and remote:
+                # Fetch once so a commit already on the remote can use the slim
+                # (worktree-only) representation.  Failure just means full mode.
+                git(
+                    target,
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                    timeout=20,
+                )
+            # R3229（D6）：本地分支/用户 stash 不再强制全量，而是记录到索引
+            # 并写入 target-bundles/ 下的小 bundle；标签/注释等尚无重建契约
+            # 的 ref 仍由 plan_refs 返回 None，保留完整 .git。
+            top_plan = plan_refs(target, bundle_dir, name)
 
-        slim = False
-        if (
-            slim_base
-            and commit == prior_commit
-            and prior_mode == "dirtar-slim"
-            # R3009（D6）：沿用旧 slim 捷径也必须重新确认 commit 仍可从
-            # remote 到达。远端分支被删/force-push 后 .git 不在包里，
-            # 恢复时 commit 不可达只能落本地 fallback，错误历史被静默采纳。
-            and _commit_on_remote(target, commit)
-        ):
-            slim = True
-        elif slim_base and remote:
-            # Fetch once so a commit already on the remote can use the slim
-            # (worktree-only) representation.  Failure just means full mode.
-            git(
-                target,
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
-                timeout=20,
-            )
-            slim = _commit_on_remote(target, commit)
-
+        slim = top_plan is not None
         mode = "dirtar-slim" if slim else "dirtar"
         if pruned_stashes and mode == "dirtar":
             # Only full archives carry .git; repacking a slim target buys
             # nothing (restore rebuilds .git) and would cost a full gc.
             _reclaim_stash_objects(target)
-        nested = nested_candidate if mode == "dirtar-slim" else []
+        nested = (
+            _plan_nested_repos(target, nested_candidate, bundle_dir, name)
+            if slim
+            else []
+        )
         fp = fingerprint(target)
-        by_dir[name] = {
+        entry: dict[str, Any] = {
             "repo": remote,
             "dir": name,
             "mode": mode,
             "fp": fp,
             "bundle": "",
+            "bundle_sha256": "",
+            "bundle_bytes": 0,
+            "bundle_prereqs": [],
+            "current_source": "",
+            "refs": [],
+            "stashes": [],
+            "refs_digest": "",
+            "nested_seen": [],
             "worktree": "",
             "branch": branch,
             "commit": commit,
             "saved_at": _iso(),
             "nested": nested,
         }
-        log(f"index target {name}: commit={commit[:12] or '-'} mode={mode} fp={fp[:12]}")
+        if top_plan:
+            for key in (
+                "current_source",
+                "refs",
+                "stashes",
+                "refs_digest",
+                "bundle",
+                "bundle_sha256",
+                "bundle_bytes",
+                "bundle_prereqs",
+            ):
+                entry[key] = top_plan[key]
+            entry["nested_seen"] = _nested_keys(nested_candidate)
+        by_dir[name] = entry
+        bundle_note = ""
+        if top_plan and top_plan.get("bundle_bytes"):
+            bundle_note = f" bundle={top_plan['bundle_bytes']}B"
+        log(
+            f"index target {name}: commit={commit[:12] or '-'} mode={mode} "
+            f"fp={fp[:12]}{bundle_note}"
+        )
 
     # Keep entries for directories that are currently missing: restore will
     # revive them from the next archive.  Existing paths that were not indexed
@@ -687,6 +819,20 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         # Missing target: keep the old entry so a later restore can
         # resurrect it (the previous behaviour was deliberately
         # conservative here).
+    # Bundles are owned by the final index, not by this pass: an entry kept
+    # for a temporarily missing target must keep its bundle, or restore would
+    # fail closed on data the index still promises.  Build the keep set after
+    # dropping non-git/symlink entries so their bundles are collected.
+    keep_bundles = set()
+    for entry in by_dir.values():
+        infos = [entry, *(entry.get("nested") or [])]
+        for info in infos:
+            if not isinstance(info, dict):
+                continue
+            rel = str(info.get("bundle") or "")
+            if rel:
+                keep_bundles.add(Path(rel).name)
+    _cleanup_bundles(bundle_dir, keep_bundles)
     index["snapshots"] = [by_dir[name] for name in sorted(by_dir)]
     save_index(cfg, index)
     log(f"target index: {len(index['snapshots'])} entr(y/ies)")
@@ -740,25 +886,22 @@ def refresh_fingerprints(cfg: Config) -> dict[str, Any]:
         commit = git_text(target, "rev-parse", "HEAD", timeout=15)
         branch = git_text(target, "symbolic-ref", "--short", "HEAD", timeout=15)
         remote = git_text(target, "remote", "get-url", "origin", timeout=15)
-        nested = _nested_repos(target) if entry.get("mode") == "dirtar-slim" else []
+        slim_entry = entry.get("mode") == "dirtar-slim"
         drift = (
             (bool(commit) and str(entry.get("commit") or "") != commit)
             or (bool(branch) and str(entry.get("branch") or "") != branch)
             or (bool(remote) and str(entry.get("repo") or "") != remote)
-            or (entry.get("mode") == "dirtar-slim" and nested != (entry.get("nested") or []))
-            or (
-                entry.get("mode") == "dirtar-slim"
-                and bool(commit)
-                and not _commit_on_remote(target, commit)
-            )
+            or (slim_entry and bool(commit) and not _commit_on_remote(target, commit))
             # R3130（D6）：index_targets 到 pack 之间仍有一个窗口。此时才出现
             # 暂存差异/冲突/链接工作树时，旧代码只重算 fp，slim 模式原样保留；
             # capture 排除 .git 后，暂存 blob 在恢复时被 HEAD 覆盖。必须用与
             # index_targets 相同的 _slim_loses_git_state 判据重新判定。
-            or (
-                entry.get("mode") == "dirtar-slim"
-                and _slim_loses_git_state(target, nested)
-            )
+            or (slim_entry and _slim_loses_git_state(target))
+            # R3229（D6）：本地分支/stash 已由索引里的 refs_digest 与 bundle
+            # 描述。窗口内新增/移动/删除本地 ref，或 bundle 丢失/损坏，都必须
+            # 整表重建；否则旧 slim 包会把新 ref 静默丢掉，或恢复时读不到 bundle。
+            or (slim_entry and _refs_drifted(cfg, target, entry))
+            or (slim_entry and _nested_drifted(cfg, target, entry))
         )
         if drift:
             drifted.append(name)
