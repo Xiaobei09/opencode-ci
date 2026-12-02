@@ -274,17 +274,22 @@ R3229 之前，任何本地分支/tag/stash 都会把目标钉在全量模式，
 发现 ref 漂移、bundle 丢失或校验不符时会整表重建。旧 bundle 在重建后由
 索引清理，避免上一代的 bundle 被下一代误用。
 
-2026-12-02 用线上四个目标实测：上一代 targets 段为 2,290,644,681 B
-（8 个 256MiB 分片 + 尾片）。清理内部快照 stash 后按真实索引重跑，Car
-因 tag 保持 `dirtar`，PCB/proxyip/mihomo-js 均为 `dirtar-slim`；实际
-`tar.zst` 为 194,496,906 B（185.5 MiB，1 个分片，4.1s），四个仓库的
-bundle 合计 39,901,706 B（38.1 MiB）。未清理内部 stash 时对应值为
-targets 206,649,515 B、bundle 上界 49,474,134 B。同一批 bundle 在全新空
-仓库里用真实 origin 恢复通过：proxyip 的本地分支、PCB 的 2 个本地分支
-（当时 6 个 stash 中 5 个是内部快照 stash，清理后只剩 1 个用户 stash，
-由回归测试覆盖），以及 `.probe/pcb-data`（519MB `.git`，25MB bundle）
-和 `pcb`（8.8MB `.git`，6.8MB bundle）的当前分支都逐 SHA 一致。
-targets+bundles 从约 2.29GB 降到约 234MB（约 224MiB），低于 300MB 目标。
+2026-12-02 用线上四个目标完成真实发布（`20261202T200800Z-r46900502248`）：
+上一代 targets 段为 2,290,244,681 B（9 个分片），新 targets 为
+194,695,862 B（185.7 MiB，1 个分片），records 从 227,728 B 增至
+40,030,355 B（38.2 MiB，承载全部 bundle）。targets+records 合计
+234,726,217 B（223.9 MiB），低于 300MB 目标；生产日志 capture 19.8s、
+publish 14.3s，总快照 57s。Car 因 tag 保持 `dirtar`，
+PCB/proxyip/mihomo-js 均为 `dirtar-slim`，bundle 合计 39,901,706 B。
+未清理内部 stash 时对应值为 targets 206,649,515 B、bundle 上界
+49,474,134 B。同一批 bundle 在全新空仓库里用真实 origin 恢复通过：
+proxyip 的本地分支、PCB 的 2 个本地分支（当时 6 个 stash 中 5 个是内部
+快照 stash，清理后只剩 1 个用户 stash，由回归测试覆盖），以及
+`.probe/pcb-data`（519MB `.git`，25MB bundle）和 `pcb`（8.8MB `.git`，
+6.8MB bundle）的当前分支都逐 SHA 一致。发布后用同一批 records+targets
+原包从零恢复：索引与 live 逐字节一致，三个 bundle 的 sha256 全部匹配，
+targets 47.0s 恢复 4/4 且指纹校验通过；PCB stash SHA、proxyip 本地分支、
+嵌套 `pcb`/`.probe/pcb-data` 的 HEAD 与 7 个失效指针也全部保持原样。
 
 tag、note 和未知 ref 命名空间没有重建契约，仍回退全量；不认识的 ref
 静默丢弃比多打一份 `.git` 更危险。staged blob、未合并索引和 linked
