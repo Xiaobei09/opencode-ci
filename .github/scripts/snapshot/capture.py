@@ -43,6 +43,10 @@ HOME_EXCLUDES: tuple[str, ...] = (
     "./.gitconfig",
     "./.git-credentials",
     "./.local/share/opencode/log",
+    # R3198: per-call shell transcripts (244 MB / ~21k files on 2026-12-02) are
+    # runtime output, not environment state; tool output is stored in the DB and
+    # the directory is recreated by the host after a restore.
+    "./.local/share/opencode/shell",
     "./.local/share/opencode/opencode.db*",
     "./.npm/_cacache",
     "./.npm/_npx",

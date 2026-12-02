@@ -124,6 +124,7 @@ class HomeExcludesTest(unittest.TestCase):
             ".local/state/opencode/locks/lock",
             ".local/state/opencode/pty/sock",
             ".config/opencode/service.json",
+            ".local/share/opencode/shell/sh_1.out",
             ".config/opencode/repo-bundles/20261202-073240-targets-PCB-branches.tar.gz",
             "cnwatch/china_after_1.json",
             "r72/mihomo",
@@ -131,6 +132,7 @@ class HomeExcludesTest(unittest.TestCase):
         kept = [
             ".config/opencode/keep.json",
             ".config/opencode/repo-bundle-status.json",
+            ".local/share/opencode/tool-output/keep",
             "cnwatch/china_latest.json",
             "r72/notes.txt",
             "notes.txt",
