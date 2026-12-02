@@ -84,6 +84,7 @@ def _legacy_epoch(meta: LegacyMeta) -> int:
 
 
 def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
+    started = time.monotonic()
     out: list[EnvCandidate] = []
     seen: set[tuple[str, str]] = set()
     # One store per tag, shared by the v3 and legacy probes below.  Each new
@@ -151,10 +152,12 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
     # Sort by content age; on a tie the primary tag stays first because it was
     # appended first and Python's sort is stable.
     out.sort(key=lambda c: c.epoch, reverse=True)
+    log(f"env candidates: {len(out)} in {time.monotonic() - started:.1f}s")
     return out
 
 
 def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
+    started = time.monotonic()
     out: list[TargetCandidate] = []
     seen: set[tuple[str, str]] = set()
     # Same reuse as collect_env_candidates: one release/asset listing per tag
@@ -213,6 +216,7 @@ def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
         except Exception as exc:  # noqa: BLE001
             warn(f"could not inspect legacy target tag {tag}: {exc}")
     out.sort(key=lambda c: c.epoch, reverse=True)
+    log(f"target candidates: {len(out)} in {time.monotonic() - started:.1f}s")
     return out
 
 
@@ -543,7 +547,9 @@ def restore_env(cfg: Config) -> str:
                 stage = _stage_new_env(cfg, candidate)
             else:
                 stage = _stage_legacy_env(cfg, candidate)
+            apply_t0 = time.monotonic()
             _apply_staged_env(cfg, stage)
+            log(f"env applied in {time.monotonic() - apply_t0:.1f}s")
             if branch.available:
                 # Never clone the branch just for a missing token; the contents
                 # API is enough and keeps the fallback fast.
