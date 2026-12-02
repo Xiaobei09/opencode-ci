@@ -45,6 +45,18 @@ run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_tar
 run_py "python: R3183 工作区别名符号链接恢复" snapshot.tests.test_target_aliases
 run_py "python: R3184 工作根新仓库自动收养" snapshot.tests.test_workdir_adoption
 run_py "python: R3220 snapshot ref pin marker 增量/自愈" snapshot.tests.test_pin_refs
+run_py "python: R3223 候选清单批量拉取/store 复用" snapshot.tests.test_manifest_bulk
+# R3223（D6）：恢复候选曾按代逐个 `gh release download`，且 v3/legacy 各建一个
+# store 重复 release/assets 列表。批量 glob + 失败逐件回退 + 每 tag 单 store 必须
+# 与行为夹具一起锁住，否则候选阶段会随代数线性变慢。
+ck "R3223 候选清单批量拉取与 store 复用仍在" \
+  "$(grep -Fq 'def _download_manifests_bulk(self, dest_dir: Path) -> None:' "$HERE/snapshot/store.py" \
+     && grep -Fq '"snapshot.*.json"' "$HERE/snapshot/store.py" \
+     && grep -Fq 'bulk_ok and path.is_file()' "$HERE/snapshot/store.py" \
+     && grep -Fq 'def store_for(tag: str) -> ReleaseStore:' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'class ManifestBulkTest(unittest.TestCase):' "$HERE/snapshot/tests/test_manifest_bulk.py" \
+     && grep -Fq 'def test_bulk_failure_falls_back_to_per_manifest_download' "$HERE/snapshot/tests/test_manifest_bulk.py" \
+     && echo 1 || echo 0)"
 # R3206（D6）：32MiB 块把 4KiB 页变化放大成整块重推。1MiB/5 位块名要求读侧
 # 按数字解析（旧 2 位兼容），缺口 fail-closed，且块表示不得漏进恢复后的 $HOME。
 ck "R3206 多位数 env-sync 块恢复本体/夹具仍在" \
