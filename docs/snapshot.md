@@ -394,6 +394,16 @@ the old main file and sidecars. A crash after the rename is detected by
 the new generation is considered committed and the old sidecars are discarded
 (restoring them would corrupt the new DB).
 
+The verified `.incoming-<token>` copy inherits the source's WAL header, so the
+read-only `quick_check` creates `.incoming-<token>-wal` / `-shm` beside it.
+Only the main file is renamed over `dest`; those sidecars used to be stranded
+after every install and accumulated under `~/.local/share/opencode` (one pair
+per round, carried into the next env snapshot). `install_sqlite_file`,
+`recover_sqlite_install` and `reconstruct_db` now remove the incoming/temporary
+file's `-wal`/`-shm` family after use. `test_pack.py` installs a WAL-mode source
+and asserts the destination directory has no leftovers, so a DELETE-mode-only
+fixture can no longer hide the leak.
+
 The journal is path-validated before recovery touches anything. A malformed
 journal is ignored and left for inspection; it can never delete a path outside
 the destination directory.
@@ -565,8 +575,9 @@ Test coverage highlights:
   repo-bundle archive retention.
 * `test_capture.py` — `HOME_EXCLUDES` drift against `env-sync.sh`, real tar
   omission, historical fingerprint formula.
-* `test_pack.py` — SQLite same-size replacement, sidecar removal, crash
-  recovery before/after rename, invalid journal safety, corrupt tar stderr.
+* `test_pack.py` — SQLite same-size replacement, WAL-source incoming-sidecar
+  cleanup, crash recovery before/after rename, invalid journal safety, corrupt
+  tar stderr.
 * `test_guards.py` — freshness preference, unknown-probe behaviour,
   stale-release break-glass, absence age guard, bridge version guard, env var
   compatibility.

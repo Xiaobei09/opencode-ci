@@ -45,6 +45,25 @@ def _db(path: Path, table: str, value: str, *, padding: int = 0) -> None:
         conn.close()
 
 
+def _wal_db(path: Path, table: str, value: str) -> None:
+    """Create a database whose header keeps ``journal_mode=WAL``.
+
+    The live session store is WAL-mode, and env-sync copies its main file (the
+    WAL sidecars are excluded).  A read-only ``quick_check`` of such a copy is
+    what creates transient ``-wal``/``-shm`` files, so tests for the install
+    path must use a WAL-mode *source* rather than sqlite's default DELETE mode.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"CREATE TABLE {table} (x TEXT)")
+        conn.execute(f"INSERT INTO {table} VALUES (?)", (value,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _value(path: Path, table: str) -> str:
     conn = sqlite3.connect(str(path))
     try:
@@ -76,6 +95,22 @@ class SqliteInstallTest(unittest.TestCase):
         self.assertEqual(_value(self.dest, "new_messages"), "new")
         for suffix in ("-wal", "-shm"):
             self.assertFalse(Path(str(self.dest) + suffix).exists(), suffix)
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
+
+    def test_wal_source_install_leaves_no_incoming_sidecars(self) -> None:
+        # R3200: the live DB is WAL mode, so the verified incoming copy is too.
+        # A read-only quick_check creates `.incoming-*-wal/-shm`; renaming only
+        # the main file used to strand those sidecars for every round.  They
+        # accumulated under ~/.local/share/opencode and were carried by the
+        # next env snapshot.
+        _db(self.dest, "old_messages", "old")
+        src = self.tmp / "new.db"
+        _wal_db(src, "new_messages", "new")
+
+        install_sqlite_file(src, self.dest)
+
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
         leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
         self.assertFalse(leftovers, leftovers)
 

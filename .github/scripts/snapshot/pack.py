@@ -291,6 +291,19 @@ def _sqlite_sidecars(dest: Path) -> tuple[Path, Path]:
     return Path(str(dest) + "-wal"), Path(str(dest) + "-shm")
 
 
+def _remove_sqlite_family(path: Path) -> None:
+    """Remove a SQLite main file plus any ``-wal``/``-shm`` sidecars.
+
+    ``sqlite_quick_check`` opens copies read-only; on a WAL-mode database that
+    creates sidecars next to the *verified incoming* file.  Renaming only the
+    main file into place leaves the sidecars behind, so every install used to
+    strand one ``.opencode.db.incoming-*-{wal,shm}`` pair (unbounded growth).
+    """
+    remove_tree(path)
+    for sidecar in _sqlite_sidecars(path):
+        remove_tree(sidecar)
+
+
 def _install_journal(dest: Path) -> Path:
     return dest.parent / f".{dest.name}.install.json"
 
@@ -360,7 +373,7 @@ def recover_sqlite_install(dest: Path) -> None:
                         os.replace(backup, original)
         # Either phase is safe to clean up now: a committed new DB needs no
         # sidecars, and a rolled-back old DB has them restored above.
-        remove_tree(incoming)
+        _remove_sqlite_family(incoming)
         if str(data.get("main_backup") or ""):
             remove_tree(main_backup)
         for _, backup in sidecars:
@@ -466,7 +479,9 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
             for _, backup in sidecar_moves:
                 remove_tree(backup)
             remove_tree(journal)
-        remove_tree(incoming)
+        # Also drop the WAL/SHM that a read-only quick_check of a WAL-mode
+        # incoming copy leaves behind; only the main file was renamed.
+        _remove_sqlite_family(incoming)
 
 
 def reconstruct_db(
@@ -518,11 +533,9 @@ def reconstruct_db(
         if not ok:
             raise IntegrityError(f"env-sync db quick_check failed: {message}")
         os.replace(tmp, dest)
+        _remove_sqlite_family(tmp)
     except BaseException:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
+        _remove_sqlite_family(tmp)
         raise
 
 
