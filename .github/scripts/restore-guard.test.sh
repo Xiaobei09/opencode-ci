@@ -234,6 +234,16 @@ ck "R3222 heartbeat watcher 的 sleep 不继承 step 管道" \
   "$(grep -Fq 'sleep "${RESTORE_HEARTBEAT_SECS:-15}" </dev/null >/dev/null 2>&1' "$HERE/restore-workspace.sh" \
      && grep -Fq 'pkill -TERM -P "${TASK_WATCH[$name]}"' "$HERE/restore-workspace.sh" \
      && echo 1 || echo 0)"
+# R3225（D9）：targets 2.1GiB 的下载与解包必须重叠。fetch-asset 用 rename(2)
+# 发布每一页，tar feeder 读取前等待该页并校验 SHA-256；缺页/校验失败/下载器
+# 死亡要带自己的诊断失败，而不是只报 tar 的 stderr。
+ck "R3225 流式恢复：页 rename 落盘、校验后才喂给 tar" \
+  "$(grep -Fq 'mv -f "$tmp" "$OUT/$name"' "$HERE/fetch-asset.sh" \
+     && grep -Fq 'def wait_part' "$HERE/snapshot/store.py" \
+     && grep -Fq 'sha256_file(path) != part.sha256' "$HERE/snapshot/store.py" \
+     && grep -Fq 'part_ready(part)' "$HERE/snapshot/pack.py" \
+     && grep -Fq '_stage_section(' "$HERE/snapshot/restore.py" \
+     && echo 1 || echo 0)"
 ck "restore failure annotation names task/rc/elapsed/last line" \
   "$(grep -Fq 'failed rc=$rc after ${elapsed}s${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
 

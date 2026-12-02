@@ -660,6 +660,10 @@ Test coverage highlights:
   compatibility.
 * `test_envsync.py` — branch apply, credential protection, seed fetch/hardlink/
   quarantine, DB formats, token overlay.
+* `test_stream_restore.py` — streaming handshake: a page is only fed to tar
+  after rename(2) publish, size/SHA-256 verification, a dead downloader or
+  missing page aborts with its own error, and a corrupt page retries once
+  through download-then-extract.
 
 ---
 
