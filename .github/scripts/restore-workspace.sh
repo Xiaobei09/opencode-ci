@@ -42,7 +42,11 @@ start_task() {  # start_task <name> <log> <command...>
   TASK_PID["$name"]=$!
   (
     while kill -0 "${TASK_PID[$name]}" 2>/dev/null; do
-      sleep 15
+      # R3222: redirect the sleep itself.  finish_task kills this watcher while
+      # it is usually sleeping; the orphaned sleep used to inherit the step's
+      # stdout/stderr and keep the job-log pipe open for up to 15s after the
+      # step had finished.  Interval stays overridable for the offline test.
+      sleep "${RESTORE_HEARTBEAT_SECS:-15}" </dev/null >/dev/null 2>&1
       kill -0 "${TASK_PID[$name]}" 2>/dev/null || break
       # R2793：只报“still running 75s”无法区分慢速下载与卡死。把该任务日志的
       # 最后一行附上（fetch-asset 每 10s/每个 range 都会更新进度）。
@@ -58,6 +62,9 @@ finish_task() {  # finish_task <name> -> task rc
   wait "${TASK_PID[$name]}"
   rc=$?
   if [ -n "${TASK_WATCH[$name]:-}" ]; then
+    # Kill the watcher's in-flight sleep first: a reparented sleep inherits the
+    # step's stdout/stderr and can hold the log pipe open long after the task.
+    pkill -TERM -P "${TASK_WATCH[$name]}" 2>/dev/null
     kill "${TASK_WATCH[$name]}" 2>/dev/null
     wait "${TASK_WATCH[$name]}" 2>/dev/null
   fi

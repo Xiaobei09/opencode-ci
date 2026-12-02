@@ -389,6 +389,11 @@ If every target candidate fails, the fresh git baseline is kept and a warning is
 emitted. `CI_RECOVERY=1` deliberately skips target restore and clears
 `TARGETS_DIR` for a clean repair run.
 
+The three setup tasks (targets, env, toolchain) run in parallel and stream live
+output with a 15s heartbeat. The heartbeat's own `sleep` is fd-redirected and
+killed before its watcher (R3222), so a finished step cannot be held open by an
+orphaned sleep that inherited the job-log pipe.
+
 ### 4.5 Bootstrap
 
 After a successful (or baseline) restore, `restore-env-bootstrap.sh` makes git

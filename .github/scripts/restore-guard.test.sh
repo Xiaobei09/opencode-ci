@@ -217,6 +217,11 @@ ck "fetch-asset aborts a stalled range quickly" \
   "$(grep -Fq -- '--speed-limit 10240 --speed-time 20' "$HERE/fetch-asset.sh" && echo 1 || echo 0)"
 ck "restore heartbeat includes the task's last progress line" \
   "$(grep -Fq '${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
+# R3222（D9）：watcher 的 sleep 必须自己重定向 fd，且 finish_task 先杀它。
+ck "R3222 heartbeat watcher 的 sleep 不继承 step 管道" \
+  "$(grep -Fq 'sleep "${RESTORE_HEARTBEAT_SECS:-15}" </dev/null >/dev/null 2>&1' "$HERE/restore-workspace.sh" \
+     && grep -Fq 'pkill -TERM -P "${TASK_WATCH[$name]}"' "$HERE/restore-workspace.sh" \
+     && echo 1 || echo 0)"
 ck "restore failure annotation names task/rc/elapsed/last line" \
   "$(grep -Fq 'failed rc=$rc after ${elapsed}s${last:+ · last: $last}' "$HERE/restore-workspace.sh" && echo 1 || echo 0)"
 
@@ -250,6 +255,28 @@ ck "R2952 动态: finish_task 取真实日志尾行进失败注解" \
 if [ "$harness_rc" -ne 0 ]; then
   echo "  harness output: $(cat "$TD/out.log" 2>/dev/null)"
 fi
+rm -rf "$TD"
+
+# R3222（D9）：heartbeat watcher 的 `sleep 15` 被 kill 后会被 reparent，但仍
+# 持有 step 的 stdout/stderr；CI 的日志管道要等它退出，step 结束最多被拖 15s。
+# 用 2s 心跳跑一次 fast task，finish_task 后管道必须在 1.5s 内 EOF。
+TD=$(mktemp -d)
+T0=$(date +%s%N)
+(
+  set -u
+  export RESTORE_HEARTBEAT_SECS=2
+  declare -A TASK_PID=() TASK_T0=() TASK_WATCH=() TASK_LOG=()
+  extract_fn() { sed -n "/^$1()/,/^}/p" "$HERE/restore-workspace.sh"; }
+  eval "$(extract_fn stream_filter; extract_fn start_task; extract_fn finish_task)"
+  start_task probe "$TD/task.log" bash -c 'exit 0'
+  # Let the watcher enter its first sleep so the orphan would really exist.
+  sleep 0.4
+  finish_task probe
+) | cat >/dev/null
+PIPE_MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+ck "R3222 动态: finish_task 不把心跳 sleep 留成管道写者" \
+  "$([ "$PIPE_MS" -lt 1500 ] && echo 1 || echo 0)"
+[ "$PIPE_MS" -lt 1500 ] || echo "  pipeline held for ${PIPE_MS}ms after finish_task"
 rm -rf "$TD"
 
 # R2968（D2）：函数级行为正确不保证主编排接线。按 restore-workspace.sh:126-144
