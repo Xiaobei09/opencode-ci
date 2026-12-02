@@ -293,6 +293,14 @@ worktree 的 `worktrees` 元数据也无法由 ref/bundle 重建，同样回退�
 七个指向已 prune 的 `.git/worktrees/<name>` 的旧指针，没有可恢复的仓库
 元数据，按普通文件随工作树归档，不再把整份 `.git` 钉进全量包。
 
+shallow 克隆（PCB）的 stash 基座可能正好是 `.git/shallow` 边界。bundle
+会记录基座的父指针却不含该对象，普通仓库 `git fetch <bundle>` 会在遍历
+父提交时报 “did not send all necessary objects”，但 `git bundle verify`
+仍显示 complete。索引因此额外记录 `bundle_shallow`；恢复先用 depth=1
+从 origin 取回这些边界，写入目标仓库的 `.git/shallow`，再解 bundle。
+这样 stash 提交 SHA、reflog 消息和 `git stash pop` 都保持原样；边界取
+不回时恢复直接报错，不会静默丢 stash。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

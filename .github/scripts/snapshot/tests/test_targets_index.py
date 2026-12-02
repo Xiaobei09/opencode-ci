@@ -776,6 +776,73 @@ class SlimModeGitStateTest(unittest.TestCase):
         )
         self.assertEqual(git_text(restored, "status", "--short"), "?? pcb-r9999/")
 
+    def test_shallow_stash_bundle_marks_boundary_and_survives_restore(self) -> None:
+        """R3229（D6）：浅克隆的 stash 基座是 shallow 边界。
+
+        bundle 会带着基座的父指针却不含该对象；普通仓库 fetch 时会因缺少
+        父提交失败。恢复必须先以 depth=1 取回边界并写入 .git/shallow，再解
+        bundle，否则 stash 无法恢复。
+        """
+        # Keep the seed outside TARGETS_DIR.parent; otherwise adopt_work_targets
+        # would move it into the target set and change the fixture.
+        ext = tempfile.TemporaryDirectory()
+        self.addCleanup(ext.cleanup)
+        ext_root = Path(ext.name)
+        origin = ext_root / "shallow.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        seed = ext_root / "shallow-seed"
+        seed.mkdir()
+        git(seed, "init", "-q")
+        git(seed, "checkout", "-q", "-b", "main")
+        (seed / "a.txt").write_text("one\n", encoding="utf-8")
+        git(seed, "add", "a.txt")
+        git(seed, "commit", "-q", "-m", "one")
+        (seed / "a.txt").write_text("two\n", encoding="utf-8")
+        git(seed, "add", "a.txt")
+        git(seed, "commit", "-q", "-m", "two")
+        tip = git_text(seed, "rev-parse", "HEAD")
+        git(seed, "remote", "add", "origin", str(origin))
+        git(seed, "push", "-q", "-u", "origin", "main")
+
+        shallow_repo = ext_root / "shallow-work"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", f"file://{origin}", str(shallow_repo)],
+            check=True,
+        )
+        shutil.rmtree(self.repo)
+        shutil.move(str(shallow_repo), str(self.repo))
+        self.assertEqual(
+            git_text(self.repo, "rev-parse", "--is-shallow-repository"), "true"
+        )
+        (self.repo / "a.txt").write_text("wip\n", encoding="utf-8")
+        git(self.repo, "stash", "push", "-q", "-m", "keep-shallow")
+        stash_sha = git_text(self.repo, "rev-parse", "refs/stash")
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(entry["mode"], "dirtar-slim")
+        self.assertEqual(
+            entry["bundle_shallow"],
+            [tip],
+            "stash 基座是 shallow 边界，必须随索引记录",
+        )
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(git_text(restored, "rev-parse", "refs/stash"), stash_sha)
+        self.assertEqual(
+            git_text(restored, "stash", "list", "--format=%gs"),
+            "On main: keep-shallow",
+        )
+        self.assertIn("a.txt", git_text(restored, "stash", "show", "--stat"))
+        git(restored, "stash", "pop", "-q")
+        self.assertEqual(
+            (restored / "a.txt").read_text(encoding="utf-8").strip(), "wip"
+        )
+
     def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore(self) -> None:
         """R3159（D6）：slim 只从记录的 origin 取对象，upstream 可达不算数。"""
         upstream = self.root / "upstream.git"
