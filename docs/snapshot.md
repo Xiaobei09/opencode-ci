@@ -170,8 +170,8 @@ is measured at ~60-90s versus ~226s for the branch clone.
 `opencode/config/scripts/env-sync.sh`; a drift test fails the offline suite if
 they diverge. It excludes caches, toolchains, secrets (`~/.ssh`, `~/.config/gh`,
 `~/.gitconfig`, `~/.git-credentials`), `work/`, the OpenCode binary, logs,
-per-call shell transcripts, service state/locks, the database and the local
-repo-bundle archives.
+rotated log archives, per-call shell transcripts, service state/locks, the
+database and the local repo-bundle archives.
 
 `snapshotctl snapshot` also prunes `~/.config/opencode/repo-bundles` to the
 newest archive per repository label (`SNAPSHOT_REPO_BUNDLE_KEEP`, default 1; 0
@@ -197,6 +197,12 @@ transcripts and the host recreates the directory on demand. `prepare-recovery`
 already deleted it explicitly. As with `repo-bundles`, `env-sync.sh` prunes any
 pre-exclude copy from the payload, because rsync `--delete` does not remove
 excluded destinations.
+
+R3199 excludes `~/.opencode/log-archive` for the same reason: it is a set of
+rotated, gzipped plugin logs (25 MB on 2026-12-02) kept for manual diagnostics.
+The live log directory is already excluded, and the host recreates the archive
+when logs rotate. `env-sync.sh` also prunes any pre-exclude copy from the
+payload.
 
 `env_db` is produced with the SQLite backup API (not a live file copy), then
 compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`

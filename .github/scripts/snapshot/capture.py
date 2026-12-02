@@ -55,6 +55,9 @@ HOME_EXCLUDES: tuple[str, ...] = (
     "./.rustup",
     "./.dotnet",
     "./.opencode/.v2lib-live",
+    # R3199: rotated v2plugin logs (~25 MB on 2026-12-02); diagnostics only,
+    # the host recreates the archive after a restore.
+    "./.opencode/log-archive",
     # R3196: per-run repo notification archives (~460 MB on 2026-12-02) are
     # derived from git; nothing reads them after a restore, and the card only
     # shows the status JSON.  Exclude them from the release env so a full
