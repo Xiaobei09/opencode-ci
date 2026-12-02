@@ -72,6 +72,12 @@ env:
   SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
   SESSIONS_DIR: /home/runner/work/sessions
   TARGETS_DIR: /home/runner/work/targets
+  # R3186: restore prefers the release package when it is at least as fresh as
+  # the env-sync branch (R2904).  Carrying the release env for up to 12h made
+  # that comparison always choose the branch, paying a ~226s clone every round.
+  # Packing the release env at run end costs ~40s in the snapshot tail but lets
+  # restore use the ~75s release path instead.
+  SNAPSHOT_ENV_FULL_CAPTURE: always
   # R2755: clean-room recovery (workflow input or failure_guard auto-dispatch).
   CI_RECOVERY: ${{ github.event.inputs.recovery == 'true' && '1' || '0' }}
 

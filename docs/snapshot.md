@@ -152,11 +152,18 @@ The decision is made by `SNAPSHOT_ENV_FULL_CAPTURE`:
 | `never` | carry when a complete previous env exists; pack only when there is no usable previous env |
 
 When the run-end env-sync cannot take the bridge lock, the branch push is only
-delayed: a previous env package inside the carry window is reused, while
-`env_db` is still repacked from `$HOME` so the release fallback has the current
-session database.  A full re-tar of unchanged `$HOME` (and its upload) is
-avoided; the previous package is only repacked when it is older than the carry
-window or its objects are missing remotely.
+delayed: under `auto`, a previous env package inside the carry window is reused,
+while `env_db` is still repacked from `$HOME` so the release fallback has the
+current session database.  A full re-tar of unchanged `$HOME` (and its upload)
+is avoided; the previous package is only repacked when it is older than the
+carry window or its objects are missing remotely.
+
+Production CI sets `SNAPSHOT_ENV_FULL_CAPTURE=always` for the run-end snapshot.
+The branch push runs first, so the release env is packed afterwards and is at
+least as fresh as the branch tip; restore's existing freshness comparison then
+uses the release package instead of cloning the multi-GB branch.  The extra
+pack/upload costs roughly 40s in the snapshot tail, but the release restore path
+is measured at ~60-90s versus ~226s for the branch clone.
 
 `env` is a tar of `$HOME` with `HOME_EXCLUDES`. The list is kept in sync with
 `opencode/config/scripts/env-sync.sh`; a drift test fails the offline suite if
