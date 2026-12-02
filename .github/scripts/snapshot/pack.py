@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 
 from .manifest import Part, Section, object_name
 from .util import (
@@ -147,6 +147,19 @@ def decompress_file(src: Path, dst: Path, codec: Codec, *, timeout: float = 600)
     if proc.returncode != 0:
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
         raise SnapshotError(f"{codec.name} decompression failed: {err[-800:]}")
+
+
+def decompress_append(src: Path, out: BinaryIO, *, timeout: float = 600) -> None:
+    """Decompress one zstd stream onto the end of an already-open file."""
+    proc = subprocess.run(
+        ["zstd", "-dq", "-c", str(src)],
+        stdout=out,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        raise SnapshotError(f"zstd decompression failed for {src.name}: {err[-800:]}")
 
 
 def read_head(path: Path, size: int = 8) -> bytes:
@@ -506,6 +519,7 @@ def reconstruct_db(
     zst = db.with_name(db.name + ".zst")
     gz = db.with_name(db.name + ".gz")
     chunks = sorted(db.parent.glob("opencode.db.[0-9][0-9].part"))
+    zchunks = sorted(db.parent.glob("opencode.db.[0-9][0-9].part.zst"))
     ensure_dir(dest.parent)
     tmp = dest.with_name(dest.name + ".tmp")
     try:
@@ -517,6 +531,19 @@ def reconstruct_db(
             if not gz.is_file():
                 raise SnapshotError("env-sync db_format=gzip but opencode.db.gz is missing")
             decompress_file(gz, tmp, Codec("gzip", "", "gz"))
+        elif fmt == "chunks-zstd":
+            # R3202: 32MiB raw chunks re-upload ~450MB per tick on a 1.1GB DB
+            # because every touched chunk is a whole new blob. Per-chunk zstd
+            # keeps git's file-level delta boundary while cutting the same
+            # changed set to ~98MB; concatenating the frames reproduces the
+            # exact database bytes.
+            if not zchunks:
+                raise SnapshotError(
+                    "env-sync db_format=chunks-zstd but no compressed chunks exist"
+                )
+            with open(tmp, "wb") as out:
+                for chunk in zchunks:
+                    decompress_append(chunk, out)
         elif fmt == "chunks":
             if not chunks:
                 raise SnapshotError("env-sync db_format=chunks but no chunks exist")
@@ -697,7 +724,9 @@ def rsync_apply(
         "/.local/share/opencode/opencode.db.zst",
         "/.local/share/opencode/opencode.db.gz",
         "/.local/share/opencode/opencode.db.[0-9][0-9].part",
+        "/.local/share/opencode/opencode.db.[0-9][0-9].part.zst",
         "/.local/share/opencode/opencode.db.*.part",
+        "/.local/share/opencode/opencode.db.*.part.zst",
     ]
     for pattern in [*excludes, *protected]:
         cmd.append(f"--exclude={pattern}")

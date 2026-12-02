@@ -176,6 +176,53 @@ class EnvSyncTest(unittest.TestCase):
             conn.close()
         self.assertFalse(list(live.parent.glob("opencode.db.[0-9][0-9].part")))
 
+    def test_zstd_chunked_db_is_reconstructed_and_verified(self) -> None:
+        """R3202: per-chunk zstd frames concatenate back to the exact DB."""
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        branch = self._branch()
+        payload_db = branch / "payload/.local/share/opencode/opencode.db"
+        raw = payload_db.read_bytes()
+        payload_db.unlink()
+        size = max(1, len(raw) // 3)
+        slices = [raw[:size], raw[size : 2 * size], raw[2 * size :]]
+        for index, block in enumerate(slices):
+            chunk = payload_db.with_name(f"opencode.db.{index:02d}.part.zst")
+            proc = subprocess.run(
+                ["zstd", "-3", "-q", "-c"],
+                input=block,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            chunk.write_bytes(proc.stdout)
+        manifest = json.loads((branch / "env-sync.json").read_text())
+        manifest["db_format"] = "chunks-zstd"
+        manifest["db_bytes"] = len(raw)
+        (branch / "env-sync.json").write_text(json.dumps(manifest) + "\n")
+
+        apply(self.cfg, branch, BranchInfo(available=True, commit="d" * 40))
+        live = self.home / ".local/share/opencode/opencode.db"
+        self.assertEqual(live.read_bytes(), raw)
+        conn = sqlite3.connect(str(live))
+        try:
+            self.assertEqual(conn.execute("SELECT x FROM fresh_messages").fetchone()[0], "from-branch")
+        finally:
+            conn.close()
+        self.assertFalse(list(live.parent.glob("opencode.db.[0-9][0-9].part*")))
+
+    def test_chunks_zstd_without_chunks_fails_closed(self) -> None:
+        branch = self._branch()
+        payload_db = branch / "payload/.local/share/opencode/opencode.db"
+        payload_db.unlink()
+        manifest = json.loads((branch / "env-sync.json").read_text())
+        manifest["db_format"] = "chunks-zstd"
+        manifest["db_bytes"] = 123
+        (branch / "env-sync.json").write_text(json.dumps(manifest) + "\n")
+        with self.assertRaises(SnapshotError):
+            apply(self.cfg, branch, BranchInfo(available=True, commit="e" * 40))
+
     def test_token_overlay_fills_gaps_without_overwriting(self) -> None:
         branch = self._branch()
         payload = branch / "payload"

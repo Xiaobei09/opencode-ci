@@ -305,7 +305,8 @@ def apply(cfg: Config, branch: Path, info: BranchInfo) -> BranchInfo:
             (db_path.with_name(db_path.name + suffix)).unlink()
         except FileNotFoundError:
             pass
-    for chunk in db_path.parent.glob("opencode.db.[0-9][0-9].part"):
+    # `.part*` covers raw chunks (chunks) and per-chunk zstd (chunks-zstd).
+    for chunk in db_path.parent.glob("opencode.db.[0-9][0-9].part*"):
         try:
             chunk.unlink()
         except OSError:
