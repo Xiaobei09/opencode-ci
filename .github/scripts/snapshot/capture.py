@@ -48,6 +48,10 @@ HOME_EXCLUDES: tuple[str, ...] = (
     # the directory is recreated by the host after a restore.
     "./.local/share/opencode/shell",
     "./.local/share/opencode/opencode.db*",
+    # R3201: pre-R3200 restores stranded `.opencode.db.incoming-<pid>-<ts>`
+    # scratch files (plus -wal/-shm) in the live dir.  `opencode.db*` does not
+    # match the leading dot; they are never read back, so exclude them too.
+    "./.local/share/opencode/.opencode.db.incoming-*",
     "./.npm/_cacache",
     "./.npm/_npx",
     "./.bun",
