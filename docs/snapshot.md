@@ -330,11 +330,19 @@ A v3 env candidate is downloaded to `SNAPSHOT_STATE_DIR` and:
 4. the staged tree must look like an OpenCode home;
 5. `rsync -a --delay-updates` applies everything **except** the DB and its
    representations/sidecars;
-6. `install_sqlite_file` installs the verified DB atomically.
-
+6. `install_sqlite_file` installs the verified DB atomically (R3220: a staged,
+   already-verified DB on the same filesystem is renamed into place instead of
+   copied and re-checked).
+ 
 The live `$HOME` is never the extraction target. A failure before step 5 leaves
 it untouched; a failure in step 5/6 leaves the DB and sidecars recoverable via
 the install journal.
+
+Downloads use `fetch-asset.sh` (parallel bounded range requests, one progress
+line per 10s). The progress monitor wakes in short ticks and redirects its own
+`sleep`, so terminating it can never leave an orphan that holds the caller's
+stdout/stderr pipe (R3220: four fetches per restore used to add ~9s of EOF wait
+each even though the transfer itself took ~1s).
 
 Legacy packages are extracted into a staging directory, their DB (if present)
 is verified and moved aside, then applied through the same rsync/install path.
@@ -389,6 +397,14 @@ merges the bot registry, repairs snapshot gitdirs and pins snapshot refs. The
 bridge-version guard rejects an environment whose live `v2lib/version.ts` is
 newer than git main (R2925 loss guard).
 
+Ref pinning is incremental (R3220): each snapshot gitdir keeps
+`opencode-pins.json` with the highest processed `session_message.rowid`, the row
+count and the number of pinned refs. A warm boot only runs the index-only
+`count(*)`/`max(rowid)` query; only new rows are parsed and `cat-file`d. A new
+gitdir, a pruned ref, or a shrunken/rolled-back DB automatically falls back to
+the full history. The marker is restored with the env snapshot; a missing or
+corrupt marker is safe because it only skips work, never refs.
+
 ---
 
 ## 5. SQLite safety
@@ -397,6 +413,11 @@ newer than git main (R2925 loss guard).
 
 1. Recovers any interrupted previous install (journal).
 2. Copies `src` to a sibling `.incoming-<token>` file and `quick_check`s it.
+   Restore-owned staging files that were already verified pass `move=True` with
+   their `known_sha256` (R3220): on the same filesystem the source inode is
+   renamed into the incoming slot after the journal is durable, so the growing
+   database is not copied, `quick_check`ed and hashed a second time. A
+   cross-device mount falls back to a copy and verifies the copied hash.
 3. Hardlinks (or copies) the old DB to `.<name>.snapshot-backup-<token>`.
 4. Writes `.<name>.install.json` before moving anything.
 5. Moves `-wal`/`-shm`/`-journal` aside, then `rename(2)`s the incoming file
@@ -597,7 +618,11 @@ Test coverage highlights:
   omission, historical fingerprint formula.
 * `test_pack.py` — SQLite same-size replacement, WAL-source incoming-sidecar
   cleanup, stale rollback-journal removal, crash recovery before/after rename,
-  invalid journal safety, corrupt tar stderr.
+  invalid journal safety, verified-source move/EXDEV fallback, corrupt tar
+  stderr.
+* `test_pin_refs.py` — real `pin-snapshot-refs.sh` runs against a fake
+  `SNAP_ROOT`/DB: first-boot pin, incremental second boot, pruned-ref replay,
+  rolled-back DB replay without deleting refs, unreadable DB fails open.
 * `test_guards.py` — freshness preference, unknown-probe behaviour,
   stale-release break-glass, absence age guard, bridge version guard, env var
   compatibility.

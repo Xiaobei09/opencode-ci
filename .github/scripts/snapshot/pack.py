@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import shutil
@@ -406,7 +407,17 @@ def recover_sqlite_install(dest: Path) -> None:
         warn(f"could not recover interrupted SQLite install at {dest}: {exc}")
 
 
-def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def install_sqlite_file(
+    src: Path,
+    dest: Path,
+    *,
+    verify: bool = True,
+    move: bool = False,
+    known_sha256: str = "",
+) -> None:
     """Replace ``dest`` with ``src`` atomically and sidecar-safely.
 
     rsync cannot be trusted for this file: when a freshly built payload DB and
@@ -414,6 +425,14 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
     it and the old session store survives silently.  This helper copies to a
     verified sibling, moves the old ``-wal``/``-shm``/``-journal`` aside, and only
     then calls rename(2).  A journal makes an interrupted install recoverable.
+
+    R3220: restore already verified the staged database (size, manifest
+    ``db_sha256`` and ``quick_check``).  Copying the 1.2GB file and hashing it
+    again on the target filesystem doubled that work every round.  Callers that
+    own a disposable, already-verified source can pass ``move=True`` plus its
+    ``known_sha256``: the source inode is renamed into the incoming slot after
+    the journal is durable (same filesystem), and no second hash/quick_check is
+    performed.  Cross-device falls back to a copy and re-verifies the hash.
     """
     ensure_dir(dest.parent)
     recover_sqlite_install(dest)
@@ -424,14 +443,21 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
     journal = _install_journal(dest)
     installed = False
     incoming_sha = ""
+    known_sha = known_sha256.strip().lower()
+    move_verified = bool(move and _SHA256_RE.fullmatch(known_sha))
     try:
-        shutil.copyfile(src, incoming)
-        os.chmod(incoming, 0o600)
-        if verify:
-            ok, message = sqlite_quick_check(incoming)
-            if not ok:
-                raise SnapshotError(f"database failed quick_check before install: {message}")
-        incoming_sha = sha256_file(incoming)
+        if move_verified:
+            # Defer the rename until the journal exists: recovery can then
+            # always tell whether the incoming generation was committed.
+            incoming_sha = known_sha
+        else:
+            shutil.copyfile(src, incoming)
+            os.chmod(incoming, 0o600)
+            if verify:
+                ok, message = sqlite_quick_check(incoming)
+                if not ok:
+                    raise SnapshotError(f"database failed quick_check before install: {message}")
+            incoming_sha = sha256_file(incoming)
         if dest.exists():
             try:
                 os.link(dest, main_backup)
@@ -466,6 +492,24 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
             },
             mode=0o600,
         )
+        if move_verified:
+            try:
+                os.replace(src, incoming)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                shutil.copyfile(src, incoming)
+                os.chmod(incoming, 0o600)
+                if verify:
+                    ok, message = sqlite_quick_check(incoming)
+                    if not ok:
+                        raise SnapshotError(
+                            f"database failed quick_check before install: {message}"
+                        )
+                if sha256_file(incoming) != incoming_sha:
+                    raise IntegrityError(
+                        "staged database changed while installing (sha256 mismatch)"
+                    )
         for original, backup in sidecar_moves:
             os.replace(original, backup)
         os.replace(incoming, dest)

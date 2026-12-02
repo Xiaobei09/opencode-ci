@@ -44,6 +44,7 @@ run_py "python: R2959 tar rc=1 白名单门禁" snapshot.tests.test_capture
 run_py "python: R2960 pre-pack 目标索引漂移门禁" snapshot.tests.test_targets_index
 run_py "python: R3183 工作区别名符号链接恢复" snapshot.tests.test_target_aliases
 run_py "python: R3184 工作根新仓库自动收养" snapshot.tests.test_workdir_adoption
+run_py "python: R3220 snapshot ref pin marker 增量/自愈" snapshot.tests.test_pin_refs
 # R3206（D6）：32MiB 块把 4KiB 页变化放大成整块重推。1MiB/5 位块名要求读侧
 # 按数字解析（旧 2 位兼容），缺口 fail-closed，且块表示不得漏进恢复后的 $HOME。
 ck "R3206 多位数 env-sync 块恢复本体/夹具仍在" \
@@ -203,6 +204,15 @@ ck "restore step has a workflow-level timeout" \
   "$(grep -Fq 'timeout-minutes: 15' "$HERE/../workflows/iterate.yml" && echo 1 || echo 0)"
 ck "fetch-asset reports interval/range progress" \
   "$(grep -Fq 'progress $((got / 1048576))' "$HERE/fetch-asset.sh" && grep -Fq 'range $((i + 1))/$NCHUNKS done' "$HERE/fetch-asset.sh" && echo 1 || echo 0)"
+# R3220（D9）：进度监视原来一次 sleep 10。下载结束后只 kill 监视子 shell，
+# 正在 sleep 的孙进程被 reparent 后仍持有调用者的 stdout/stderr 管道，Python
+# run()/`| tail` 要等它退出（~9s）。每次 restore 有 4 次 fetch ⇒ ~36s 死等。
+# 监视必须短 tick，并且先杀子进程再杀监视 shell。
+ck "R3220 fetch-asset 进度监视不持有调用者管道" \
+  "$(grep -Fq 'sleep 0.2' "$HERE/fetch-asset.sh" \
+     && grep -Fq 'pkill -TERM -P "$prog_pid"' "$HERE/fetch-asset.sh" \
+     && grep -Fq 'stop_progress' "$HERE/fetch-asset.sh" \
+     && echo 1 || echo 0)"
 ck "fetch-asset aborts a stalled range quickly" \
   "$(grep -Fq -- '--speed-limit 10240 --speed-time 20' "$HERE/fetch-asset.sh" && echo 1 || echo 0)"
 ck "restore heartbeat includes the task's last progress line" \

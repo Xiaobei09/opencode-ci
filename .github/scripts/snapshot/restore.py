@@ -228,7 +228,20 @@ def _decompress_parts(parts: Sequence[Path], out: Path, codec: str) -> None:
 def _install_db(cfg: Config, db_file: Path) -> None:
     """Install a verified SQLite file atomically (shared transport helper)."""
     target = cfg.home / ".local/share/opencode/opencode.db"
-    install_sqlite_file(db_file, target)
+    # R3220: _stage_new_env verified this staging file (size, manifest hash and
+    # quick_check) and records its sha256 next to it.  Same-filesystem installs
+    # can then rename the inode instead of copying+quick_check+sha256 again.
+    known = ""
+    try:
+        known = (db_file.parent / (db_file.name + ".sha256")).read_text(encoding="ascii")
+    except OSError:
+        pass
+    if known.strip():
+        install_sqlite_file(
+            db_file, target, verify=False, move=True, known_sha256=known
+        )
+    else:
+        install_sqlite_file(db_file, target)
 
 
 def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
@@ -257,11 +270,16 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
             raise IntegrityError(
                 f"restored database size mismatch ({db_file.stat().st_size} != {expected_bytes})"
             )
-        if expected_sha and sha256_file(db_file) != expected_sha:
+        # R3220: hash once here and hand the digest to install_sqlite_file so a
+        # same-filesystem install can move the verified inode instead of copying
+        # and hashing the (growing) database a second time.
+        db_sha = sha256_file(db_file)
+        if expected_sha and db_sha != expected_sha:
             raise IntegrityError("restored database checksum mismatch")
         ok, message = sqlite_quick_check(db_file)
         if not ok:
             raise IntegrityError(f"restored database failed quick_check: {message}")
+        (stage / "opencode.db.sha256").write_text(db_sha + "\n", encoding="ascii")
         if not (home / ".config/opencode").is_dir() and not (home / ".local/share/opencode").is_dir():
             raise SnapshotError("env archive does not look like an OpenCode home directory")
         log(f"env staged from {candidate.label} in {time.monotonic() - t0:.1f}s")

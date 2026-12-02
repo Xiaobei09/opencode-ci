@@ -68,15 +68,39 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
   # “慢速下载”与“卡死”。每 10s 打一次已落盘字节水位，每个 range 完成也打一行；
   # restore-workspace 的心跳会附带最后一行，因此进度能直接出现在 job log 里。
   local prog_pid=""
+  # R3220: the monitor used to `sleep 10` in one chunk.  Killing it while it
+  # slept left the `sleep` orphan holding the caller's stdout/stderr pipes, so
+  # snapshot's `run()` (and every shell pipe, e.g. `| tail`) waited ~9s for EOF
+  # after a download that itself took 1-2s.  With four fetch-asset calls per
+  # restore that was ~36s of pure restore latency.  Sleep in short ticks and
+  # only print every 10s, which bounds the orphan to <=0.2s and keeps the same
+  # progress cadence in the job log.
   (
+    tick=0
     while :; do
-      sleep 10
+      # Redirect the short sleep itself: even if this shell is killed between
+      # fork and exec, the orphan holds /dev/null, never the caller's pipes.
+      sleep 0.2 </dev/null >/dev/null 2>&1
+      tick=$((tick + 1))
+      [ "$tick" -ge 50 ] || continue
+      tick=0
       got=$(du -sb "$parts" 2>/dev/null | cut -f1)
       [ -n "$got" ] || got=0
       echo "[fetch-asset] $name: progress $((got / 1048576))/$((size / 1048576)) MiB"
     done
   ) &
   prog_pid=$!
+  # R3220: kill the monitor's current `sleep` before the monitor itself.  A
+  # child that outlives the subshell is reparented and keeps the inherited
+  # pipes open, which is what made the caller wait for EOF even after the
+  # download had finished.
+  stop_progress() {
+    [ -n "${prog_pid:-}" ] || return 0
+    pkill -TERM -P "$prog_pid" 2>/dev/null || true
+    kill "$prog_pid" 2>/dev/null || true
+    wait "$prog_pid" 2>/dev/null || true
+    prog_pid=""
+  }
   if seq 0 $(( nchunks - 1 )) \
        | SIZE="$size" CHUNK="$chunk" REPO="$REPO" ID="$id" PARTS="$parts" AUTH_H="$AUTH_H" MAX_TIME="$mt" NAME="$name" NCHUNKS="$nchunks" \
          xargs -P "$JOBS" -I CX bash -c '
@@ -92,7 +116,7 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
              [ "$rc" = 0 ] && echo "[fetch-asset] $NAME: range $((i + 1))/$NCHUNKS done"
              exit "$rc"
            '; then
-    kill "$prog_pid" 2>/dev/null; wait "$prog_pid" 2>/dev/null; prog_pid=""
+    stop_progress
     if cat "$parts"/part-* > "$OUT/$name" 2>/dev/null \
        && [ "$(stat -c%s "$OUT/$name" 2>/dev/null || echo 0)" = "$size" ]; then
       echo "[fetch-asset] $name: $size bytes via $nchunks parallel range(s) in $(( $(date +%s) - t0 ))s" >&2
@@ -100,7 +124,7 @@ fetch_parallel() {  # name id size -> 0 ok / 1 failed
       return 0
     fi
   fi
-  if [ -n "$prog_pid" ]; then kill "$prog_pid" 2>/dev/null; wait "$prog_pid" 2>/dev/null; fi
+  stop_progress
   rm -rf "$parts" "$OUT/$name" 2>/dev/null
   echo "::warning::[fetch-asset] parallel fetch failed/timed out for $name (falling back to single stream)" >&2
   return 1

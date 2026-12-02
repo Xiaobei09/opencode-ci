@@ -13,6 +13,7 @@ is live, so they are pinned here against the real filesystem:
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -168,6 +169,53 @@ class SqliteInstallTest(unittest.TestCase):
         with self.assertRaises(SnapshotError):
             install_sqlite_file(src, self.dest)
         self.assertEqual(_value(self.dest, "old_messages"), "old")
+
+    def test_verified_source_moves_without_a_second_copy_or_check(self) -> None:
+        # R3220: restore has already verified the staged DB.  A same-filesystem
+        # install renames that inode instead of copying/hashing the growing DB
+        # again; neither quick_check nor sha256_file may run a second time.
+        _db(self.dest, "old_messages", "old")
+        src = self.tmp / "verified.db"
+        _db(src, "new_messages", "new")
+        digest = sha256_file(src)
+        with mock.patch(
+            "snapshot.pack.sqlite_quick_check",
+            side_effect=AssertionError("quick_check ran twice"),
+        ), mock.patch(
+            "snapshot.pack.sha256_file",
+            side_effect=AssertionError("sha256 ran twice"),
+        ):
+            install_sqlite_file(
+                src, self.dest, verify=False, move=True, known_sha256=digest
+            )
+        self.assertFalse(src.exists())
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
+
+    def test_verified_move_cross_device_falls_back_to_a_verified_copy(self) -> None:
+        # The staged DB normally lives under /tmp and $HOME on the runner share
+        # a filesystem, but a split mount must still work: copy, then prove the
+        # copied bytes match the caller's digest before the journal commit.
+        _db(self.dest, "old_messages", "old")
+        src = self.tmp / "verified.db"
+        _db(src, "new_messages", "new")
+        digest = sha256_file(src)
+        real_replace = os.replace
+
+        def flaky_replace(source, target):
+            if Path(source) == src and ".incoming-" in Path(target).name:
+                raise OSError(errno.EXDEV, "cross-device link")
+            return real_replace(source, target)
+
+        with mock.patch("snapshot.pack.os.replace", side_effect=flaky_replace):
+            install_sqlite_file(
+                src, self.dest, verify=False, move=True, known_sha256=digest
+            )
+        self.assertTrue(src.exists())
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
 
     def test_recovery_before_rename_restores_old_database_and_sidecars(self) -> None:
         _db(self.dest, "old_messages", "old")
