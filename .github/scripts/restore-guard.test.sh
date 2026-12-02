@@ -147,6 +147,7 @@ ck "R3229 slim 本地 refs/stash 由 bundle 重建且缺失即失败" \
      && grep -Fq 'def test_local_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_local_tag_still_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_nested_current_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_nested_bundled_current_with_stash_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_missing_bundle_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_missing_target_keeps_its_bundle' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_local_only_nested_repo_keeps_git_in_parent_tar' "$HERE/snapshot/tests/test_targets_index.py" \
