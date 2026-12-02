@@ -326,10 +326,25 @@ worktree 的 `worktrees` 元数据也无法由 ref/bundle 重建，同样回退�
 shallow 克隆（PCB）的 stash 基座可能正好是 `.git/shallow` 边界。bundle
 会记录基座的父指针却不含该对象，普通仓库 `git fetch <bundle>` 会在遍历
 父提交时报 “did not send all necessary objects”，但 `git bundle verify`
-仍显示 complete。索引因此额外记录 `bundle_shallow`；恢复先用 depth=1
-从 origin 取回这些边界，写入目标仓库的 `.git/shallow`，再解 bundle。
-这样 stash 提交 SHA、reflog 消息和 `git stash pop` 都保持原样；边界取
-不回时恢复直接报错，不会静默丢 stash。
+仍显示 complete。索引因此额外记录 `bundle_shallow`；恢复在解 bundle 前
+把这些边界写入目标仓库的 `.git/shallow`。边界提交本身就在 bundle 的 pack
+里（缺的是它的父提交），而写 shallow 标记不要求对象已存在；git 见到标记
+后不再遍历缺失的父提交。R3233 之前这里还会先按 SHA 从 origin 取回每个
+边界，等于把 bundle 已带的同一批对象再下载一遍；proxyip 的
+`.probe/pcb-data` 每轮为此多花约 20s。现在只有 bundle 确实缺边界时（旧
+计划器产物）才回退到 origin 取回并重试一次；仍然缺对象就报错，不会静默
+丢 stash。
+
+同一轮 R3233 还让 `current_source=bundle` 的 slim 目标直接解 bundle，不再
+先向 origin 试取当前提交（该提交可能不在任何 origin ref 上，或者要等
+GitHub 解析未广告对象）。2026-12-02 用上一代发布包
+（`20261202T204227Z-r46959816217`）的 records+targets 全量解包实测：
+proxyip 的 slim 重建从 34.1s 降到 11.4s——原先取当前提交 3.3s、再按 SHA
+取 cc94401 边界 9.9s、嵌套 `.probe/pcb-data` 先取当前提交 20.4s，现在只
+剩主分支 origin 取回 3.3–4.4s 加两个 bundle 解包约 3s；四个目标（Car
+全量，PCB/mihomo-js/proxyip slim）重建合计 11.4s，顶层/嵌套 HEAD、
+本地 ref 和浅边界逐项一致。下一次生产 run 恢复 R3231 快照时会顺带验证这
+条路径。
 
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部

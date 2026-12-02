@@ -752,31 +752,38 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         git(target, "init", "-q", timeout=30)
         if remote:
             git(target, "remote", "add", "origin", remote, timeout=15)
-        ok = False
-        if commit:
-            proc = git(target, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
-            ok = proc.returncode == 0
-        if not ok and branch:
-            proc = git(target, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
-            if proc.returncode == 0 and commit:
-                proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
-                ok = proc2.returncode == 0
         if current_source == "bundle":
-            # R3229: the current branch is not on origin; restore_refs() fetches
-            # it from the recorded bundle and detaches HEAD first if needed.
-            pass
-        elif ok and commit:
-            _slim_attach(target, commit, branch, origin_tracking=True)
-        elif extended:
-            raise SnapshotError(
-                f"slim target {name}: cannot fetch current commit from origin "
-                "and the entry has no local-ref bundle for it"
-            )
+            # R3233: the recorded bundle is the only authority for this branch
+            # (it may not exist on origin at all).  Fetching the commit from
+            # origin first wasted 20.4s for proxyip/.probe/pcb-data on
+            # 2026-12-02 before GitHub answered "not our ref"; restore_refs()
+            # below fetches the bundle and verifies the commit fail-closed.
+            if not entry.get("bundle"):
+                raise SnapshotError(
+                    f"slim target {name}: bundled current branch has no bundle"
+                )
         else:
-            # Never leave a workspace without .git (the next save would drop it
-            # from the index).  Keep the worktree as a local commit.
-            _slim_fallback_commit(target, "snapshot restore fallback: remote fetch failed")
-            warn(f"slim target {name}: remote fetch failed; kept a local commit")
+            ok = False
+            if commit:
+                proc = git(target, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+                ok = proc.returncode == 0
+            if not ok and branch:
+                proc = git(target, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+                if proc.returncode == 0 and commit:
+                    proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
+                    ok = proc2.returncode == 0
+            if ok and commit:
+                _slim_attach(target, commit, branch, origin_tracking=True)
+            elif extended:
+                raise SnapshotError(
+                    f"slim target {name}: cannot fetch current commit from origin "
+                    "and the entry has no local-ref bundle for it"
+                )
+            else:
+                # Never leave a workspace without .git (the next save would drop
+                # it from the index).  Keep the worktree as a local commit.
+                _slim_fallback_commit(target, "snapshot restore fallback: remote fetch failed")
+                warn(f"slim target {name}: remote fetch failed; kept a local commit")
         if extended:
             restore_refs(
                 target,
@@ -808,28 +815,34 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         git(sub, "init", "-q", timeout=30)
         if remote:
             git(sub, "remote", "add", "origin", remote, timeout=15)
-        ok = False
-        if commit:
-            proc = git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
-            ok = proc.returncode == 0
-        if not ok and branch:
-            proc = git(sub, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
-            if proc.returncode == 0 and commit:
-                ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
         if nested_source == "bundle":
-            # R3229: `.probe/pcb-data` is one commit ahead of origin.  Its
-            # current branch is reconstructed from the bundle below.
-            pass
-        elif ok and commit:
-            _slim_attach(sub, commit, branch, origin_tracking=True)
-        elif extended:
-            raise SnapshotError(
-                f"nested slim target {name}/{nd}: cannot fetch current commit "
-                "from origin and the entry has no local-ref bundle for it"
-            )
+            # R3233: same as the top-level bundle path.  `.probe/pcb-data` is
+            # one commit ahead of origin; the origin fetch can only fail, and a
+            # shallow clone rebuild never needed its objects.  The bundle fetch
+            # in restore_refs() provides the branch tip and prereqs.
+            if not nested.get("bundle"):
+                raise SnapshotError(
+                    f"nested slim target {name}/{nd}: bundled current branch has no bundle"
+                )
         else:
-            _slim_fallback_commit(sub, "slim restore fallback: nested remote fetch failed")
-            warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
+            ok = False
+            if commit:
+                proc = git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+                ok = proc.returncode == 0
+            if not ok and branch:
+                proc = git(sub, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+                if proc.returncode == 0 and commit:
+                    ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+            if ok and commit:
+                _slim_attach(sub, commit, branch, origin_tracking=True)
+            elif extended:
+                raise SnapshotError(
+                    f"nested slim target {name}/{nd}: cannot fetch current commit "
+                    "from origin and the entry has no local-ref bundle for it"
+                )
+            else:
+                _slim_fallback_commit(sub, "slim restore fallback: nested remote fetch failed")
+                warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
         if extended:
             restore_refs(
                 sub,

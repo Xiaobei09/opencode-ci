@@ -561,7 +561,13 @@ def restore_refs(
             sha = str(item.get("commit") or "")
             if not _has_commit(repo_dir, sha):
                 missing.append(sha)
-    for sha in (*prereqs, *shallow):
+    # R3233: shallow boundaries are commits whose *parents* the bundle omits;
+    # the boundary commit itself is in the bundle pack.  Marking them in
+    # .git/shallow before unbundling is what stops git from traversing the
+    # missing parent, and marking does not require the object to exist yet.
+    # Fetching every boundary from origin first cost 20s per generation for
+    # proxyip/.probe/pcb-data even though the bundle already carried it.
+    for sha in prereqs:
         if not _has_commit(repo_dir, sha):
             missing.append(sha)
     missing = list(dict.fromkeys(missing))
@@ -570,11 +576,6 @@ def restore_refs(
 
     if shallow:
         _mark_shallow(repo_dir, shallow)
-        for sha in shallow:
-            if not _has_commit(repo_dir, sha):
-                raise SnapshotError(
-                    f"slim restore: shallow boundary is missing: {sha[:12]}"
-                )
 
     if bundle_rel:
         bundle = resolve_bundle(bundle_root, bundle_rel)
@@ -602,9 +603,39 @@ def restore_refs(
             *specs,
             timeout=300,
         )
+        if proc.returncode != 0 and shallow:
+            # A bundle produced by an older planner may omit the boundary
+            # object.  Recover it from origin and retry once; the common path
+            # never reaches this branch because the boundary is in the pack.
+            gone = [sha for sha in shallow if not _has_commit(repo_dir, sha)]
+            if gone:
+                _fetch_shas(repo_dir, gone)
+                _mark_shallow(repo_dir, shallow)
+                proc = git(
+                    repo_dir,
+                    "fetch",
+                    "--no-tags",
+                    str(bundle),
+                    *specs,
+                    timeout=300,
+                )
         if proc.returncode != 0:
             raise SnapshotError(
                 f"slim restore: cannot unbundle local refs ({bundle_rel}): {_text(proc)[-500:]}"
+            )
+
+    if shallow:
+        # The boundary objects normally arrive with the bundle.  If a bundle
+        # really omitted one, fall back to an origin fetch; restore still fails
+        # closed when the boundary cannot be materialised.
+        gone = [sha for sha in shallow if not _has_commit(repo_dir, sha)]
+        if gone:
+            _fetch_shas(repo_dir, gone)
+            _mark_shallow(repo_dir, shallow)
+            gone = [sha for sha in shallow if not _has_commit(repo_dir, sha)]
+        if gone:
+            raise SnapshotError(
+                f"slim restore: shallow boundary is missing: {gone[0][:12]}"
             )
 
     for item in refs:
