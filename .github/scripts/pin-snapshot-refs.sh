@@ -79,6 +79,40 @@ except Exception as exc:  # noqa: BLE001 - restore must never fail because of th
     sys.exit(0)
 
 
+def _read_refs(gdir):
+    """Return pinned ref hashes from loose files and packed-refs.
+
+    ``git pack-refs`` (run by a host gc) moves refs/opencode/<hash> into
+    packed-refs and deletes the loose file.  Counting only loose files would
+    make the marker look pruned and trigger the full replay it is meant to
+    avoid; the objects are equally reachable either way.
+    """
+    ref_dir = os.path.join(gdir, "refs", "opencode")
+    try:
+        existing = {
+            name
+            for name in os.listdir(ref_dir)
+            if len(name) == 40 and all(ch in "0123456789abcdef" for ch in name.lower())
+        }
+    except OSError:
+        existing = set()
+    try:
+        with open(os.path.join(gdir, "packed-refs"), "r", encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or line.startswith("^"):
+                    continue
+                sha, _, ref = line.partition(" ")
+                if not ref.startswith("refs/opencode/"):
+                    continue
+                name = ref.rsplit("/", 1)[-1]
+                if len(name) == 40 and all(ch in "0123456789abcdef" for ch in name.lower()):
+                    existing.add(name)
+    except OSError:
+        pass
+    return existing
+
+
 def read_marker(gdir):
     path = os.path.join(gdir, MARKER)
     try:
@@ -134,15 +168,7 @@ for project in sorted(os.listdir(root)):
 
 pending = []
 for gdir in gitdirs:
-    ref_dir = os.path.join(gdir, "refs", "opencode")
-    try:
-        existing = {
-            name
-            for name in os.listdir(ref_dir)
-            if len(name) == 40 and all(ch in "0123456789abcdef" for ch in name.lower())
-        }
-    except OSError:
-        existing = set()
+    existing = _read_refs(gdir)
     marker = read_marker(gdir)
     if (
         marker is not None

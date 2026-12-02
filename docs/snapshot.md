@@ -403,7 +403,9 @@ count and the number of pinned refs. A warm boot only runs the index-only
 `count(*)`/`max(rowid)` query; only new rows are parsed and `cat-file`d. A new
 gitdir, a pruned ref, or a shrunken/rolled-back DB automatically falls back to
 the full history. The marker is restored with the env snapshot; a missing or
-corrupt marker is safe because it only skips work, never refs.
+corrupt marker is safe because it only skips work, never refs. Pinned refs that
+a host `git pack-refs` moved into `packed-refs` still count as present, so a
+packed ref store does not trigger the full replay.
 
 ---
 

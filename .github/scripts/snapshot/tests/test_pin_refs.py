@@ -140,6 +140,36 @@ class PinSnapshotRefsTest(unittest.TestCase):
         self.assertEqual(self.refs(), {first, second})
         self.assertEqual(self.marker()["refs"], 2)
 
+    def test_packed_refs_are_counted_as_existing(self) -> None:
+        # `git pack-refs` moves refs/opencode/<hash> into packed-refs.  Those
+        # objects are still reachable; the marker must not mistake the missing
+        # loose file for a pruned ref and replay the whole history.
+        first = _tree(self.gitdir, "one")
+        second = _tree(self.gitdir, "two")
+        self.add_message(first)
+        self.add_message(second)
+        self.assertEqual(self.run_script().returncode, 0)
+        subprocess.run(
+            ["git", "--git-dir", str(self.gitdir), "pack-refs", "--all"], check=True
+        )
+        self.assertEqual(self.refs(), set())
+        packed = (self.gitdir / "packed-refs").read_text()
+        self.assertIn(f"refs/opencode/{first}", packed)
+        self.assertIn(f"refs/opencode/{second}", packed)
+
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("+= ", proc.stdout)
+        self.assertEqual(self.marker()["refs"], 2)
+
+        third = _tree(self.gitdir, "three")
+        self.add_message(third)
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("+= 1 new ref(s)", proc.stdout)
+        self.assertEqual(self.refs(), {third})
+        self.assertEqual(self.marker()["refs"], 3)
+
     def test_db_shrink_replays_without_deleting_refs(self) -> None:
         first = _tree(self.gitdir, "one")
         second = _tree(self.gitdir, "two")
