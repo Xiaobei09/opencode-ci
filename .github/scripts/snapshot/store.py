@@ -195,6 +195,17 @@ class ReleaseStore:
         names = [n for n in self.assets() if pat.match(n)]
         return sorted(names, reverse=True)
 
+    def _read_manifest(self, name: str, path: Path) -> Manifest:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SnapshotError(f"manifest {name} is not valid JSON: {exc}") from exc
+        manifest = Manifest.from_dict(data)
+        expected = manifest_asset_name(manifest.generation)
+        if name != expected:
+            raise SnapshotError(f"manifest {name} claims generation {manifest.generation}")
+        return manifest
+
     def fetch_manifest(self, name: str, dest_dir: Path | None = None) -> Manifest:
         if not re.fullmatch(r"snapshot\.[A-Za-z0-9._-]+\.json", name):
             raise SnapshotError(f"unsafe manifest name {name!r}")
@@ -210,28 +221,79 @@ class ReleaseStore:
         path = dest_dir / name
         try:
             self.download_asset(name, path)
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise SnapshotError(f"manifest {name} is not valid JSON: {exc}") from exc
-            manifest = Manifest.from_dict(data)
-            expected = manifest_asset_name(manifest.generation)
-            if name != expected:
-                raise SnapshotError(f"manifest {name} claims generation {manifest.generation}")
-            return manifest
+            return self._read_manifest(name, path)
         finally:
             if created:
                 remove_tree(dest_dir)
 
-    def valid_manifests(self, limit: int = 4) -> list[Manifest]:
-        manifests: list[Manifest] = []
-        for name in self.manifest_names():
-            if len(manifests) >= limit:
-                break
+    def _download_manifests_bulk(self, dest_dir: Path) -> None:
+        """Fetch every manifest asset in a single `gh release download`.
+
+        Restore already knows the manifest names from the asset listing; one
+        `gh` process per generation costs ~0.4-1s each and serialized that wait
+        on the critical path.  A glob keeps the cost flat as generations
+        accumulate.  The caller still validates every file, so a truncated or
+        corrupt manifest stays skippable.
+        """
+        last: Exception | None = None
+        for attempt in range(1, 4):
             try:
-                manifests.append(self.fetch_manifest(name))
-            except Exception as exc:  # noqa: BLE001 - a broken generation is skippable
-                warn(f"ignoring unreadable manifest {name}: {exc}")
+                run(
+                    [
+                        "gh",
+                        "release",
+                        "download",
+                        self.tag,
+                        "--repo",
+                        self.cfg.repo,
+                        "--pattern",
+                        "snapshot.*.json",
+                        "--dir",
+                        str(dest_dir),
+                        "--clobber",
+                    ],
+                    timeout=120,
+                    label="download manifests",
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - bounded retry
+                last = exc
+                if attempt < 3:
+                    time.sleep(1.5 * attempt)
+        raise SnapshotError(f"bulk manifest download failed after 3 attempts: {last}")
+
+    def valid_manifests(self, limit: int = 4) -> list[Manifest]:
+        names = self.manifest_names()
+        if not names:
+            return []
+        manifests: list[Manifest] = []
+        staging = Path(
+            tempfile.mkdtemp(
+                prefix="snap-manifests-", dir=str(ensure_dir(self.cfg.state_dir))
+            )
+        )
+        bulk_ok = True
+        try:
+            try:
+                self._download_manifests_bulk(staging)
+            except Exception as exc:  # noqa: BLE001 - per-manifest retry still works
+                bulk_ok = False
+                warn(f"bulk manifest download failed: {exc}; falling back")
+            for name in names:
+                if len(manifests) >= limit:
+                    break
+                try:
+                    path = staging / name
+                    # A failed bulk call can leave a truncated file behind;
+                    # never trust staging contents unless the call succeeded.
+                    if bulk_ok and path.is_file():
+                        manifests.append(self._read_manifest(name, path))
+                    else:
+                        manifests.append(self.fetch_manifest(name))
+                except Exception as exc:  # noqa: BLE001 - a broken generation is skippable
+                    warn(f"ignoring unreadable manifest {name}: {exc}")
+        finally:
+            remove_tree(staging)
         manifests.sort(key=lambda m: (m.created_at, m.generation), reverse=True)
         return manifests
 

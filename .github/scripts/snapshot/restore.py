@@ -86,13 +86,23 @@ def _legacy_epoch(meta: LegacyMeta) -> int:
 def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
     out: list[EnvCandidate] = []
     seen: set[tuple[str, str]] = set()
+    # One store per tag, shared by the v3 and legacy probes below.  Each new
+    # ReleaseStore lists the release and all assets (~4 `gh` round trips per
+    # tag); building two per tag made the same listing twice.
+    stores: dict[str, ReleaseStore] = {}
+
+    def store_for(tag: str) -> ReleaseStore:
+        if tag not in stores:
+            stores[tag] = _new_store(cfg, tag)
+        return stores[tag]
+
     # The primary tag is authoritative, but a v3 generation may also have been
     # copied/mirrored to the insurance tag by an operator.  Reading both costs
     # one extra manifest listing and makes a broken primary release recoverable
     # without a code change.
     for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = _new_store(cfg, tag)
+            store = store_for(tag)
             for manifest in store.valid_manifests(limit=6):
                 if not manifest.env or not manifest.env_db:
                     continue
@@ -116,7 +126,7 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
             warn(f"could not list v3 env manifests on {tag}: {exc}")
     for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = _new_store(cfg, tag)
+            store = store_for(tag)
             meta = store.legacy_meta()
             if not meta:
                 continue
@@ -147,9 +157,18 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
 def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
     out: list[TargetCandidate] = []
     seen: set[tuple[str, str]] = set()
+    # Same reuse as collect_env_candidates: one release/asset listing per tag
+    # instead of one for v3 and another for legacy.
+    stores: dict[str, ReleaseStore] = {}
+
+    def store_for(tag: str) -> ReleaseStore:
+        if tag not in stores:
+            stores[tag] = _new_store(cfg, tag)
+        return stores[tag]
+
     for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = _new_store(cfg, tag)
+            store = store_for(tag)
             for manifest in store.valid_manifests(limit=6):
                 if not (manifest.targets or manifest.records):
                     continue
@@ -171,7 +190,7 @@ def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
             warn(f"could not list v3 target manifests on {tag}: {exc}")
     for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = _new_store(cfg, tag)
+            store = store_for(tag)
             meta = store.legacy_meta()
             if not meta:
                 continue

@@ -344,6 +344,14 @@ line per 10s). The progress monitor wakes in short ticks and redirects its own
 stdout/stderr pipe (R3220: four fetches per restore used to add ~9s of EOF wait
 each even though the transfer itself took ~1s).
 
+Candidate discovery is also kept off the per-generation path (R3223): the asset
+listing already names every manifest, so `valid_manifests` fetches them with one
+globbed `gh release download --pattern 'snapshot.*.json'` instead of spawning one
+`gh` per generation. If that bulk call fails, the old per-manifest download is
+used as a fallback. Env and target discovery each build one `ReleaseStore` per
+tag and reuse it for the v3 and legacy probes, so the release/assets API round
+trips happen once per tag rather than twice.
+
 Legacy packages are extracted into a staging directory, their DB (if present)
 is verified and moved aside, then applied through the same rsync/install path.
 

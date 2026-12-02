@@ -228,6 +228,18 @@ def cmd_release(args: list[str], repo: str) -> int:
         if not folder.is_dir() or not dest:
             print("fake gh: release not found", file=sys.stderr)
             return 1
+        if pattern == "snapshot.*.json" and os.environ.get("FAKE_GH_FAIL_BULK") == "1":
+            # Emulate a bulk transfer that dies mid-file: stage a truncated
+            # newest manifest, then fail.  The caller must not parse it.
+            dest_path = Path(dest)
+            dest_path.mkdir(parents=True, exist_ok=True)
+            names = sorted(
+                p.name for p in folder.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pattern)
+            )
+            if names:
+                (dest_path / names[-1]).write_text("{truncated", encoding="utf-8")
+            print("fake gh: injected bulk manifest failure", file=sys.stderr)
+            return 1
         dest_path = Path(dest)
         dest_path.mkdir(parents=True, exist_ok=True)
         names = [p.name for p in folder.iterdir() if p.is_file()]
