@@ -216,6 +216,16 @@ The live log directory is already excluded, and the host recreates the archive
 when logs rotate. `env-sync.sh` also prunes any pre-exclude copy from the
 payload.
 
+R3231 把 `env`/`records`/`targets` 的 tar 过滤器从 `tar --zstd`（zstd -3，
+默认小窗口）换成 `tar -I 'zstd -q -3 -T0 --long=27'`。tar 流里同一仓库/工作树
+的多份拷贝经常相隔几百 MB，默认窗口看不到；128 MiB 长窗口仍是标准 zstd 帧，
+恢复端原有的 `tar --zstd` 无需改参数。2026-12-02 对上一代三个发布 tar 实测：
+合计 376,861,420 B → 250,010,576 B（省 33.7%），压缩耗时只多约 3.4s；其中
+`targets` 194,757,198 → 108,760,664 B，`env` 124,587,547 → 88,760,538 B，
+`records` 57,516,675 → 52,489,374 B。level 12 能再降到约 219 MB，但要多 ~13s，
+不抵上传节省，故保留 -3。`snapshot/tests/test_pack.py` 锁定 tar 命令带长窗口，
+并用 `tar --zstd` 做真实解包往返。
+
 `env_db` is produced with the SQLite backup API (not a live file copy), then
 compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`
 so restore can verify the decompressed file independently of the archive
@@ -752,7 +762,7 @@ Test coverage highlights:
 * `test_pack.py` — SQLite same-size replacement, WAL-source incoming-sidecar
   cleanup, stale rollback-journal removal, crash recovery before/after rename,
   invalid journal safety, verified-source move/EXDEV fallback, corrupt tar
-  stderr, long-window zstd round trip.
+  stderr, long-window zstd round trip, tar long-window create/extract.
 * `test_pin_refs.py` — real `pin-snapshot-refs.sh` runs against a fake
   `SNAP_ROOT`/DB: first-boot pin, incremental second boot, pruned-ref replay,
   rolled-back DB replay without deleting refs, unreadable DB fails open.

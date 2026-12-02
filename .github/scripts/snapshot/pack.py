@@ -34,11 +34,20 @@ from .util import (
 
 # The runner image does not guarantee zstd, and local development machines often
 # lack it.  Use zstd when present, otherwise pigz/gzip, otherwise a plain tar.
+TAR_ZSTD_LEVEL = 3
+# R3231: `tar --zstd` uses zstd's small default window, so identical files that
+# are far apart in a multi-GB stream (worktrees, copied repos) are missed.  A
+# 128 MiB window is still a plain zstd frame and took the 2026-12-02 release
+# tars from 376.9 MB to 250.0 MB in ~3 s extra CPU.
+TAR_ZSTD_LONG_WINDOW = 27
+
+
 @dataclass(frozen=True)
 class Codec:
     name: str
     tar_flag: str
     suffix: str
+    tar_program: str = ""
 
     @property
     def is_tar(self) -> bool:
@@ -47,7 +56,12 @@ class Codec:
 
 def best_tar_codec() -> Codec:
     if which("zstd"):
-        return Codec("tar.zst", "--zstd", "zst")
+        return Codec(
+            "tar.zst",
+            "",
+            "zst",
+            f"zstd -q -{TAR_ZSTD_LEVEL} -T0 --long={TAR_ZSTD_LONG_WINDOW}",
+        )
     if which("pigz"):
         return Codec("tar.gz", "-I", "gz")
     if which("gzip"):
@@ -65,7 +79,9 @@ def best_stream_codec() -> Codec:
 
 def _tar_cmd(codec: Codec, extra: Sequence[str] = ()) -> list[str]:
     cmd = ["tar"]
-    if codec.name == "tar.zst":
+    if codec.tar_program:
+        cmd.extend(["-I", codec.tar_program])
+    elif codec.name == "tar.zst":
         cmd.append("--zstd")
     elif codec.name == "tar.gz":
         if codec.tar_flag == "-I":

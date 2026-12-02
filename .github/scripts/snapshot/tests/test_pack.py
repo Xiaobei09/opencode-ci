@@ -30,14 +30,18 @@ SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
 from snapshot.pack import (  # noqa: E402
+    TAR_ZSTD_LONG_WINDOW,
     Codec,
     _install_journal,
+    _tar_cmd,
+    best_tar_codec,
     compress_file,
     decompress_file,
     extract_tar,
     install_sqlite_file,
     reconstruct_db,
     recover_sqlite_install,
+    tar_create,
 )
 from snapshot.util import SnapshotError, remove_tree, sha256_file  # noqa: E402
 
@@ -448,6 +452,40 @@ class StreamCompressionTest(unittest.TestCase):
             )
             decompress_file(dst, out, Codec("zstd", "", "zst"))
             self.assertEqual(src.read_bytes(), out.read_bytes())
+
+
+class TarLongWindowTest(unittest.TestCase):
+    def test_tar_command_uses_long_window(self) -> None:
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        cmd = _tar_cmd(best_tar_codec())
+        self.assertIn("-I", cmd)
+        program = cmd[cmd.index("-I") + 1]
+        self.assertIn(f"--long={TAR_ZSTD_LONG_WINDOW}", program)
+
+    def test_long_window_tar_round_trips_through_restore(self) -> None:
+        # R3231: the writer uses `tar -I zstd ... --long=27`; the reader still
+        # invokes `tar --zstd`, which must decode the long-window frame.
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not installed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            (src / "a").mkdir(parents=True)
+            (src / "b").mkdir()
+            payload = b"repeated tar payload\n" * 50_000
+            (src / "a" / "same.txt").write_bytes(payload)
+            (src / "b" / "same.txt").write_bytes(payload)
+            (src / "small.txt").write_text("small\n")
+            archive = root / "out.tar.zst"
+            dest = root / "dest"
+            tar_create(src, ["."], archive, best_tar_codec())
+            extract_tar([archive], dest, "tar.zst")
+            self.assertEqual(
+                (dest / "a" / "same.txt").read_bytes(),
+                (dest / "b" / "same.txt").read_bytes(),
+            )
+            self.assertEqual((dest / "small.txt").read_text(), "small\n")
 
 
 class ArchiveErrorTest(unittest.TestCase):
