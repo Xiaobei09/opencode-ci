@@ -5,7 +5,8 @@ is live, so they are pinned here against the real filesystem:
 
   * a same-size/same-second database must still be replaced (the rsync quick
     check used to skip it and silently keep the old session store);
-  * a stale ``-wal``/``-shm`` pair must never be replayed against a new DB;
+  * stale ``-wal``/``-shm``/``-journal`` sidecars must never be replayed
+    against a new DB;
   * an install interrupted before or after rename(2) must be recoverable;
   * a corrupt archive must report tar's own diagnostic.
 """
@@ -81,7 +82,7 @@ class SqliteInstallTest(unittest.TestCase):
 
     def test_same_size_and_mtime_is_replaced_and_sidecars_removed(self) -> None:
         _db(self.dest, "old_messages", "old")
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             Path(str(self.dest) + suffix).write_bytes(b"stale")
         src = self.tmp / "new.db"
         _db(src, "new_messages", "new")
@@ -93,8 +94,25 @@ class SqliteInstallTest(unittest.TestCase):
         install_sqlite_file(src, self.dest)
 
         self.assertEqual(_value(self.dest, "new_messages"), "new")
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             self.assertFalse(Path(str(self.dest) + suffix).exists(), suffix)
+        leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
+        self.assertFalse(leftovers, leftovers)
+
+    def test_stale_journal_is_moved_aside_not_replayed_against_new_db(self) -> None:
+        # A hot rollback journal belongs to the *old* database.  Leaving it next
+        # to the newly renamed DB would make SQLite replay old pages into the
+        # new one on the next open.
+        _db(self.dest, "old_messages", "old")
+        rollback = Path(str(self.dest) + "-journal")
+        rollback.write_bytes(b"stale rollback journal")
+        src = self.tmp / "new.db"
+        _db(src, "new_messages", "new")
+
+        install_sqlite_file(src, self.dest)
+
+        self.assertFalse(rollback.exists())
+        self.assertEqual(_value(self.dest, "new_messages"), "new")
         leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
         self.assertFalse(leftovers, leftovers)
 
@@ -119,7 +137,7 @@ class SqliteInstallTest(unittest.TestCase):
         # a SIGINT/SIGTERM there must not restore the old WAL/SHM over the new
         # database.  The live hash proves the new generation committed.
         _db(self.dest, "old_messages", "old")
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             Path(str(self.dest) + suffix).write_bytes(b"stale")
         src = self.tmp / "new.db"
         _db(src, "new_messages", "new")
@@ -135,7 +153,7 @@ class SqliteInstallTest(unittest.TestCase):
                 install_sqlite_file(src, self.dest)
 
         self.assertEqual(_value(self.dest, "new_messages"), "new")
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             self.assertFalse(Path(str(self.dest) + suffix).exists(), suffix)
         leftovers = [p.name for p in self.dest.parent.iterdir() if p.name != self.dest.name]
         self.assertFalse(leftovers, leftovers)
@@ -152,13 +170,17 @@ class SqliteInstallTest(unittest.TestCase):
         _db(self.dest, "old_messages", "old")
         wal = Path(str(self.dest) + "-wal")
         shm = Path(str(self.dest) + "-shm")
+        rollback = Path(str(self.dest) + "-journal")
         wal.write_bytes(b"old wal")
         shm.write_bytes(b"old shm")
+        # Empty is a valid "not hot" journal: recovery must still move it back
+        # as part of the old generation.
+        rollback.write_bytes(b"")
         token = "crash-before"
         backup = self.dest.parent / f"{self.dest.name}.snapshot-backup-{token}"
         os.link(self.dest, backup)
         sidecars = []
-        for original in (wal, shm):
+        for original in (wal, shm, rollback):
             saved = original.with_name(original.name + f".snapshot-backup-{token}")
             os.replace(original, saved)
             sidecars.append((original, saved))
@@ -185,6 +207,7 @@ class SqliteInstallTest(unittest.TestCase):
         # checkpoint and remove a recovered -wal on the first connection.
         self.assertEqual(wal.read_bytes(), b"old wal")
         self.assertEqual(shm.read_bytes(), b"old shm")
+        self.assertEqual(rollback.read_bytes(), b"")
         self.assertEqual(_value(self.dest, "old_messages"), "old")
         self.assertFalse(journal.exists())
         self.assertFalse(backup.exists())
@@ -197,11 +220,16 @@ class SqliteInstallTest(unittest.TestCase):
         os.replace(new, self.dest)
         wal = Path(str(self.dest) + "-wal")
         shm = Path(str(self.dest) + "-shm")
+        rollback = Path(str(self.dest) + "-journal")
         token = "crash-after"
         backup = self.dest.parent / f"{self.dest.name}.snapshot-backup-{token}"
         os.link(old, backup)
         sidecars = []
-        for original, data in ((wal, b"old wal"), (shm, b"old shm")):
+        for original, data in (
+            (wal, b"old wal"),
+            (shm, b"old shm"),
+            (rollback, b"old rollback journal"),
+        ):
             saved = original.with_name(original.name + f".snapshot-backup-{token}")
             saved.write_bytes(data)
             sidecars.append((original, saved))
@@ -225,9 +253,10 @@ class SqliteInstallTest(unittest.TestCase):
         recover_sqlite_install(self.dest)
 
         self.assertEqual(_value(self.dest, "new_messages"), "new")
-        # Restoring the old WAL would corrupt the new database.
+        # Restoring the old WAL or rollback journal would corrupt the new one.
         self.assertFalse(wal.exists())
         self.assertFalse(shm.exists())
+        self.assertFalse(rollback.exists())
         self.assertFalse(journal.exists())
         self.assertFalse(backup.exists())
 

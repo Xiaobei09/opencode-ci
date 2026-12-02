@@ -287,17 +287,25 @@ def sqlite_quick_check(path: Path) -> tuple[bool, str]:
     return message == "ok", message
 
 
-def _sqlite_sidecars(dest: Path) -> tuple[Path, Path]:
-    return Path(str(dest) + "-wal"), Path(str(dest) + "-shm")
+def _sqlite_sidecars(dest: Path) -> tuple[Path, Path, Path]:
+    return (
+        Path(str(dest) + "-wal"),
+        Path(str(dest) + "-shm"),
+        Path(str(dest) + "-journal"),
+    )
 
 
 def _remove_sqlite_family(path: Path) -> None:
-    """Remove a SQLite main file plus any ``-wal``/``-shm`` sidecars.
+    """Remove a SQLite main file plus any ``-wal``/``-shm``/``-journal`` sidecars.
 
     ``sqlite_quick_check`` opens copies read-only; on a WAL-mode database that
     creates sidecars next to the *verified incoming* file.  Renaming only the
     main file into place leaves the sidecars behind, so every install used to
     strand one ``.opencode.db.incoming-*-{wal,shm}`` pair (unbounded growth).
+
+    A rollback journal is moved aside with the other sidecars too: replaying a
+    hot journal left over from the old database against the newly installed one
+    would corrupt it.
     """
     remove_tree(path)
     for sidecar in _sqlite_sidecars(path):
@@ -311,11 +319,12 @@ def _install_journal(dest: Path) -> Path:
 def recover_sqlite_install(dest: Path) -> None:
     """Finish or roll back an install interrupted by SIGKILL/power loss.
 
-    A SQLite replacement is not a single rename: the old ``-wal``/``-shm`` must
-    be moved aside or they would be replayed against the *new* database.  The
-    journal records enough state to put the old trio back when the process died
-    before the main file was replaced.  It is intentionally small and written
-    with ``atomic_write`` so it can never be half-parsed.
+    A SQLite replacement is not a single rename: the old sidecars
+    (``-wal``/``-shm``/``-journal``) must be moved aside or they would be
+    replayed against the *new* database.  The journal records enough state to
+    put the old generation back when the process died before the main file was
+    replaced.  It is intentionally small and written with ``atomic_write`` so
+    it can never be half-parsed.
     """
     journal = _install_journal(dest)
     data = read_json(journal)
@@ -341,7 +350,7 @@ def recover_sqlite_install(dest: Path) -> None:
         main_backup.parent == parent
         and main_backup.name.startswith(f"{dest.name}.snapshot-backup-")
     )
-    expected_sidecars = {Path(str(dest) + "-wal"), Path(str(dest) + "-shm")}
+    expected_sidecars = set(_sqlite_sidecars(dest))
     sidecars_ok = all(
         original in expected_sidecars
         and backup.parent == parent
@@ -389,8 +398,8 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
     rsync cannot be trusted for this file: when a freshly built payload DB and
     the live DB have the same size and mtime second, rsync's quick check skips
     it and the old session store survives silently.  This helper copies to a
-    verified sibling, moves the old ``-wal``/``-shm`` aside, and only then calls
-    rename(2).  A journal makes an interrupted install recoverable.
+    verified sibling, moves the old ``-wal``/``-shm``/``-journal`` aside, and only
+    then calls rename(2).  A journal makes an interrupted install recoverable.
     """
     ensure_dir(dest.parent)
     recover_sqlite_install(dest)
@@ -423,7 +432,7 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
             remove_tree(backup)
             sidecar_moves.append((original, backup))
         # The journal is written *before* any sidecar is moved.  If the process
-        # dies at any point after this, recovery can either restore the old trio
+        # dies at any point after this, recovery can either restore the old generation
         # or, when the live DB already matches incoming_sha256, finish the new
         # generation.  There is deliberately no second journal write: a crash
         # between rename(2) and cleanup is resolved by the checksum.
@@ -463,7 +472,7 @@ def install_sqlite_file(src: Path, dest: Path, *, verify: bool = True) -> None:
                 installed = True
             else:
                 # The old main file is still at dest (rename is atomic), but its
-                # sidecars were moved aside.  Put the whole old trio back.
+                # sidecars were moved aside.  Put the whole old generation back.
                 for original, backup in reversed(sidecar_moves):
                     if backup.exists() and not original.exists():
                         with contextlib.suppress(OSError):

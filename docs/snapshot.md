@@ -45,8 +45,8 @@ No third-party Python packages are required. The only runtime tools are `python3
    checked for exact size and SHA-256. The SQLite database is checked with
    `PRAGMA quick_check` before it can replace a live database.
 3. **A live database is never copied by `rsync`.** It is installed by a dedicated
-   atomic helper that moves stale `-wal`/`-shm` aside and journals the operation
-   so a crash is recoverable.
+   atomic helper that moves stale `-wal`/`-shm`/`-journal` aside and journals
+   the operation so a crash is recoverable.
 4. **Target workspaces change atomically.** Each workspace is moved to a backup,
    replaced by rename(2), verified, and rolled back on failure. Records are
    applied before workspaces and rolled back if the workspace swap fails.
@@ -208,6 +208,14 @@ payload.
 compressed with zstd/gzip/raw. The section records `db_bytes` and `db_sha256`
 so restore can verify the decompressed file independently of the archive
 checksum.
+
+A DB too large for one object is stored as fixed-size chunks. Since R3202 the
+env-sync branch may use `chunks-zstd`: each 32 MiB chunk is an independent zstd
+frame (`opencode.db.NN.part.zst`). A 1.1 GB database touches ~14 chunks per
+tick; raw chunks re-upload ~450 MB while per-chunk zstd re-uploads ~98 MB and
+shrinks the branch tree from ~1.7 GB to ~0.9 GB. The writer only emits this
+format when the run's checked-out `pack.py` knows how to read it, so a run
+dispatched before the reader change keeps writing raw `chunks`.
 
 If the live DB is missing or the backup fails, the env section is not published
 as a restart source. The build keeps targets/records usable and the previous env
@@ -386,7 +394,8 @@ newer than git main (R2925 loss guard).
 2. Copies `src` to a sibling `.incoming-<token>` file and `quick_check`s it.
 3. Hardlinks (or copies) the old DB to `.<name>.snapshot-backup-<token>`.
 4. Writes `.<name>.install.json` before moving anything.
-5. Moves `-wal`/`-shm` aside, then `rename(2)`s the incoming file over `dest`.
+5. Moves `-wal`/`-shm`/`-journal` aside, then `rename(2)`s the incoming file
+   over `dest`.
 
 A crash after the journal write but before the rename is recovered by restoring
 the old main file and sidecars. A crash after the rename is detected by
@@ -403,6 +412,12 @@ per round, carried into the next env snapshot). `install_sqlite_file`,
 file's `-wal`/`-shm` family after use. `test_pack.py` installs a WAL-mode source
 and asserts the destination directory has no leftovers, so a DELETE-mode-only
 fixture can no longer hide the leak.
+
+The old main file's rollback journal is moved aside with `-wal`/`-shm` for the
+same reason: a hot `-journal` belongs to the old database, and replaying it
+against the newly renamed one would roll old pages into the new DB. A stale
+`-journal` is therefore never left in place after an install, and crash
+recovery restores or discards it together with the other sidecars.
 
 The journal is path-validated before recovery touches anything. A malformed
 journal is ignored and left for inspection; it can never delete a path outside
@@ -425,7 +440,7 @@ read as a source adapter, not rewritten:
   the worktree; otherwise it does a depth-1 single-branch clone with bounded
   attempts.
 * `apply()` verifies `env-sync.json`, reconstructs the DB representation
-  (`raw`, `zstd`, `gzip` or `chunks`), `quick_check`s it, and rsyncs the payload
+  (`raw`, `zstd`, `gzip`, `chunks` or `chunks-zstd`), `quick_check`s it, and rsyncs the payload
   with local credentials protected.
 * `seed_after_apply()` moves the clone's `.git` into the seed directory when the
   seed was missing, so the next bridge push is incremental rather than an orphan
@@ -510,8 +525,8 @@ are passed through to the bridge's own `env-sync.sh` during the run-end push.
 | SHA/size mismatch | truncated range, stale page, tampering | exact object is re-downloaded once; a second failure is an integrity error. Env restore fails closed; targets keep the baseline. |
 | `quick_check` fails | corrupt/truncated DB | candidate rejected before apply; env fails closed if no clean candidate. |
 | Same-size/same-mtime DB not updated | rsync quick check | impossible: DB is excluded from rsync and installed by hash/rename. |
-| Stale `-wal` replayed against a new DB | interrupted old sidecar copy | sidecars are moved aside before rename; crash recovery discards them when the new hash is live. |
-| Crash during DB install | SIGKILL/power loss | `.<name>.install.json` restores the old trio or completes the new generation. |
+| Stale `-wal`/`-journal` replayed against a new DB | interrupted old sidecar copy | sidecars are moved aside before rename; crash recovery discards them when the new hash is live. |
+| Crash during DB install | SIGKILL/power loss | `.<name>.install.json` restores the old generation or completes the new one. |
 | Torn target/records apply | failure mid-swap | rename-based backups are rolled back in reverse order. |
 | Stale release would overwrite fresh branch | branch newer than release | restore fails closed; set `ENV_ALLOW_STALE_RELEASE=1` only deliberately. |
 | Branch probe fails | GitHub API outage | branch is attempted first; release fallback allowed if the attempt fails. |
@@ -576,8 +591,8 @@ Test coverage highlights:
 * `test_capture.py` — `HOME_EXCLUDES` drift against `env-sync.sh`, real tar
   omission, historical fingerprint formula.
 * `test_pack.py` — SQLite same-size replacement, WAL-source incoming-sidecar
-  cleanup, crash recovery before/after rename, invalid journal safety, corrupt
-  tar stderr.
+  cleanup, stale rollback-journal removal, crash recovery before/after rename,
+  invalid journal safety, corrupt tar stderr.
 * `test_guards.py` — freshness preference, unknown-probe behaviour,
   stale-release break-glass, absence age guard, bridge version guard, env var
   compatibility.
