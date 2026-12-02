@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -284,9 +285,25 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         db_parts = candidate.store.download_section(manifest.env_db, stage / "download-db")
         home = ensure_dir(stage / "home")
         t0 = time.monotonic()
-        extract_tar(home_parts, home, manifest.env.format, label="env home extract")
         db_file = stage / "opencode.db"
-        _decompress_parts(db_parts, db_file, manifest.env_db.format)
+        # The home archive and the database are independent.  Running the DB
+        # decompression beside the tar extraction starts the 1.2GB writeback
+        # earlier; the later install rename otherwise blocks on that writeback
+        # for seconds.  Both legs are bounded subprocesses and a failure in
+        # either is re-raised before anything reaches $HOME.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            home_future = pool.submit(
+                extract_tar,
+                home_parts,
+                home,
+                manifest.env.format,
+                label="env home extract",
+            )
+            db_future = pool.submit(
+                _decompress_parts, db_parts, db_file, manifest.env_db.format
+            )
+            home_future.result()
+            db_future.result()
         expected_bytes = int(manifest.env_db.extra.get("db_bytes") or 0)
         expected_sha = str(manifest.env_db.extra.get("db_sha256") or "")
         if expected_bytes and db_file.stat().st_size != expected_bytes:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,7 +18,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-from snapshot import envsync  # noqa: E402
+from snapshot import envsync, restore  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.manifest import Part, Section  # noqa: E402
 from snapshot.store import ReleaseStore  # noqa: E402
@@ -70,6 +71,49 @@ class PerfContractTest(unittest.TestCase):
                 parts=[Part(name="g1.env.000.tar", bytes=len(body), sha256=hashlib.sha256(body).hexdigest())],
             )
             self.assertEqual(ReleaseStore._check_section(object(), section, dest), [])
+
+
+class StageConcurrencyTest(unittest.TestCase):
+    def test_home_extract_and_db_decompress_overlap(self) -> None:
+        # R3224: the 1.2GB database writeback otherwise blocks the install
+        # rename after the home tar has already been unpacked.  Both legs must
+        # be in flight together so the writeback overlaps the tar extraction.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            barrier = threading.Barrier(2, timeout=5)
+            seen: list[str] = []
+
+            def fake_extract(parts, home, fmt, **kwargs):
+                seen.append("extract")
+                (home / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+                barrier.wait()
+
+            def fake_decompress(parts, out, codec):
+                seen.append("decompress")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"db")
+                barrier.wait()
+
+            manifest = mock.Mock(generation="20261202T141542Z-r1-a1-abcdef")
+            manifest.env = Section(label="env", state="complete", format="tar.zst", parts=[])
+            manifest.env_db = Section(label="env_db", state="complete", format="zstd", parts=[])
+            candidate = mock.Mock(manifest=manifest)
+            candidate.store.download_section.side_effect = [[], []]
+            cfg = mock.Mock(state_dir=root / "state")
+            cfg.path.return_value = stage
+
+            with mock.patch.object(restore, "extract_tar", side_effect=fake_extract), \
+                 mock.patch.object(restore, "_decompress_parts", side_effect=fake_decompress), \
+                 mock.patch.object(restore, "sha256_file", return_value="0" * 64), \
+                 mock.patch.object(
+                     restore, "sqlite_quick_check", return_value=(True, "ok")
+                 ):
+                result = restore._stage_new_env(cfg, candidate)
+
+            self.assertEqual(result, stage)
+            self.assertEqual(sorted(seen), ["decompress", "extract"])
+            self.assertTrue((stage / "opencode.db.sha256").is_file())
 
 
 if __name__ == "__main__":

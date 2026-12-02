@@ -352,6 +352,12 @@ used as a fallback. Env and target discovery each build one `ReleaseStore` per
 tag and reuse it for the v3 and legacy probes, so the release/assets API round
 trips happen once per tag rather than twice.
 
+Staging overlaps the two independent legs (R3224): the home tar is extracted
+while the database is decompressed in a second thread. The 1.2GB database
+writeback then happens during extraction instead of surfacing as a multi-second
+block in the later install rename. Either leg's failure is still raised before
+anything is applied to `$HOME`.
+
 Legacy packages are extracted into a staging directory, their DB (if present)
 is verified and moved aside, then applied through the same rsync/install path.
 
