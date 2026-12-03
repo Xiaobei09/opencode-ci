@@ -272,6 +272,15 @@ records/targets 捕获重叠；捕获中途失败只留下 generation 命名孤�
 早于 DB 压缩，`test_snapshot.PreuploadSkipTest` 锁定“尺寸一致才跳过、
 缺失/短包重传”的三条分支。
 
+R3237 把 `$HOME` tar 与 SQLite backup 并行：backup 主要是顺序磁盘 I/O
+（1.36GB 读 + 写，约 6.2s），tar 主要是压缩 CPU（约 8.0–8.3s），且
+`opencode.db*` 本来就在 `HOME_EXCLUDES` 里，两者不碰同一批文件。
+2026-12-03 在 live `$HOME` 上测得顺序 24.8s、重叠 18.5s，backup 基本被
+tar 完全遮住；DB 压缩仍在 backup 完成后串行（约 9.3–9.8s，含 raw SHA-256）。
+`test_capture.EnvBackupOverlapTest` 用事件握手锁定“tar 已在跑时 backup 仍
+未返回”，退回顺序实现会超时失败。backup 失败现在会在 tar 结束后抛出，
+失败轮多花一次 tar 时间，但正常轮稳定省约 6s。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few

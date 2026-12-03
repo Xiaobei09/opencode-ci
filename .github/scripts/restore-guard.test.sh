@@ -235,6 +235,16 @@ ck "R3236 打包中后台上传，publish 只跳过尺寸一致的已传对象" 
      && grep -Fq 'class PreuploadSkipTest' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3236' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3237（D9）：SQLite backup 与 $HOME tar 必须并行；顺序执行白付约 6s。
+ck "R3237 DB 备份与 home tar 并行，失败仍等 worker 收尾" \
+  "$(grep -Fq 'R3237' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'thread_name_prefix="db-backup"' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db_future = db_pool.submit(_backup_live_db, cfg, build)' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db_path = db_future.result()' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db_pool.shutdown(wait=True, cancel_futures=True)' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'def test_tar_runs_while_the_db_backup_waits' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'R3237' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

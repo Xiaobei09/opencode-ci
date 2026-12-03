@@ -227,6 +227,47 @@ class EnvPreuploadHookTest(unittest.TestCase):
         self.assertEqual(order, ["hook:env", "db"])
 
 
+class EnvBackupOverlapTest(unittest.TestCase):
+    """R3237：DB 备份必须与 $HOME tar 并行，而不是先备份再打包。"""
+
+    def test_tar_runs_while_the_db_backup_waits(self) -> None:
+        import threading
+
+        from snapshot.manifest import Section
+
+        backup_started = threading.Event()
+        tar_running = threading.Event()
+
+        def fake_backup(_cfg, _build):
+            backup_started.set()
+            # The tar leg must already be running; a sequential implementation
+            # never reaches this point in parallel with the backup.
+            assert tar_running.wait(5), "tar did not start while the DB backup ran"
+            return Path("/tmp/db")
+
+        def fake_tar(*_args, **_kwargs):
+            self.assertTrue(backup_started.wait(5), "DB backup did not start first")
+            tar_running.set()
+
+        home = Section(label="env", state="packed", format="tar.zst")
+        db = Section(label="env_db", state="packed", format="zstd")
+        cfg = Mock(home=Path("/nonexistent"), restore_env_deadline=120)
+        cfg.split_size = 1 << 20
+        build = Mock()
+        build.tmp = Path("/tmp")
+
+        with (
+            patch.object(capture, "_backup_live_db", side_effect=fake_backup),
+            patch.object(capture, "best_tar_codec", return_value=Codec("tar.zst", "", "tar.zst")),
+            patch.object(capture, "tar_create", side_effect=fake_tar),
+            patch.object(capture, "_section_from_archive", return_value=home),
+            patch.object(capture, "_compress_db", return_value=db),
+        ):
+            result = capture.capture_env_from_home(cfg, build)
+
+        self.assertEqual(result, (home, db))
+
+
 class FingerprintCompatibilityTest(unittest.TestCase):
     def test_fingerprint_matches_the_historical_shell_formula(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="snap-fp-"))

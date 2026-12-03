@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -277,30 +278,41 @@ def capture_env_from_home(
     R3236: ``on_home_packed`` fires as soon as the (larger) home archive is
     split and hashed, before the DB is compressed.  The caller uses it to start
     uploading while the remaining seconds of capture CPU are still running.
-    """
-    db_path = _backup_live_db(cfg, build)
 
-    codec = best_tar_codec()
-    archive = build.tmp / f"env.{codec.suffix}"
-    tar_create(
-        cfg.home,
-        ["."],
-        archive,
-        codec,
-        excludes=HOME_EXCLUDES,
-        timeout=max(120, cfg.restore_env_deadline),
-        label="env home ($HOME)",
-    )
-    home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
-    if on_home_packed is not None:
-        on_home_packed(home)
-    if db_path is None:
-        # A manifest with env but no env_db is rejected by the validator.  Keep
-        # the home archive but make the whole env unavailable as a restart
-        # source; env-sync remains the primary path.
-        raise SnapshotError("refusing to publish env home without a consistent opencode.db")
-    db = _compress_db(build, db_path, cfg)
-    return home, db
+    R3237: the SQLite backup is mostly sequential disk I/O, while the $HOME tar
+    is mostly compression CPU.  The live DB is excluded from the archive, so
+    run the backup in a worker while tar walks $HOME instead of paying both
+    costs back to back.
+    """
+    db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-backup")
+    db_future = db_pool.submit(_backup_live_db, cfg, build)
+    try:
+        codec = best_tar_codec()
+        archive = build.tmp / f"env.{codec.suffix}"
+        tar_create(
+            cfg.home,
+            ["."],
+            archive,
+            codec,
+            excludes=HOME_EXCLUDES,
+            timeout=max(120, cfg.restore_env_deadline),
+            label="env home ($HOME)",
+        )
+        home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
+        if on_home_packed is not None:
+            on_home_packed(home)
+        db_path = db_future.result()
+        if db_path is None:
+            # A manifest with env but no env_db is rejected by the validator.
+            # Keep the home archive but make the whole env unavailable as a
+            # restart source; env-sync remains the primary path.
+            raise SnapshotError("refusing to publish env home without a consistent opencode.db")
+        db = _compress_db(build, db_path, cfg)
+        return home, db
+    finally:
+        # On the success path the backup has already finished.  On failure this
+        # waits so the worker can never outlive the build tree it writes into.
+        db_pool.shutdown(wait=True, cancel_futures=True)
 
 
 def capture_records(cfg: Config, build: Build) -> Section | None:
