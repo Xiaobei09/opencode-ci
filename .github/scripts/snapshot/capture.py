@@ -296,9 +296,27 @@ def capture_env_from_home(
     is mostly compression CPU.  The live DB is excluded from the archive, so
     run the backup in a worker while tar walks $HOME instead of paying both
     costs back to back.
+
+    R3249: chain the DB compression into the same worker.  The backup finishes
+    ~3s before the tar, but the old code only compressed after the tar joined,
+    adding a 4.2s serial zstd tail (measured 18.04s total).  Starting the
+    compression as soon as the backup ends lets most of it run under the tar;
+    both legs write distinct files and ``Build.add`` is an append, so the
+    worker and the home split can safely overlap.
     """
+    def pack_db() -> Section:
+        db_path = _backup_live_db(cfg, build)
+        if db_path is None:
+            # A manifest with env but no env_db is rejected by the validator.
+            # Keep the home archive but make the whole env unavailable as a
+            # restart source; env-sync remains the primary path.
+            raise SnapshotError(
+                "refusing to publish env home without a consistent opencode.db"
+            )
+        return _compress_db(build, db_path, cfg)
+
     db_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-backup")
-    db_future = db_pool.submit(_backup_live_db, cfg, build)
+    db_future = db_pool.submit(pack_db)
     try:
         codec = best_tar_codec()
         archive = build.tmp / f"env.{codec.suffix}"
@@ -314,17 +332,12 @@ def capture_env_from_home(
         home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
         if on_home_packed is not None:
             on_home_packed(home)
-        db_path = db_future.result()
-        if db_path is None:
-            # A manifest with env but no env_db is rejected by the validator.
-            # Keep the home archive but make the whole env unavailable as a
-            # restart source; env-sync remains the primary path.
-            raise SnapshotError("refusing to publish env home without a consistent opencode.db")
-        db = _compress_db(build, db_path, cfg)
+        db = db_future.result()
         return home, db
     finally:
-        # On the success path the backup has already finished.  On failure this
-        # waits so the worker can never outlive the build tree it writes into.
+        # On the success path the DB worker has already finished.  On failure
+        # this waits so the worker can never outlive the build tree it writes
+        # into.
         db_pool.shutdown(wait=True, cancel_futures=True)
 
 

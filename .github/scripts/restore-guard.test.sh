@@ -231,7 +231,7 @@ ck "R3236 打包中后台上传，publish 只跳过尺寸一致的已传对象" 
      && grep -Fq 'on_home_packed: Callable[[Section], None] | None' "$HERE/snapshot/capture.py" \
      && grep -Fq 'preuploaded: set[str] | None' "$HERE/snapshot/store.py" \
      && grep -Fq 'preuploaded object is missing or short remotely' "$HERE/snapshot/store.py" \
-     && grep -Fq 'def test_home_hook_fires_before_db_compression' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'def test_home_hook_fires_while_capture_is_running' "$HERE/snapshot/tests/test_capture.py" \
      && grep -Fq 'class PreuploadSkipTest' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3236' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
@@ -239,8 +239,8 @@ ck "R3236 打包中后台上传，publish 只跳过尺寸一致的已传对象" 
 ck "R3237 DB 备份与 home tar 并行，失败仍等 worker 收尾" \
   "$(grep -Fq 'R3237' "$HERE/snapshot/capture.py" \
      && grep -Fq 'thread_name_prefix="db-backup"' "$HERE/snapshot/capture.py" \
-     && grep -Fq 'db_future = db_pool.submit(_backup_live_db, cfg, build)' "$HERE/snapshot/capture.py" \
-     && grep -Fq 'db_path = db_future.result()' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db_pool.submit(pack_db)' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db = db_future.result()' "$HERE/snapshot/capture.py" \
      && grep -Fq 'db_pool.shutdown(wait=True, cancel_futures=True)' "$HERE/snapshot/capture.py" \
      && grep -Fq 'def test_tar_runs_while_the_db_backup_waits' "$HERE/snapshot/tests/test_capture.py" \
      && grep -Fq 'R3237' "$HERE/../../docs/snapshot.md" \
@@ -332,6 +332,15 @@ ck "R3248 targets/env 并行捕获生产本体仍在（门禁自保护）" \
      && grep -Fq 'def test_targets_pack_overlaps_env_capture' "$HERE/snapshot/tests/test_perf_contract.py" \
      && grep -Fq 'targets_future = targets_pool.submit(capture_targets_beside_env)' "$HERE/snapshotctl.py" \
      && grep -Fq 'targets_section = targets_future.result()' "$HERE/snapshotctl.py" \
+     && echo 1 || echo 0)"
+# R3249（D6）：DB 备份+压缩同 worker 且与 $HOME tar 重叠；删测试或退回
+# tar 结束后再压缩都要 FAIL。
+ck "R3249 env_db 压缩与 \$HOME tar 并行（门禁自保护）" \
+  "$(grep -Fq 'class EnvDbCompressOverlapTest(unittest.TestCase):' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'def test_db_compress_starts_while_tar_is_still_running' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'def pack_db() -> Section:' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'db_future = db_pool.submit(pack_db)' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'return _compress_db(build, db_path, cfg)' "$HERE/snapshot/capture.py" \
      && echo 1 || echo 0)"
 
 # R2972/R2973（D6）：行为测试模块必须和生产字面量一起被钉住，删测试类或

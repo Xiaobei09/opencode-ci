@@ -261,12 +261,15 @@ class TargetSplitTest(unittest.TestCase):
 
 
 class EnvPreuploadHookTest(unittest.TestCase):
-    """R3236：home 包一落盘就交给后台上传，DB 压缩与上传重叠。"""
+    """R3236/R3249：home 包一落盘就触发后台上传；DB 压缩已与 tar 并行。"""
 
-    def test_home_hook_fires_before_db_compression(self) -> None:
+    def test_home_hook_fires_while_capture_is_running(self) -> None:
+        import threading
+
         from snapshot.manifest import Section
 
         order: list[str] = []
+        hook_called = threading.Event()
         home = Section(label="env", state="packed", format="tar.zst")
         db = Section(label="env_db", state="packed", format="zstd")
         cfg = Mock(home=Path("/nonexistent"), restore_env_deadline=120)
@@ -275,8 +278,16 @@ class EnvPreuploadHookTest(unittest.TestCase):
         build.tmp = Path("/tmp")
 
         def fake_db(*_args: object) -> Section:
+            # R3249 moved the DB compression into this worker, so it may start
+            # before the home hook.  The hook must still fire while the capture
+            # is running; a removed hook blocks the worker until the timeout.
+            self.assertTrue(hook_called.wait(5), "home preupload hook never fired")
             order.append("db")
             return db
+
+        def hook(section: Section) -> None:
+            order.append(f"hook:{section.label}")
+            hook_called.set()
 
         with (
             patch.object(capture, "_backup_live_db", return_value=Path("/tmp/db")),
@@ -285,9 +296,7 @@ class EnvPreuploadHookTest(unittest.TestCase):
             patch.object(capture, "_section_from_archive", return_value=home),
             patch.object(capture, "_compress_db", side_effect=fake_db),
         ):
-            result = capture.capture_env_from_home(
-                cfg, build, on_home_packed=lambda section: order.append(f"hook:{section.label}")
-            )
+            result = capture.capture_env_from_home(cfg, build, on_home_packed=hook)
 
         self.assertEqual(result, (home, db))
         self.assertEqual(order, ["hook:env", "db"])
@@ -328,6 +337,46 @@ class EnvBackupOverlapTest(unittest.TestCase):
             patch.object(capture, "tar_create", side_effect=fake_tar),
             patch.object(capture, "_section_from_archive", return_value=home),
             patch.object(capture, "_compress_db", return_value=db),
+        ):
+            result = capture.capture_env_from_home(cfg, build)
+
+        self.assertEqual(result, (home, db))
+
+
+class EnvDbCompressOverlapTest(unittest.TestCase):
+    """R3249：DB 压缩必须与 $HOME tar 并行，而不是等 tar 结束后串行。"""
+
+    def test_db_compress_starts_while_tar_is_still_running(self) -> None:
+        import threading
+
+        from snapshot.manifest import Section
+
+        compress_started = threading.Event()
+
+        def fake_tar(*_args, **_kwargs):
+            # Old code only reaches _compress_db after this returns.
+            self.assertTrue(
+                compress_started.wait(5),
+                "DB compression did not start while the home tar was running",
+            )
+
+        def fake_compress(_build, _path, _cfg):
+            compress_started.set()
+            return db
+
+        home = Section(label="env", state="packed", format="tar.zst")
+        db = Section(label="env_db", state="packed", format="zstd")
+        cfg = Mock(home=Path("/nonexistent"), restore_env_deadline=120)
+        cfg.split_size = 1 << 20
+        build = Mock()
+        build.tmp = Path("/tmp")
+
+        with (
+            patch.object(capture, "_backup_live_db", return_value=Path("/tmp/db")),
+            patch.object(capture, "best_tar_codec", return_value=Codec("tar.zst", "", "tar.zst")),
+            patch.object(capture, "tar_create", side_effect=fake_tar),
+            patch.object(capture, "_section_from_archive", return_value=home),
+            patch.object(capture, "_compress_db", side_effect=fake_compress),
         ):
             result = capture.capture_env_from_home(cfg, build)
 

@@ -501,6 +501,14 @@ R3248 让 targets 的索引刷新和打包提前到 env 捕获期间：两者互
 回退到 carry 或省略 targets。`test_perf_contract.CaptureOverlapTest` 用事件
 rendezvous 锁定重叠，旧顺序会在 5s 等待后失败。
 
+R3249 把 env_db 压缩并进 DB 备份 worker。线上实测备份 10.56s，基本被 13.65s
+的 `$HOME` tar 遮住；但旧代码要等 tar join 后才压缩 DB，串行多出 4.20s
+（env 捕获合计 18.04s）。备份一结束就在同一 worker 里压缩，两条腿写不同文件、
+`Build.add` 只是 append，可安全重叠；按分量投影 14.76s，真实
+`capture_env_from_home` 实测 **18.04s → 13.35s（省 4.69s）**。
+`test_capture.EnvDbCompressOverlapTest` 让 tar 等待压缩已开始，旧顺序会在 5s
+后失败。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
