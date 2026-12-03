@@ -473,6 +473,18 @@ B，两者之间的提交从未取回，`git branch -r --contains <旧提交>` �
 503.7MiB 降到 133.1MiB（单分片，打包 6.5s），`.git` 不再是发布/下载的
 大头。
 
+R3247 把 slim 恢复的取数缩到 commit/tree：slim tar 已带完整工作树，重建
+`.git` 只需要 commit 和 tree 来写 HEAD/index，历史 blob 不必再下载。
+2026-12-03 13:55 的生产恢复步骤耗时 73s，targets 比 env 晚 39s 完成；
+其中 proxyip 重建 47.9s：顶层两个 origin 本地分支的 `restore_refs`
+22.8s（每个 SHA 约 7s），嵌套 `.probe/pcb-data` 按 SHA 取 19.5s。
+`git fetch --depth=1 --filter=blob:none` 后同一批对象只要 0.2-0.4s；缺的
+blob 由 promisor remote 在 `git show`/`git diff` 首次访问时懒加载（实测
+0.1s），工作树、HEAD/index 和指纹与完整取回逐字节一致。服务器忽略 filter
+时照常返回全量；fetch 仍失败则 helper 退回旧的完整 fetch。测试
+`test_restore_blobless` 用真实 git 锁定 tree-only 包、懒加载、无 filter
+服务器和失败回退四条路径。
+
 R3246 给 targets 单独设了 64MiB 的分片上限（`SNAPSHOT_SPLIT_SIZE` 更小时
 仍以操作者的值为准）：targets 是最后打包的一段，上传无法藏进更早的捕获阶段，
 104–133MiB 的单对象在 publish 里串行占了约 6s。拆成 2–3 页后由
@@ -642,7 +654,12 @@ workspaces are swapped. If any target swap fails, both the target moves and the
 records moves are rolled back.
 
 For each slim target, restore rebuilds `.git` by fetching the recorded commit
-(falling back to the branch). Legacy entries without the R3229 ref metadata keep
+(falling back to the branch). R3247 uses `--filter=blob:none` for these fetches
+and for the extra refs restored by SHA: the extracted tar already contains every
+file, so only commits and trees are needed to recreate HEAD and the index.
+Missing blobs are served lazily by the promisor remote; servers without partial
+clone support return the full object set, and a failed filtered fetch is retried
+without the filter. Legacy entries without the R3229 ref metadata keep
 the old behaviour: if the remote is unavailable, the extracted worktree is
 committed locally so the next save does not drop the workspace. R3229 entries
 restore extra branches by SHA and re-create stashes from the records bundle

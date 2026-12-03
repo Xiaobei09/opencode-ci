@@ -337,6 +337,25 @@ def git(repo: str | os.PathLike[str], *args: str, timeout: float = 60, check: bo
     return run(["git", "-C", str(repo), *args], timeout=timeout, check=check)
 
 
+def fetch_blobless(
+    repo: str | os.PathLike[str], *args: str, timeout: float = 60
+) -> subprocess.CompletedProcess[bytes]:
+    """Fetch commits and trees without blobs, falling back to a full fetch.
+
+    R3247：slim 目标包已经带了完整工作树，恢复时重建 `.git` 只需要 commit
+    和 tree 对象来写 HEAD/index，不需要再下载历史 blob。实测
+    proxyip/.probe/pcb-data 按 SHA 全量取 19.5s，每个额外本地分支 ~7s；
+    `--filter=blob:none` 只要 0.2-0.4s。缺的 blob 由 promisor remote 按需
+    取回（`git show`/`git diff` 首次访问约 0.1s），不改变工作树内容。
+    不支持 partial clone 的服务器会忽略 filter 并正常返回；若 fetch 仍
+    失败则退回旧的完整 fetch，保证兼容性。
+    """
+    proc = git(repo, "fetch", "--filter=blob:none", *args, timeout=timeout)
+    if proc.returncode == 0:
+        return proc
+    return git(repo, "fetch", *args, timeout=timeout)
+
+
 def git_text(repo: str | os.PathLike[str], *args: str, timeout: float = 60) -> str:
     proc = git(repo, *args, timeout=timeout)
     return (proc.stdout or b"").decode("utf-8", "replace").strip()

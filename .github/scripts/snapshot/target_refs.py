@@ -33,6 +33,7 @@ from .util import (
     SnapshotError,
     assert_safe_relpath,
     ensure_dir,
+    fetch_blobless,
     git,
     git_text,
     sha256_file,
@@ -489,9 +490,10 @@ def _mark_shallow(repo_dir: Path, commits: list[str]) -> None:
 def _fetch_shas(repo_dir: Path, shas: list[str]) -> None:
     if not shas:
         return
-    proc = git(
+    # R3247：额外本地分支/前置提交同样只需要 commit/tree；完整 blob 已在
+    # 工作树里。proxyip 的两个 origin 分支每个全量取要 ~7s，filter 后 <0.2s。
+    proc = fetch_blobless(
         repo_dir,
-        "fetch",
         "-q",
         "--no-tags",
         "--depth=1",
@@ -505,9 +507,8 @@ def _fetch_shas(repo_dir: Path, shas: list[str]) -> None:
     for sha in shas:
         if _has_commit(repo_dir, sha):
             continue
-        one = git(
+        one = fetch_blobless(
             repo_dir,
-            "fetch",
             "-q",
             "--no-tags",
             "--depth=1",

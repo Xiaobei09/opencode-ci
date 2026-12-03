@@ -304,14 +304,26 @@ run_py "python: R2943 save/restore perf contract" snapshot.tests.test_perf_contr
 # R3023（D6）：nested slim 重建循环此前只有顶层 fetch 的静态锁，嵌套分支无
 # 行为测试。直接调用生产 _rebuild_slim() 覆盖 nested .git/HEAD/depth-1/工作树。
 run_py "python: R3023 nested slim 重建生产行为" snapshot.tests.test_restore_nested
+# R3247（D9）：slim 恢复只取 commit/tree，blob 由 promisor 懒加载；真实 git
+# 覆盖 tree-only 包、懒加载、无 filter 服务器和失败回退。
+run_py "python: R3247 blobless slim fetch" snapshot.tests.test_restore_blobless
 
 # R3023（D6）：行为测试类 + 生产 nested fetch/update-ref 循环必须一起钉住；
 # 删任一处后 run_py 仍能 Ran 1 test OK 或静态锁漏掉嵌套分支。
 ck "R3023 nested slim 重建行为/生产本体仍在（门禁自保护）" \
   "$(grep -Fq 'def test_nested_slim_rebuild_uses_production_fetch_and_update_ref' "$HERE/snapshot/tests/test_restore_nested.py" \
      && grep -Fq 'restore._rebuild_slim(' "$HERE/snapshot/tests/test_restore_nested.py" \
-     && grep -Fq 'git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'fetch_blobless(sub, "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
      && grep -Fq '_slim_attach(sub, commit, branch, origin_tracking=True)' "$HERE/snapshot/restore.py" \
+     && echo 1 || echo 0)"
+# R3247（D6）：行为和实现必须一起钉住；删测试或把 filter/回退删掉都要 FAIL。
+ck "R3247 blobless slim fetch 生产本体仍在（门禁自保护）" \
+  "$(grep -Fq 'class BloblessSlimRebuildTest(unittest.TestCase):' "$HERE/snapshot/tests/test_restore_blobless.py" \
+     && grep -Fq 'def test_rebuild_fetches_trees_only_and_lazily_reads_blob' "$HERE/snapshot/tests/test_restore_blobless.py" \
+     && grep -Fq 'fetch_blobless(' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'fetch_blobless(' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'fetch", "--filter=blob:none"' "$HERE/snapshot/util.py" \
+     && grep -Fq 'return git(repo, "fetch", *args, timeout=timeout)' "$HERE/snapshot/util.py" \
      && echo 1 || echo 0)"
 
 # R2972/R2973（D6）：行为测试模块必须和生产字面量一起被钉住，删测试类或
@@ -345,7 +357,10 @@ ck "fetch-asset bounds each range request" \
 ck "fetch-asset has an overall deadline" \
   "$(grep -Fq 'FETCH_ASSET_DEADLINE' "$HERE/fetch-asset.sh" && echo 1 || echo 0)"
 ck "target slim rebuild bounds every git fetch" \
-  "$(grep -Fq 'git(target, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" && echo 1 || echo 0)"
+  "$(grep -Fq 'fetch_blobless(target, "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'fetch_blobless(sub, "-q", "--depth=1", "origin", commit, timeout=60)' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'fetch", "--filter=blob:none"' "$HERE/snapshot/util.py" \
+     && echo 1 || echo 0)"
 ck "restore step has a workflow-level timeout" \
   "$(grep -Fq 'timeout-minutes: 15' "$HERE/../workflows/iterate.yml" && echo 1 || echo 0)"
 ck "fetch-asset reports interval/range progress" \

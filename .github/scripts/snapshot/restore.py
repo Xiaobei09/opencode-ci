@@ -44,6 +44,7 @@ from .util import (
     defer_remove_tree,
     ensure_dir,
     env_flag,
+    fetch_blobless,
     git,
     log,
     read_json,
@@ -823,10 +824,10 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         else:
             ok = False
             if commit:
-                proc = git(target, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+                proc = fetch_blobless(target, "-q", "--depth=1", "origin", commit, timeout=60)
                 ok = proc.returncode == 0
             if not ok and branch:
-                proc = git(target, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+                proc = fetch_blobless(target, "-q", "--depth=1", "origin", branch, timeout=60)
                 if proc.returncode == 0 and commit:
                     proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
                     ok = proc2.returncode == 0
@@ -885,10 +886,10 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         else:
             ok = False
             if commit:
-                proc = git(sub, "fetch", "-q", "--depth=1", "origin", commit, timeout=60)
+                proc = fetch_blobless(sub, "-q", "--depth=1", "origin", commit, timeout=60)
                 ok = proc.returncode == 0
             if not ok and branch:
-                proc = git(sub, "fetch", "-q", "--depth=1", "origin", branch, timeout=60)
+                proc = fetch_blobless(sub, "-q", "--depth=1", "origin", branch, timeout=60)
                 if proc.returncode == 0 and commit:
                     ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
             if ok and commit:
