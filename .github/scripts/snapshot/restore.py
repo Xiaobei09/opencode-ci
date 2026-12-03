@@ -251,6 +251,39 @@ def _decompress_parts(parts: Sequence[Path], out: Path, codec: str) -> None:
             pass
 
 
+def _decompress_verify_db(
+    parts: Sequence[Path],
+    db_file: Path,
+    codec: str,
+    *,
+    expected_bytes: int,
+    expected_sha: str,
+) -> str:
+    """R3244: decompress and verify the DB inside the stage worker.
+
+    The hash and ``quick_check`` read the whole (~1.3GB) database.  Running
+    them in the worker lets that read overlap the much longer home tar
+    extraction; doing them after both futures join added their serial tail to
+    every restore.  The integrity verdict is unchanged: size, SHA-256 and
+    ``quick_check`` still gate the staged DB before anything reaches $HOME.
+    """
+    _decompress_parts(parts, db_file, codec)
+    if expected_bytes and db_file.stat().st_size != expected_bytes:
+        raise IntegrityError(
+            f"restored database size mismatch ({db_file.stat().st_size} != {expected_bytes})"
+        )
+    # R3220: hash once here and hand the digest to install_sqlite_file so a
+    # same-filesystem install can move the verified inode instead of copying
+    # and hashing the (growing) database a second time.
+    db_sha = sha256_file(db_file)
+    if expected_sha and db_sha != expected_sha:
+        raise IntegrityError("restored database checksum mismatch")
+    ok, message = sqlite_quick_check(db_file)
+    if not ok:
+        raise IntegrityError(f"restored database failed quick_check: {message}")
+    return db_sha
+
+
 def _install_db(cfg: Config, db_file: Path) -> None:
     """Install a verified SQLite file atomically (shared transport helper)."""
     target = cfg.home / ".local/share/opencode/opencode.db"
@@ -287,6 +320,8 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         home = ensure_dir(stage / "home")
         t0 = time.monotonic()
         db_file = stage / "opencode.db"
+        expected_bytes = int(manifest.env_db.extra.get("db_bytes") or 0)
+        expected_sha = str(manifest.env_db.extra.get("db_sha256") or "")
         # The home archive and the database are independent.  Running the DB
         # decompression beside the tar extraction starts the 1.2GB writeback
         # earlier; the later install rename otherwise blocks on that writeback
@@ -297,6 +332,10 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         # extraction started.  Start unpacking the home archive first and fetch
         # the DB while it runs; the DB download then hides under the much longer
         # tar extraction instead of adding to the restore critical path.
+        #
+        # R3244: the size/SHA-256/quick_check verification is part of the DB
+        # worker for the same reason; the 1.3GB read now overlaps the tar
+        # extraction instead of extending the serial tail after both join.
         with ThreadPoolExecutor(max_workers=2) as pool:
             home_future = pool.submit(
                 extract_tar,
@@ -309,25 +348,15 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
                 manifest.env_db, stage / "download-db"
             )
             db_future = pool.submit(
-                _decompress_parts, db_parts, db_file, manifest.env_db.format
+                _decompress_verify_db,
+                db_parts,
+                db_file,
+                manifest.env_db.format,
+                expected_bytes=expected_bytes,
+                expected_sha=expected_sha,
             )
             home_future.result()
-            db_future.result()
-        expected_bytes = int(manifest.env_db.extra.get("db_bytes") or 0)
-        expected_sha = str(manifest.env_db.extra.get("db_sha256") or "")
-        if expected_bytes and db_file.stat().st_size != expected_bytes:
-            raise IntegrityError(
-                f"restored database size mismatch ({db_file.stat().st_size} != {expected_bytes})"
-            )
-        # R3220: hash once here and hand the digest to install_sqlite_file so a
-        # same-filesystem install can move the verified inode instead of copying
-        # and hashing the (growing) database a second time.
-        db_sha = sha256_file(db_file)
-        if expected_sha and db_sha != expected_sha:
-            raise IntegrityError("restored database checksum mismatch")
-        ok, message = sqlite_quick_check(db_file)
-        if not ok:
-            raise IntegrityError(f"restored database failed quick_check: {message}")
+            db_sha = db_future.result()
         (stage / "opencode.db.sha256").write_text(db_sha + "\n", encoding="ascii")
         if not (home / ".config/opencode").is_dir() and not (home / ".local/share/opencode").is_dir():
             raise SnapshotError("env archive does not look like an OpenCode home directory")

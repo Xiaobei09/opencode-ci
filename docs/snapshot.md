@@ -287,6 +287,19 @@ R3242 把成功恢复后的 stage 清理移出关键路径。2026-12-03 的 run
 `test_perf_contract.DeferredStageCleanupTest` 同时覆盖 rename+detached
 命令、跨设备回退、真实删除和危险根路径拒绝。
 
+R3243/R3244 把 env_db 的下载与校验移进 home 解压的时间窗。恢复阶段从
+`env 下载 + env_db 下载 + max(home 解压, db 解压) + db 校验` 变为
+`env 下载 + max(home 解压, env_db 下载 + db 解压 + db 校验)`；
+`max(a,b+c) <= b+max(a,c)`、`max(a,b+v) <= max(a,b)+v`，所以两项都只会
+持平或变快。2026-12-03 用最新 generation（env 246.0MiB、env_db 173.9MiB）
+在 /tmp 空 HOME 实测：env 下载 1.63s、env_db 下载 1.57s、home 解压 9.04s、
+db 解压 9.35s、sha256 0.91s、quick_check 0.46s；从进入 `_stage_new_env`
+到返回合计 13.92s（含 env 下载 1.63s）；该轮
+DB 腿（12.29s）长于 home 解压，所以两项收益为 0。生产上 home 与 targets/
+toolchain 并行时更容易成为长腿，此时 env_db 下载最多省 2.5s、校验最多省
+1.4s。`test_perf_contract.StageConcurrencyTest` 锁定下载与校验都必须在
+home 解压仍未结束时进行。
+
 R3236 把上传从 publish 阶段前移到捕获阶段：env 的 home tar 一落盘（此时
 DB 还没开始压缩）就提交后台上传，env_db 与 records 同样在后续段还在打包
 时上传；manifest 仍然最后写。publish() 只跳过 `preuploaded` 集合里、且

@@ -172,6 +172,65 @@ class StageConcurrencyTest(unittest.TestCase):
                 ["env-download", "extract", "db-download", "decompress"],
             )
 
+    def test_db_verify_overlaps_home_extract(self) -> None:
+        # R3244: the size/SHA-256/quick_check tail reads the whole 1.3GB
+        # database.  It must run in the DB worker while the home tar is still
+        # extracting; joining both futures first added ~1.4s to every restore.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            verified = threading.Event()
+            order: list[str] = []
+
+            def fake_extract(parts, home, fmt, **kwargs):
+                (home / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+                order.append("extract-start")
+                self.assertTrue(
+                    verified.wait(5),
+                    "DB verification must finish while the home tar extracts",
+                )
+                order.append("extract-done")
+
+            def fake_decompress(parts, out, codec):
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"db")
+
+            def fake_quick_check(path):
+                order.append("verify")
+                verified.set()
+                return (True, "ok")
+
+            manifest = mock.Mock(generation="20261202T141542Z-r1-a1-abcdef")
+            manifest.env = Section(label="env", state="complete", format="tar.zst", parts=[])
+            manifest.env_db = Section(
+                label="env_db",
+                state="complete",
+                format="zstd",
+                parts=[],
+                extra={"db_bytes": 2, "db_sha256": "0" * 64},
+            )
+            candidate = mock.Mock(manifest=manifest)
+            candidate.store.download_section.side_effect = [[], []]
+            cfg = mock.Mock(state_dir=root / "state")
+            cfg.path.return_value = stage
+
+            with mock.patch.object(restore, "extract_tar", side_effect=fake_extract), \
+                 mock.patch.object(restore, "_decompress_parts", side_effect=fake_decompress), \
+                 mock.patch.object(restore, "sha256_file", return_value="0" * 64), \
+                 mock.patch.object(
+                     restore, "sqlite_quick_check", side_effect=fake_quick_check
+                 ):
+                result = restore._stage_new_env(cfg, candidate)
+
+            self.assertEqual(result, stage)
+            self.assertIn("verify", order)
+            self.assertIn("extract-done", order)
+            self.assertLess(
+                order.index("verify"),
+                order.index("extract-done"),
+                "DB verification must overlap home extraction, not follow it",
+            )
+
 
 class DeferredStageCleanupTest(unittest.TestCase):
     """R3242: a successful restore must not wait for the 1.5GB stage delete."""
