@@ -8,6 +8,7 @@ manifest order with exactly the same verdicts as the serial implementation.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import sys
 import tempfile
@@ -306,6 +307,131 @@ class StagedApplyLinkTest(unittest.TestCase):
             )
             shutil.rmtree(stage)
             self.assertEqual((dest / "large.bin").read_bytes(), b"x" * 4096)
+
+
+class CaptureOverlapTest(unittest.TestCase):
+    def test_targets_pack_overlaps_env_capture(self) -> None:
+        # R3248: cmd_snapshot must start the target pack before/while the env
+        # capture runs, not after it.  The fakes rendezvous on events: with the
+        # old sequential order the env fake would wait for a target worker that
+        # cannot start until env returns, and the 5s wait fails the test.
+        import snapshotctl
+        from snapshot.config import Config
+        from snapshot.manifest import Section
+
+        tmp = Path(tempfile.mkdtemp(prefix="capture-overlap-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, sessions, targets, state = (
+            tmp / "home",
+            tmp / "sessions",
+            tmp / "targets",
+            tmp / "state",
+        )
+        for path in (home, sessions, targets, state):
+            path.mkdir(parents=True)
+
+        env_started = threading.Event()
+        targets_started = threading.Event()
+
+        def section(label: str) -> Section:
+            return Section(label=label, state="packed", format="tar.zst", parts=[])
+
+        def fake_env(cfg, build, on_home_packed=None):
+            env_started.set()
+            self.assertTrue(
+                targets_started.wait(5),
+                "targets did not start while the env capture was running",
+            )
+            time.sleep(0.05)
+            return section("env"), section("env_db")
+
+        def fake_targets(cfg, index, build):
+            self.assertTrue(env_started.wait(5), "env capture never started")
+            targets_started.set()
+            time.sleep(0.05)
+            return section("targets")
+
+        class FakeStore:
+            def __init__(self, cfg):
+                self.published = None
+
+            def valid_manifests(self, limit=4):
+                return []
+
+            def ensure_release(self):
+                pass
+
+            def _upload_batch(self, paths):
+                return None
+
+            def publish(self, manifest, manifest_path, assets, preuploaded=None):
+                self.published = manifest
+
+            def prune(self, keep):
+                pass
+
+        store = FakeStore(None)
+        args = mock.Mock(no_prune=True, skip_env_sync=True)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+                "SNAPSHOT_ENV_FULL_CAPTURE": "auto",
+                "SNAPSHOT_STATE_DIR": str(state),
+                "SESSIONS_REPO": "fake/repo",
+            },
+        ):
+            cfg = Config.from_env(
+                home=home,
+                sessions_dir=sessions,
+                targets_dir=targets,
+                workspace=SCRIPTS.parent,
+            )
+            with (
+                mock.patch.object(snapshotctl, "require_tools"),
+                mock.patch.object(snapshotctl, "_privacy_check"),
+                mock.patch.object(snapshotctl, "_repo_bundle_keep", return_value=0),
+                mock.patch.object(snapshotctl, "ReleaseStore", return_value=store),
+                mock.patch.object(snapshotctl, "capture_env_from_home", side_effect=fake_env),
+                mock.patch.object(snapshotctl, "capture_targets", side_effect=fake_targets),
+                mock.patch.object(
+                    snapshotctl,
+                    "capture_records",
+                    side_effect=lambda cfg, build: section("records"),
+                ),
+                mock.patch.object(snapshotctl, "index_targets"),
+                mock.patch.object(snapshotctl, "refresh_fingerprints"),
+                mock.patch.object(
+                    snapshotctl,
+                    "load_index",
+                    return_value={"snapshots": [{"dir": "alpha"}]},
+                ),
+                mock.patch.object(
+                    snapshotctl,
+                    "_targets_fingerprint",
+                    return_value=("fp", [{"dir": "alpha"}], "dirtar-slim"),
+                ),
+                mock.patch.object(
+                    snapshotctl, "make_generation", return_value="gen-overlap"
+                ),
+            ):
+                rc = snapshotctl.cmd_snapshot(cfg, args)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(env_started.is_set())
+        self.assertTrue(targets_started.is_set())
+        self.assertIsNotNone(store.published)
+        labels = {
+            section.label
+            for section in (
+                store.published.env,
+                store.published.env_db,
+                store.published.targets,
+                store.published.records,
+            )
+            if section is not None
+        }
+        self.assertEqual(labels, {"env", "env_db", "targets", "records"})
 
 
 if __name__ == "__main__":

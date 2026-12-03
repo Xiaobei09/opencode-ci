@@ -492,6 +492,15 @@ R3246 给 targets 单独设了 64MiB 的分片上限（`SNAPSHOT_SPLIT_SIZE` 更
 写入/远端尺寸校验重叠。env/env_db 仍用原来的大分片：它们的上传发生在捕获
 过程中，单页还能让恢复端按资产顺序的下载少几次往返。
 
+R3248 让 targets 的索引刷新和打包提前到 env 捕获期间：两者互不依赖，capture
+开始时先在后台 worker 里刷新索引并打 targets 包，主线程同时打 `$HOME`。
+旧顺序 env→records→targets 把 4–6s 的 targets tar 固定在捕获末尾；同一批线上
+目录实测串行 20.26s/15.67s，重叠后 15.11s/13.31s（env 因 CPU 争用慢约 1.5s，
+净省 2.4–5.1s，targets 完全藏在 env 里）。carry 判定也放在 worker 内，它的
+远端资产列表不再挡 env 开始；join 在 manifest 构建前完成，捕获失败仍按旧规则
+回退到 carry 或省略 targets。`test_perf_contract.CaptureOverlapTest` 用事件
+rendezvous 锁定重叠，旧顺序会在 5s 等待后失败。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

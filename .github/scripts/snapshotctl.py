@@ -559,6 +559,71 @@ def cmd_snapshot(cfg: Config, args) -> int:
     env_db_source = "none"
     env_at = ""
     env_db_at = ""
+
+    # R3248: targets are independent of the environment.  Refresh their index
+    # now and pack them in a worker while the much longer $HOME capture runs on
+    # the main thread.  The old order packed env, records and targets back to
+    # back, so the 4-6s target tar sat at the end of the capture phase.  Carry
+    # detection also runs in the worker, so its remote listing does not delay
+    # the env start; the join happens before the manifest is built.
+    records_section: Section | None = None
+    targets_section: Section | None = None
+    carried_targets = False
+    target_fp, target_entries, target_mode = "", [], ""
+    index: dict = {"snapshots": []}
+    targets_pool: ThreadPoolExecutor | None = None
+    targets_future: Future | None = None
+    try:
+        index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
+        try:
+            index_age = time.time() - index_path.stat().st_mtime
+        except OSError:
+            index_age = float("inf")
+        if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
+            # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
+            # 条件，dirtar→slim 的翻转只发生在 index_targets。
+            index_targets(cfg)
+        else:
+            # The workflow normally ran save-workspace seconds earlier.
+            # Re-hash now so a file appended during env-sync is represented
+            # by the tar.
+            refresh_fingerprints(cfg)
+        index = load_index(cfg)
+        target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
+    except Exception as exc:  # noqa: BLE001 - env capture still matters
+        warn(f"target index refresh failed ({exc}); targets will be omitted")
+
+    def capture_targets_beside_env() -> Section | None:
+        nonlocal carried_targets
+        prev_fp = str((previous.sources or {}).get("targets_fp") or "") if previous else ""
+        if (
+            previous_targets_complete
+            and target_fp
+            and prev_fp == target_fp
+            and _remote_has(store, previous.targets)
+        ):
+            carried_targets = True
+            log(
+                f"targets carried from {previous.generation} "
+                f"(fingerprint {target_fp[:12]}, {len(target_entries)} workspace(s))"
+            )
+            return previous.targets.carried(previous.generation)
+        try:
+            return capture_targets(cfg, index, build)
+        except Exception as exc:  # noqa: BLE001
+            if previous and previous.targets and _remote_has(store, previous.targets):
+                warn(f"targets capture failed ({exc}); carrying the previous package")
+                carried_targets = True
+                return previous.targets.carried(previous.generation)
+            warn(f"targets capture failed ({exc}); publishing without targets")
+            return None
+
+    if target_entries:
+        targets_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="targets")
+        targets_future = targets_pool.submit(capture_targets_beside_env)
+    else:
+        log("no target workspaces to capture")
+
     try:
         # ---------------------------------------------------------- environment
         pack_env, pack_db = _env_capture_plan(
@@ -627,35 +692,9 @@ def cmd_snapshot(cfg: Config, args) -> int:
                     warn(f"env capture failed ({exc}); publishing without an env section")
 
         # -------------------------------------------------------------- records
-        # Records and targets are independent of env completeness.  A failure
-        # here must not throw away a perfectly usable env package (the old
-        # shell writer dropped the failed section and published the rest).
-        records_section: Section | None = None
-        target_fp, target_entries, target_mode = "", [], ""
-        index: dict = {"snapshots": []}
-        try:
-            index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
-            try:
-                index_age = time.time() - index_path.stat().st_mtime
-            except OSError:
-                index_age = float("inf")
-            if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
-                # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
-                # 条件，dirtar→slim 的翻转只发生在 index_targets。若 workflow
-                # 的 pre-pack save 没跑（索引超过 10 分钟），必须整表重建，否则
-                # R3234 修好的浅克隆分叉仍会按旧 dirtar 模式打包 400MB .git。
-                # R2960：空 index 也要重建，不能当成「已索引」，否则 targets
-                # 段会被静默丢弃。
-                index_targets(cfg)
-            else:
-                # The workflow normally ran save-workspace seconds earlier.
-                # Re-hash now so a file appended during env-sync is represented
-                # by the tar.
-                refresh_fingerprints(cfg)
-            index = load_index(cfg)
-            target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
-        except Exception as exc:  # noqa: BLE001 - env capture still matters
-            warn(f"target index refresh failed ({exc}); targets will be omitted")
+        # Records are independent of env completeness.  A failure here must not
+        # throw away a perfectly usable env package (the old shell writer
+        # dropped the failed section and published the rest).
         try:
             records_section = capture_records(cfg, build)
         except Exception as exc:  # noqa: BLE001 - env capture still matters
@@ -664,34 +703,15 @@ def cmd_snapshot(cfg: Config, args) -> int:
             preupload(records_section)
 
         # -------------------------------------------------------------- targets
-        targets_section: Section | None = None
-        carried_targets = False
-        if target_entries:
-            prev_fp = str((previous.sources or {}).get("targets_fp") or "") if previous else ""
-            if (
-                previous_targets_complete
-                and target_fp
-                and prev_fp == target_fp
-                and _remote_has(store, previous.targets)
-            ):
-                targets_section = previous.targets.carried(previous.generation)
-                carried_targets = True
-                log(
-                    f"targets carried from {previous.generation} "
-                    f"(fingerprint {target_fp[:12]}, {len(target_entries)} workspace(s))"
-                )
-            else:
-                try:
-                    targets_section = capture_targets(cfg, index, build)
-                except Exception as exc:  # noqa: BLE001
-                    if previous and previous.targets and _remote_has(store, previous.targets):
-                        warn(f"targets capture failed ({exc}); carrying the previous package")
-                        targets_section = previous.targets.carried(previous.generation)
-                        carried_targets = True
-                    else:
-                        warn(f"targets capture failed ({exc}); publishing without targets")
-        else:
-            log("no target workspaces to capture")
+        # R3248: join the pack that has been running under the env capture.
+        if targets_future is not None:
+            try:
+                targets_section = targets_future.result()
+            except Exception as exc:  # noqa: BLE001 - the task handles known failures
+                warn(f"targets capture failed ({exc}); publishing without targets")
+            finally:
+                assert targets_pool is not None
+                targets_pool.shutdown(wait=True)
         # R3246: targets used to be the only packed section left for publish()
         # to upload synchronously.  Start its pages in the background now, so
         # the transfer overlaps the manifest write and remote-size checks.
@@ -799,6 +819,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
         # process (or the branch marker it may still be writing).
         if sync_pool is not None:
             sync_pool.shutdown(wait=True, cancel_futures=True)
+        # R3248: a failed capture must not leave the target worker reading the
+        # staging tree that build.cleanup() is about to delete.
+        if targets_pool is not None:
+            targets_pool.shutdown(wait=True, cancel_futures=True)
         # R3236: never delete the staging tree while a background upload is
         # still reading a part.  settle_uploads() has already drained the pool
         # on the success path, so this is only a real wait when capture failed.
