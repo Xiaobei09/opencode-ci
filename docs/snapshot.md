@@ -509,6 +509,17 @@ R3249 把 env_db 压缩并进 DB 备份 worker。线上实测备份 10.56s，基
 `test_capture.EnvDbCompressOverlapTest` 让 tar 等待压缩已开始，旧顺序会在 5s
 后失败。
 
+R3250 把 targets 的索引刷新也移进 R3248 的 worker。旧 R3248 顺序在提交
+worker 之前同步执行 `refresh_fingerprints`（实测 3.6s），这段时间 env tar
+只能等着。现在索引刷新、carry 判定和 targets 打包都在同一 worker 内，主线程
+立刻开始 `$HOME` 捕获；join 仍发生在 records tar 之前，因此 worker 写
+`workspace-snapshots/index.json` 时 records 不会读到半成品。同一批线上目录
+实测：串行（refresh→env→records→targets）**22.79s**，R3250 重叠
+**15.77s / 14.77s**（targets 在争用下 4.6s→8.1s，但完全藏在 14.6–15.8s 的
+env 捕获里；env 自身因 CPU 争用慢约 1s）。相对 R3248/R3249 线上路径再省
+**2.4–3.4s**。`CaptureOverlapTest` 增加了索引 fake 的 rendezvous 断言，
+旧顺序会在 5s 等待后失败。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

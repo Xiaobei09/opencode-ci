@@ -560,41 +560,51 @@ def cmd_snapshot(cfg: Config, args) -> int:
     env_at = ""
     env_db_at = ""
 
-    # R3248: targets are independent of the environment.  Refresh their index
-    # now and pack them in a worker while the much longer $HOME capture runs on
-    # the main thread.  The old order packed env, records and targets back to
-    # back, so the 4-6s target tar sat at the end of the capture phase.  Carry
-    # detection also runs in the worker, so its remote listing does not delay
-    # the env start; the join happens before the manifest is built.
+    # R3248: targets are independent of the environment.  R3250: the index
+    # refresh (4-5s of worktree hashing) moves into the same worker, so both it
+    # and the 4-6s target tar hide under the much longer $HOME capture.  The
+    # worker returns the index metadata; the main thread only reads it after
+    # the join.  The join also now happens before records are tarred, so the
+    # worker can never write workspace-snapshots/index.json while the records
+    # archive reads that directory.
     records_section: Section | None = None
     targets_section: Section | None = None
     carried_targets = False
     target_fp, target_entries, target_mode = "", [], ""
-    index: dict = {"snapshots": []}
-    targets_pool: ThreadPoolExecutor | None = None
-    targets_future: Future | None = None
-    try:
-        index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
-        try:
-            index_age = time.time() - index_path.stat().st_mtime
-        except OSError:
-            index_age = float("inf")
-        if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
-            # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
-            # 条件，dirtar→slim 的翻转只发生在 index_targets。
-            index_targets(cfg)
-        else:
-            # The workflow normally ran save-workspace seconds earlier.
-            # Re-hash now so a file appended during env-sync is represented
-            # by the tar.
-            refresh_fingerprints(cfg)
-        index = load_index(cfg)
-        target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
-    except Exception as exc:  # noqa: BLE001 - env capture still matters
-        warn(f"target index refresh failed ({exc}); targets will be omitted")
 
-    def capture_targets_beside_env() -> Section | None:
-        nonlocal carried_targets
+    def capture_targets_beside_env() -> tuple[
+        Section | None, str, list[dict], str
+    ]:
+        nonlocal carried_targets, target_fp, target_entries, target_mode
+        index: dict = {"snapshots": []}
+        try:
+            index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
+            try:
+                index_age = time.time() - index_path.stat().st_mtime
+            except OSError:
+                index_age = float("inf")
+            if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
+                # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
+                # 条件，dirtar→slim 的翻转只发生在 index_targets。
+                index_targets(cfg)
+            else:
+                # The workflow normally ran save-workspace seconds earlier.
+                # Re-hash now so a file appended during env-sync is represented
+                # by the tar.
+                refresh_fingerprints(cfg)
+            index = load_index(cfg)
+            target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
+        except Exception as exc:  # noqa: BLE001 - env capture still matters
+            warn(f"target index refresh failed ({exc}); targets will be omitted")
+
+        def done(section: Section | None) -> tuple[
+            Section | None, str, list[dict], str
+        ]:
+            return section, target_fp, target_entries, target_mode
+
+        if not target_entries:
+            log("no target workspaces to capture")
+            return done(None)
         prev_fp = str((previous.sources or {}).get("targets_fp") or "") if previous else ""
         if (
             previous_targets_complete
@@ -607,22 +617,19 @@ def cmd_snapshot(cfg: Config, args) -> int:
                 f"targets carried from {previous.generation} "
                 f"(fingerprint {target_fp[:12]}, {len(target_entries)} workspace(s))"
             )
-            return previous.targets.carried(previous.generation)
+            return done(previous.targets.carried(previous.generation))
         try:
-            return capture_targets(cfg, index, build)
+            return done(capture_targets(cfg, index, build))
         except Exception as exc:  # noqa: BLE001
             if previous and previous.targets and _remote_has(store, previous.targets):
                 warn(f"targets capture failed ({exc}); carrying the previous package")
                 carried_targets = True
-                return previous.targets.carried(previous.generation)
+                return done(previous.targets.carried(previous.generation))
             warn(f"targets capture failed ({exc}); publishing without targets")
-            return None
+            return done(None)
 
-    if target_entries:
-        targets_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="targets")
-        targets_future = targets_pool.submit(capture_targets_beside_env)
-    else:
-        log("no target workspaces to capture")
+    targets_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="targets")
+    targets_future = targets_pool.submit(capture_targets_beside_env)
 
     try:
         # ---------------------------------------------------------- environment
@@ -691,6 +698,26 @@ def cmd_snapshot(cfg: Config, args) -> int:
                 else:
                     warn(f"env capture failed ({exc}); publishing without an env section")
 
+        # -------------------------------------------------------------- targets
+        # R3248/R3250: join the index refresh + pack that has been running
+        # under the env capture.  Joining before records keeps index.json
+        # stable while the records tar reads it.
+        try:
+            (
+                targets_section,
+                target_fp,
+                target_entries,
+                target_mode,
+            ) = targets_future.result()
+        except Exception as exc:  # noqa: BLE001 - the task handles known failures
+            warn(f"targets capture failed ({exc}); publishing without targets")
+        finally:
+            targets_pool.shutdown(wait=True)
+        # R3246: targets used to be the only packed section left for publish()
+        # to upload synchronously.  Start its pages in the background now, so
+        # the transfer overlaps the manifest write and remote-size checks.
+        preupload(targets_section)
+
         # -------------------------------------------------------------- records
         # Records are independent of env completeness.  A failure here must not
         # throw away a perfectly usable env package (the old shell writer
@@ -701,21 +728,6 @@ def cmd_snapshot(cfg: Config, args) -> int:
             warn(f"records capture failed ({exc}); publishing without records")
         else:
             preupload(records_section)
-
-        # -------------------------------------------------------------- targets
-        # R3248: join the pack that has been running under the env capture.
-        if targets_future is not None:
-            try:
-                targets_section = targets_future.result()
-            except Exception as exc:  # noqa: BLE001 - the task handles known failures
-                warn(f"targets capture failed ({exc}); publishing without targets")
-            finally:
-                assert targets_pool is not None
-                targets_pool.shutdown(wait=True)
-        # R3246: targets used to be the only packed section left for publish()
-        # to upload synchronously.  Start its pages in the background now, so
-        # the transfer overlaps the manifest write and remote-size checks.
-        preupload(targets_section)
 
         if env_section is None and targets_section is None:
             raise SnapshotError("nothing was captured (no env and no targets)")

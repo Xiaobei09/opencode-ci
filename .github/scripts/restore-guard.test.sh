@@ -325,13 +325,14 @@ ck "R3247 blobless slim fetch 生产本体仍在（门禁自保护）" \
      && grep -Fq 'fetch", "--filter=blob:none"' "$HERE/snapshot/util.py" \
      && grep -Fq 'return git(repo, "fetch", *args, timeout=timeout)' "$HERE/snapshot/util.py" \
      && echo 1 || echo 0)"
-# R3248（D6）：targets 与 env 捕获并行、carry 判定在 worker 内；删掉重叠
-# 测试或把 capture_targets 移回 env 之后都要 FAIL。
-ck "R3248 targets/env 并行捕获生产本体仍在（门禁自保护）" \
+# R3248/R3250（D6）：targets 打包与索引刷新都在 worker 内、和 env 捕获并行；
+# 删掉重叠测试或把任一步移回 env 之前/之后都要 FAIL。
+ck "R3248/R3250 targets+索引/env 并行捕获生产本体仍在（门禁自保护）" \
   "$(grep -Fq 'class CaptureOverlapTest(unittest.TestCase):' "$HERE/snapshot/tests/test_perf_contract.py" \
      && grep -Fq 'def test_targets_pack_overlaps_env_capture' "$HERE/snapshot/tests/test_perf_contract.py" \
      && grep -Fq 'targets_future = targets_pool.submit(capture_targets_beside_env)' "$HERE/snapshotctl.py" \
-     && grep -Fq 'targets_section = targets_future.result()' "$HERE/snapshotctl.py" \
+     && grep -Fq 'targets_future.result()' "$HERE/snapshotctl.py" \
+     && grep -Fq 'refresh_fingerprints(cfg)' "$HERE/snapshotctl.py" \
      && echo 1 || echo 0)"
 # R3249（D6）：DB 备份+压缩同 worker 且与 $HOME tar 重叠；删测试或退回
 # tar 结束后再压缩都要 FAIL。

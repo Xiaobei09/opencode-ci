@@ -311,10 +311,11 @@ class StagedApplyLinkTest(unittest.TestCase):
 
 class CaptureOverlapTest(unittest.TestCase):
     def test_targets_pack_overlaps_env_capture(self) -> None:
-        # R3248: cmd_snapshot must start the target pack before/while the env
-        # capture runs, not after it.  The fakes rendezvous on events: with the
-        # old sequential order the env fake would wait for a target worker that
-        # cannot start until env returns, and the 5s wait fails the test.
+        # R3248/R3250: cmd_snapshot must start the target index refresh and
+        # pack before/while the env capture runs, not after it.  The fakes
+        # rendezvous on events: with the old sequential order the index fake
+        # would wait for an env capture that cannot start until it returns, and
+        # the 5s wait fails the test.
         import snapshotctl
         from snapshot.config import Config
         from snapshot.manifest import Section
@@ -331,6 +332,7 @@ class CaptureOverlapTest(unittest.TestCase):
             path.mkdir(parents=True)
 
         env_started = threading.Event()
+        index_started = threading.Event()
         targets_started = threading.Event()
 
         def section(label: str) -> Section:
@@ -344,6 +346,15 @@ class CaptureOverlapTest(unittest.TestCase):
             )
             time.sleep(0.05)
             return section("env"), section("env_db")
+
+        def fake_index(cfg):
+            # R3250: the 4-5s fingerprint refresh must hide under the env
+            # capture, not run before it.
+            self.assertTrue(
+                env_started.wait(5),
+                "index refresh did not start after the env capture began",
+            )
+            index_started.set()
 
         def fake_targets(cfg, index, build):
             self.assertTrue(env_started.wait(5), "env capture never started")
@@ -399,8 +410,8 @@ class CaptureOverlapTest(unittest.TestCase):
                     "capture_records",
                     side_effect=lambda cfg, build: section("records"),
                 ),
-                mock.patch.object(snapshotctl, "index_targets"),
-                mock.patch.object(snapshotctl, "refresh_fingerprints"),
+                mock.patch.object(snapshotctl, "index_targets", side_effect=fake_index),
+                mock.patch.object(snapshotctl, "refresh_fingerprints", side_effect=fake_index),
                 mock.patch.object(
                     snapshotctl,
                     "load_index",
@@ -419,6 +430,7 @@ class CaptureOverlapTest(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertTrue(env_started.is_set())
+        self.assertTrue(index_started.is_set())
         self.assertTrue(targets_started.is_set())
         self.assertIsNotNone(store.published)
         labels = {
