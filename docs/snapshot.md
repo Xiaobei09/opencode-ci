@@ -473,6 +473,13 @@ B，两者之间的提交从未取回，`git branch -r --contains <旧提交>` �
 503.7MiB 降到 133.1MiB（单分片，打包 6.5s），`.git` 不再是发布/下载的
 大头。
 
+R3246 给 targets 单独设了 64MiB 的分片上限（`SNAPSHOT_SPLIT_SIZE` 更小时
+仍以操作者的值为准）：targets 是最后打包的一段，上传无法藏进更早的捕获阶段，
+104–133MiB 的单对象在 publish 里串行占了约 6s。拆成 2–3 页后由
+`SNAPSHOT_UPLOAD_JOBS` 并行上传，且捕获结束就立刻交给后台上传，与 manifest
+写入/远端尺寸校验重叠。env/env_db 仍用原来的大分片：它们的上传发生在捕获
+过程中，单页还能让恢复端按资产顺序的下载少几次往返。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
@@ -505,7 +512,9 @@ aborts when no env and no targets were captured at all.
 1. Upload every packed object with up to `SNAPSHOT_UPLOAD_JOBS` concurrent
    `gh release upload` processes (default 4). `gh` transfers the files of one
    invocation sequentially, so each process carries exactly one object;
-   measured 1/2/4/8 workers = 13.3/7.8/5.8/5.6s per GiB (R3228).
+   measured 1/2/4/8 workers = 13.3/7.8/5.8/5.6s per GiB (R3228). Each section
+   starts uploading as soon as it is packed (R3236); targets too (R3246), so
+   only a failed/short preupload is left for the synchronous publish tail.
 2. Verify remote sizes for the uploaded objects and for every carried object
    named by the manifest.
 3. Upload the manifest last.

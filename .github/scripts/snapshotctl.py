@@ -692,6 +692,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
                         warn(f"targets capture failed ({exc}); publishing without targets")
         else:
             log("no target workspaces to capture")
+        # R3246: targets used to be the only packed section left for publish()
+        # to upload synchronously.  Start its pages in the background now, so
+        # the transfer overlaps the manifest write and remote-size checks.
+        preupload(targets_section)
 
         if env_section is None and targets_section is None:
             raise SnapshotError("nothing was captured (no env and no targets)")

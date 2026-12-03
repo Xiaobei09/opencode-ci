@@ -203,6 +203,7 @@ def _section_from_archive(
     *,
     extra: dict[str, Any] | None = None,
     cfg: Config | None = None,
+    split_size: int | None = None,
 ) -> Section:
     cfg = cfg or Config.from_env()
     parts = split_and_hash(
@@ -210,7 +211,7 @@ def _section_from_archive(
         generation=build.generation,
         section=label,
         suffix=suffix,
-        split_size=cfg.split_size,
+        split_size=split_size or cfg.split_size,
         assets_dir=build.assets,
     )
     section = section_from_parts(
@@ -347,6 +348,17 @@ def capture_records(cfg: Config, build: Build) -> Section | None:
     return _section_from_archive(build, "records", archive, codec.name, codec.suffix, cfg=cfg)
 
 
+# R3246: targets are the last section packed, so their upload is the only one
+# that cannot hide under an earlier capture phase; a single 104-133MiB object
+# took 6s of the 32s run-end snapshot.  Page the target archive more finely so
+# `publish()` can upload the pages on several connections in parallel.  The
+# env/env_db pages keep the configured (larger) split: their uploads start
+# while capture is still running, and a single page keeps the restore's
+# sequential per-asset fetch short.  The operator's SPLIT_SIZE still wins when
+# it is smaller than this cap.
+TARGET_SPLIT_SIZE = 64 << 20
+
+
 def capture_targets(cfg: Config, index: dict[str, Any], build: Build) -> Section | None:
     entries = entries_for_capture(cfg, index)
     if not entries:
@@ -376,4 +388,12 @@ def capture_targets(cfg: Config, index: dict[str, Any], build: Build) -> Section
         timeout=max(180, cfg.restore_targets_deadline),
         label="targets",
     )
-    return _section_from_archive(build, "targets", archive, codec.name, codec.suffix, cfg=cfg)
+    return _section_from_archive(
+        build,
+        "targets",
+        archive,
+        codec.name,
+        codec.suffix,
+        cfg=cfg,
+        split_size=min(cfg.split_size, TARGET_SPLIT_SIZE),
+    )

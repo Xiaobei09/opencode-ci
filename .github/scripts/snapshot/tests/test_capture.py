@@ -198,6 +198,68 @@ class EnvDbCompressionTest(unittest.TestCase):
             self.assertEqual(section.extra["db_bytes"], len(b"sqlite-ish payload"))
 
 
+class TargetSplitTest(unittest.TestCase):
+    """R3246：targets 单独用小页，publish 才能并行上传最后一节。"""
+
+    def _capture(self, *, global_split: int, target_split: int, payload: bytes):
+        tmp = Path(tempfile.mkdtemp(prefix="target-split-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        targets = tmp / "targets"
+        targets.mkdir()
+        build = Build(
+            generation="r3246",
+            root=tmp / "build",
+            assets=tmp / "build/assets",
+            tmp=tmp / "build/tmp",
+        )
+        build.assets.mkdir(parents=True)
+        build.tmp.mkdir(parents=True)
+        cfg = Mock(
+            split_size=global_split,
+            targets_dir=targets,
+            restore_targets_deadline=120,
+        )
+
+        def fake_tar(*_args: object, **_kwargs: object) -> None:
+            archive = _args[2]
+            archive.write_bytes(payload)
+
+        with (
+            patch.object(capture, "entries_for_capture", return_value=[{"dir": "demo", "mode": "dirtar-slim"}]),
+            patch.object(capture, "best_tar_codec", return_value=Codec("tar.zst", "", "zst")),
+            patch.object(capture, "tar_create", side_effect=fake_tar),
+            patch.object(capture, "TARGET_SPLIT_SIZE", target_split),
+        ):
+            section = capture.capture_targets(cfg, {}, build)
+        self.assertIsNotNone(section)
+        assert section is not None
+        return section
+
+    def test_target_pages_use_the_smaller_cap(self) -> None:
+        section = self._capture(
+            global_split=1 << 20,
+            target_split=2 << 10,
+            payload=b"x" * (5 << 10),
+        )
+        self.assertGreaterEqual(len(section.parts), 3)
+        self.assertTrue(all(".targets." in part.name for part in section.parts))
+        self.assertTrue(all(part.bytes <= (2 << 10) for part in section.parts))
+
+    def test_operator_smaller_global_split_still_wins(self) -> None:
+        section = self._capture(
+            global_split=1 << 10,
+            target_split=2 << 10,
+            payload=b"x" * (5 << 10),
+        )
+        self.assertGreaterEqual(len(section.parts), 5)
+        self.assertTrue(all(part.bytes <= (1 << 10) for part in section.parts))
+
+    def test_default_target_cap_is_smaller_than_default_split(self) -> None:
+        # 默认 256MiB 的 targets 单对象会串行上传约 6s；64MiB 页可并行。
+        self.assertEqual(capture.TARGET_SPLIT_SIZE, 64 << 20)
+        self.assertLess(capture.TARGET_SPLIT_SIZE, 256 << 20)
+
+
 class EnvPreuploadHookTest(unittest.TestCase):
     """R3236：home 包一落盘就交给后台上传，DB 压缩与上传重叠。"""
 

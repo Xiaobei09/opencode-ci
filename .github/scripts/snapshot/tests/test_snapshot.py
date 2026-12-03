@@ -205,6 +205,15 @@ class SnapshotFlowTest(unittest.TestCase):
         # second time.
         self.assertIn("preuploaded", text)
         self.assertIn("object already preuploaded", text)
+        # R3246: targets are packed last, so their pages must also go through
+        # the background upload instead of publish()'s synchronous tail.
+        preuploaded = [
+            line for line in text.splitlines() if "object already preuploaded:" in line
+        ]
+        self.assertTrue(
+            any(".targets." in line for line in preuploaded),
+            "targets were not preuploaded:\n" + "\n".join(preuploaded),
+        )
         manifests = self.manifests()
         self.assertEqual(len(manifests), 1, manifests)
         manifest = manifests[0]
