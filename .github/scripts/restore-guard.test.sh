@@ -200,6 +200,18 @@ ck "R3228 对象上传必须一进程一对象并发，manifest 仍最后" \
      && grep -Fq 'def test_objects_are_uploaded_one_per_process_in_parallel' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3228' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3234（D6）：浅克隆的多棵 shallow 子图互不连通，本地 `branch -r
+# --contains` 看不到 origin 已服务的提交。必须用 dry-run want 证明再判 slim，
+# 否则 proxyip 的 400MB .git 会永远钉在目标包里。
+ck "R3234 shallow 分叉边界按 origin 可服务判 slim，dry-run 探测不落盘" \
+  "$(grep -Fq 'R3234' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'def _origin_can_serve(repo_dir: Path, commit: str) -> bool:' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq '"--dry-run",' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq '"--filter=tree:0",' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'return _shallow_boundary(repo_dir, commit) and _origin_can_serve(repo_dir, commit)' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'def test_shallow_head_behind_split_boundary_stays_slim' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'R3234' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

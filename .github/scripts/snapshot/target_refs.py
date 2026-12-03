@@ -66,6 +66,55 @@ def _ref_kind(name: str) -> str:
     return "other"
 
 
+def _shallow_boundary(repo_dir: Path, commit: str) -> bool:
+    """True when ``commit`` is a recorded shallow boundary of this clone."""
+    path = _git_path(repo_dir, "shallow")
+    if path is None:
+        return False
+    try:
+        boundaries = {
+            line.strip()
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        }
+    except OSError:
+        return False
+    return commit in boundaries
+
+
+def _origin_can_serve(repo_dir: Path, commit: str) -> bool:
+    """Ask ``origin`` whether it can serve ``commit`` without writing anything.
+
+    R3234（D6）：shallow clone 可能有多棵互不连通的 shallow 根。工作树停在
+    某条旧分支上时，它的 HEAD 是这棵子图的边界，而 origin/main 的浅历史在
+    另一棵子图里，`git branch -r --contains` 看不到两者之间的提交，于是
+    「commit 是否在 origin」被误判为否，整个 400MB `.git` 被钉进目标包。
+
+    `git fetch --dry-run --depth=1` 只向 upload-pack 询问 want 是否存在：
+    GitHub 对不可达对象回 "not our ref"（rc=128），可服务时 rc=0，且不写
+    refs/objects/shallow（`--filter=tree:0` 让支持 partial clone 的服务器
+    只发 commit 对象；不支持的服务器会告警后忽略，dry-run 也不会落盘）。
+    恢复端本来就是按 SHA `fetch --depth=1` 取当前提交，所以这里证明的
+    正是恢复所需的能力。
+    """
+    try:
+        proc = git(
+            repo_dir,
+            "fetch",
+            "--dry-run",
+            "--depth=1",
+            "--filter=tree:0",
+            "origin",
+            commit,
+            timeout=20,
+        )
+    except SnapshotError as exc:
+        # An unreachable origin must keep the conservative full archive, not
+        # abort the whole pre-pack index.
+        warn(f"cannot probe origin for {commit[:12]}: {exc}")
+        return False
+    return proc.returncode == 0
+
+
 def commit_on_remote(repo_dir: Path, commit: str) -> bool:
     """True when ``origin`` (the only remote slim restore fetches) has the commit.
 
@@ -73,17 +122,24 @@ def commit_on_remote(repo_dir: Path, commit: str) -> bool:
     remote.  A commit reachable only from a non-origin remote made the target
     look slim-safe, but restore fetches from the recorded origin URL and fell
     back to a synthetic local commit, silently replacing the real history.
-    Only origin's remote-tracking refs prove restore can fetch it.
+    Only origin's remote-tracking refs prove restore can fetch it (or, for a
+    disconnected shallow root, a direct upload-pack probe; R3234).
     """
     if not commit or not _is_sha(commit):
         return False
     proc = git(repo_dir, "branch", "-r", "--contains", commit, timeout=30)
     text = (proc.stdout or b"").decode("utf-8", "replace")
-    return any(
+    if any(
         line.strip().startswith("origin/")
         for line in text.splitlines()
         if line.strip()
-    )
+    ):
+        return True
+    # R3234: a shallow clone can hold several disconnected roots, so local
+    # containment is not proof of absence.  Only a boundary commit needs the
+    # network probe; an ordinary unreachable commit is a real force-push and
+    # still belongs in the full archive.
+    return _shallow_boundary(repo_dir, commit) and _origin_can_serve(repo_dir, commit)
 
 
 def _stash_entries(repo_dir: Path) -> list[dict[str, str]]:

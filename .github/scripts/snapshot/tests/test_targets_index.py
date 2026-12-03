@@ -843,6 +843,76 @@ class SlimModeGitStateTest(unittest.TestCase):
             (restored / "a.txt").read_text(encoding="utf-8").strip(), "wip"
         )
 
+    def test_shallow_head_behind_split_boundary_stays_slim(self) -> None:
+        """R3234（D6）：浅克隆的两棵子图不连通时，origin 仍能服务当前提交。
+
+        proxyip 的工作树停在旧 main（41c512a），它的父提交没取；origin/main
+        的浅历史停在另一个边界（ce7522d）。`git branch -r --contains` 看不到
+        两者之间的提交，旧判据把「本地不可见」当成「origin 没有」，把 400MB
+        `.git` 钉进每一代目标包。直接向 upload-pack 发 dry-run want 才是恢复
+        端真正需要的证据。
+        """
+        git(self.repo, "remote", "remove", "origin")
+        shutil.rmtree(self.origin)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+            check=True,
+        )
+        # Build c1..c4 on origin; c1 becomes the worktree HEAD, c4 the tip.
+        for n in range(2, 5):
+            (self.repo / "f.txt").write_text(f"{n}\n", encoding="utf-8")
+            git(self.repo, "add", "f.txt")
+            git(self.repo, "commit", "-q", "-m", f"c{n}")
+        git(self.repo, "remote", "add", "origin", str(self.origin))
+        git(self.repo, "push", "-q", "-u", "origin", "main")
+        tip = git_text(self.repo, "rev-parse", "HEAD")
+        head = git_text(self.repo, "rev-parse", "HEAD~3")
+
+        shallow = self.root / "shallow-demo"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", f"file://{self.origin}", str(shallow)],
+            check=True,
+        )
+        # Fetch c1 at depth=1: a second, disconnected shallow root.  This is
+        # the state left by a round that checked out an older commit.
+        subprocess.run(
+            ["git", "-C", str(shallow), "fetch", "-q", "--depth=1", "origin", head],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(shallow), "checkout", "-q", "-B", "main", head],
+            check=True,
+        )
+        shutil.rmtree(self.repo)
+        shutil.move(str(shallow), str(self.repo))
+        self.assertEqual(
+            git_text(self.repo, "rev-parse", "--is-shallow-repository"), "true"
+        )
+        self.assertEqual(
+            git(self.repo, "branch", "-r", "--contains", head).stdout.strip(),
+            "",
+            "前置条件：两棵 shallow 子图不连通，本地看不到 origin/main 包含 c1",
+        )
+
+        entry = index_targets(self.cfg)["snapshots"][0]
+        self.assertEqual(
+            entry["mode"],
+            "dirtar-slim",
+            "origin 可服务当前提交时必须 slim，不能因为浅边界误判全量",
+        )
+        self.assertEqual(entry["current_source"], "origin")
+        self.assertEqual(entry["commit"], head)
+        self.assertEqual(entry["bundle"], "", "origin 可达的分支不需要 bundle")
+
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        self.assertEqual(git_text(restored, "rev-parse", "HEAD"), head)
+        self.assertEqual(
+            (restored / "f.txt").read_text(encoding="utf-8").strip(), "one"
+        )
+        self.assertNotEqual(git_text(restored, "rev-parse", "origin/main"), tip)
+
     def test_commit_only_on_other_remote_forces_full_mode_and_survives_restore(self) -> None:
         """R3159（D6）：slim 只从记录的 origin 取对象，upstream 可达不算数。"""
         upstream = self.root / "upstream.git"

@@ -346,6 +346,23 @@ proxyip 的 slim 重建从 34.1s 降到 11.4s——原先取当前提交 3.3s、
 本地 ref 和浅边界逐项一致。下一次生产 run 恢复 R3231 快照时会顺带验证这
 条路径。
 
+R3234 修复了浅克隆的另一种误判：一个仓库可以有多棵互不连通的 shallow
+根——工作树停在旧提交（它是边界 A），`origin/main` 的浅历史停在另一个边界
+B，两者之间的提交从未取回，`git branch -r --contains <旧提交>` 在本地看
+不到任何 `origin/*`，旧判据因此认为「origin 没有」，把整个 `.git` 钉进
+目标包。2026-12-03 的 proxyip 就是这种状态：`main` 停在 `41c512a`，
+`origin/main` 已到 `70c40400`，本地浅历史止于 `ce7522d`，于是 400MB
+`.git` 让上一代 targets 达到 503.7MiB。现在只有边界提交才追加一次
+`git fetch --dry-run --depth=1 --filter=tree:0 origin <sha>`：GitHub 对
+不可达对象回 `not our ref`，可服务时 rc=0，且 refs/objects/shallow 都不
+落盘。恢复端本来就是按 SHA `fetch --depth=1` 取当前提交，所以探测证明的
+正是恢复所需能力；普通 force-push 掉的对象仍然回退全量。测试
+`test_shallow_head_behind_split_boundary_stays_slim` 构造两棵不连通子图，
+断言索引为 `dirtar-slim` 且恢复出的 HEAD/工作树与源一致。2026-12-03 用线上
+工作树做只读打包对照：同一批四个目标，proxyip 判 slim 后 targets 从
+503.7MiB 降到 133.1MiB（单分片，打包 6.5s），`.git` 不再是发布/下载的
+大头。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
