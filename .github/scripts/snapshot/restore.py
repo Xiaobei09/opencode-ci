@@ -394,6 +394,10 @@ def _apply_staged_env(cfg: Config, stage: Path) -> None:
         excludes=excludes,
         timeout=cfg.restore_env_deadline,
         install_db=False,
+        # R3245: the stage and $HOME share a filesystem.  Hardlink the staged
+        # tree into place instead of copying it; the deferred stage delete
+        # (R3242) then only unlinks the stage's names, the $HOME inodes stay.
+        link_dest=home,
     )
     if db_file.is_file():
         _install_db(cfg, db_file)

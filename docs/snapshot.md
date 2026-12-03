@@ -300,6 +300,15 @@ toolchain 并行时更容易成为长腿，此时 env_db 下载最多省 2.5s、
 1.4s。`test_perf_contract.StageConcurrencyTest` 锁定下载与校验都必须在
 home 解压仍未结束时进行。
 
+R3245 让 apply 不再复制 home 树。stage 与 `$HOME` 同文件系统，
+`rsync -a --link-dest=<stage>/home` 对文件直接建立硬链接；R3242 的延迟
+删除只 unlink stage 侧的目录项，`$HOME` 里的 inode 保留。2026-12-03 用
+10:29 generation 的 2.76GiB / 19,477 个文件实测：copy apply 11.81s，
+link-dest apply 0.24s（目标已存在时 0.16s），约 50x；跨文件系统时 rsync
+自动回退为复制。`test_pack.RsyncApplyLinkDestTest` 与
+`test_perf_contract.StagedApplyLinkTest` 覆盖硬链接、stage 删除后数据仍在，
+以及复制路径不共享 inode。
+
 R3236 把上传从 publish 阶段前移到捕获阶段：env 的 home tar 一落盘（此时
 DB 还没开始压缩）就提交后台上传，env_db 与 records 同样在后续段还在打包
 时上传；manifest 仍然最后写。publish() 只跳过 `preuploaded` 集合里、且
@@ -565,8 +574,10 @@ A v3 env candidate is downloaded to `SNAPSHOT_STATE_DIR` and:
 3. the DB is decompressed, checked for `db_bytes`/`db_sha256`, and
    `quick_check`ed;
 4. the staged tree must look like an OpenCode home;
-5. `rsync -a --delay-updates` applies everything **except** the DB and its
-   representations/sidecars;
+5. `rsync -a --delay-updates --link-dest=<stage>/home` applies everything
+   **except** the DB and its representations/sidecars; the stage and `$HOME`
+   share a filesystem, so unchanged files are hardlinked (R3245) instead of
+   copied;
 6. `install_sqlite_file` installs the verified DB atomically (R3220: a staged,
    already-verified DB on the same filesystem is renamed into place instead of
    copied and re-checked).

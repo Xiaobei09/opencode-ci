@@ -837,6 +837,7 @@ def rsync_apply(
     excludes: Sequence[str] = (),
     timeout: float = 600,
     install_db: bool = True,
+    link_dest: Path | None = None,
 ) -> None:
     """Apply a home tree, with SQLite handled outside rsync.
 
@@ -845,6 +846,13 @@ def rsync_apply(
     The DB (and every representation/sidecar around it) is therefore always
     excluded from the tree copy and installed through
     :func:`install_sqlite_file` after all other files are in place.
+
+    R3245: when the caller already has the exact tree on the destination
+    filesystem (the staged env), pass it as ``link_dest``.  rsync then
+    hardlinks unchanged files instead of copying them, turning the apply into
+    a metadata walk; deleting the stage afterwards cannot remove the data
+    because the destination holds another link to each inode.  rsync falls
+    back to a copy when the two paths are on different filesystems.
     """
     ensure_dir(dest)
     cmd = [
@@ -853,6 +861,8 @@ def rsync_apply(
         "--delay-updates",
         "--no-inc-recursive",
     ]
+    if link_dest is not None:
+        cmd.append(f"--link-dest={link_dest}")
     protected = [
         "/.local/share/opencode/opencode.db",
         "/.local/share/opencode/opencode.db-wal",

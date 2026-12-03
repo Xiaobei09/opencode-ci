@@ -283,5 +283,30 @@ class DeferredStageCleanupTest(unittest.TestCase):
             defer_remove_tree(".")
 
 
+class StagedApplyLinkTest(unittest.TestCase):
+    def test_staged_apply_hardlinks_the_home_tree(self) -> None:
+        # R3245: the stage and $HOME share a filesystem.  Applying must hardlink
+        # the staged tree instead of copying it; deleting the stage afterwards
+        # (R3242) only removes its names, the $HOME inodes stay.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage-env-g1"
+            home = stage / "home"
+            (home / ".config" / "opencode").mkdir(parents=True)
+            (home / ".config" / "opencode" / "opencode.json").write_text("{}", encoding="utf-8")
+            (home / "large.bin").write_bytes(b"x" * 4096)
+            dest = root / "home-live"
+            cfg = mock.Mock(home=dest, restore_env_deadline=60)
+            restore._apply_staged_env(cfg, stage)
+
+            self.assertEqual((dest / "large.bin").read_bytes(), b"x" * 4096)
+            self.assertEqual(
+                (dest / "large.bin").stat().st_ino,
+                (home / "large.bin").stat().st_ino,
+            )
+            shutil.rmtree(stage)
+            self.assertEqual((dest / "large.bin").read_bytes(), b"x" * 4096)
+
+
 if __name__ == "__main__":
     unittest.main()

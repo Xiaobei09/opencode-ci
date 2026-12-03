@@ -41,6 +41,7 @@ from snapshot.pack import (  # noqa: E402
     install_sqlite_file,
     reconstruct_db,
     recover_sqlite_install,
+    rsync_apply,
     tar_create,
 )
 from snapshot.util import SnapshotError, remove_tree, sha256_file  # noqa: E402
@@ -486,6 +487,54 @@ class TarLongWindowTest(unittest.TestCase):
                 (dest / "b" / "same.txt").read_bytes(),
             )
             self.assertEqual((dest / "small.txt").read_text(), "small\n")
+
+
+class RsyncApplyLinkDestTest(unittest.TestCase):
+    """R3245: applying the staged env must not copy the home tree again."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="rsync-link-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_link_dest_hardlinks_stage_and_survives_stage_delete(self) -> None:
+        src = self.tmp / "stage" / "home"
+        dest = self.tmp / "home"
+        (src / "nested").mkdir(parents=True)
+        (src / "a.txt").write_text("new", encoding="utf-8")
+        (src / "nested" / "b.txt").write_text("b", encoding="utf-8")
+        dest.mkdir()
+        (dest / "a.txt").write_text("old", encoding="utf-8")
+
+        rsync_apply(src, dest, install_db=False, link_dest=src)
+
+        self.assertEqual((dest / "a.txt").read_text(encoding="utf-8"), "new")
+        self.assertEqual((dest / "nested" / "b.txt").read_text(encoding="utf-8"), "b")
+        self.assertEqual(
+            os.stat(dest / "a.txt").st_ino, os.stat(src / "a.txt").st_ino
+        )
+        self.assertEqual(
+            os.stat(dest / "nested" / "b.txt").st_ino,
+            os.stat(src / "nested" / "b.txt").st_ino,
+        )
+
+        # R3242 deletes the stage after the bootstrap checks; hardlinks keep
+        # the $HOME bytes alive.
+        shutil.rmtree(src.parent)
+        self.assertEqual((dest / "a.txt").read_text(encoding="utf-8"), "new")
+        self.assertEqual((dest / "nested" / "b.txt").read_text(encoding="utf-8"), "b")
+
+    def test_copy_apply_keeps_a_separate_inode(self) -> None:
+        src = self.tmp / "stage" / "home"
+        dest = self.tmp / "home"
+        src.mkdir(parents=True)
+        (src / "a.txt").write_text("new", encoding="utf-8")
+
+        rsync_apply(src, dest, install_db=False)
+
+        self.assertEqual((dest / "a.txt").read_text(encoding="utf-8"), "new")
+        self.assertNotEqual(
+            os.stat(dest / "a.txt").st_ino, os.stat(src / "a.txt").st_ino
+        )
 
 
 class ArchiveErrorTest(unittest.TestCase):
