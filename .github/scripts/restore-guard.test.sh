@@ -212,6 +212,15 @@ ck "R3234 shallow 分叉边界按 origin 可服务判 slim，dry-run 探测不�
      && grep -Fq 'def test_shallow_head_behind_split_boundary_stays_slim' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'R3234' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3235（D9）：env_db 的 -12 在 2026-12-03 实测中比 -8 多花 10.4s，只省
+# 17.1MB（约 0.8s 上传+下载）。压缩级别必须锁在实测点，长窗口不能丢。
+ck "R3235 env_db 压缩级别按实测降到 8，长窗口仍保留" \
+  "$(grep -Fq 'DB_ZSTD_LEVEL = 8' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'DB_ZSTD_LONG_WINDOW = 27' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'R3235' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'R3235' "$HERE/../../docs/snapshot.md" \
+     && grep -Fq 'assertGreaterEqual(capture.DB_ZSTD_LEVEL, 7)' "$HERE/snapshot/tests/test_capture.py" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

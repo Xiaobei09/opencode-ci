@@ -36,10 +36,15 @@ from .util import (
 # different environment from the release fallback.
 # R3230: env_db is the largest release object (~268 MB at zstd -3 on
 # 2026-12-02).  The database is highly repetitive JSON, but level 3 only sees
-# the last few MiB.  Level 12 with a 128 MiB window measured 168.8 MB / 22.4 s
-# end to end on the same 1.25 GB database; level 19 reaches 141.7 MB but costs
-# ~3.5 min.  Keep the cheaper setting: upload savings outweigh the extra CPU.
-DB_ZSTD_LEVEL = 12
+# the last few MiB; the 128 MiB window is what captures repeats across the file.
+# R3235 re-measured the level curve on the 1.36 GB live DB (2026-12-03,
+# `-T0 --long=27`, compression only):
+#   -12 18.2s / 183,611,572 B    -9 14.1s / 195,237,142 B
+#    -8  7.8s / 200,743,733 B    -7  6.3s / 204,573,355 B
+# Level 8 saves ~10.4s of capture CPU for 17.1 MB more upload (about 0.3s with
+# four upload workers) and ~0.5s of restore download.  Level 7 saves another
+# 1.5s for 3.9 MB; keep 8 as the better size/time point.
+DB_ZSTD_LEVEL = 8
 DB_ZSTD_LONG_WINDOW = 27
 
 HOME_EXCLUDES: tuple[str, ...] = (

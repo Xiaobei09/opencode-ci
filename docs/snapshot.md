@@ -246,6 +246,21 @@ run `46966283508` 的 restore 步骤已用该包成功恢复。
 `snapshot/tests/test_pack.py` 做长窗口帧往返，`test_capture.py` 锁定 env_db
 必须把 level/window 传给压缩器。
 
+R3235 在 2026-12-03 的 1,358,155,776 B live DB 上重新测了 level 曲线
+（`zstd -T0 --long=27`，仅压缩）：
+
+| level | 耗时 | 体积 |
+| --- | --- | --- |
+| -12 | 18.2s | 183,611,572 B |
+| -9 | 14.1s | 195,237,142 B |
+| -8 | 7.8s | 200,743,733 B |
+| -7 | 6.3s | 204,573,355 B |
+
+level 8 比 level 12 少约 10.4s 捕获 CPU，只多 17.1MB 上传（4 并发约
+0.3s）与恢复下载（约 0.5s），因此生产从 -12 改为 -8；level 7 再省 1.5s
+但只多 3.9MB，收益接近，保留 8 作为余量。长窗口仍是标准 zstd 帧，恢复端
+无需改参数。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few
