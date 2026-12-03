@@ -190,7 +190,9 @@ class EnvDbCompressionTest(unittest.TestCase):
 
             self.assertEqual(calls["level"], capture.DB_ZSTD_LEVEL)
             self.assertEqual(calls["long_window"], capture.DB_ZSTD_LONG_WINDOW)
-            self.assertGreaterEqual(capture.DB_ZSTD_LEVEL, 7)
+            # R3241 pins the re-measured wall-time point; the long window is
+            # what carries the repetition win, not the numeric level.
+            self.assertEqual(capture.DB_ZSTD_LEVEL, 3)
             self.assertGreaterEqual(capture.DB_ZSTD_LONG_WINDOW, 27)
             self.assertEqual(section.label, "env_db")
             self.assertEqual(section.extra["db_bytes"], len(b"sqlite-ish payload"))

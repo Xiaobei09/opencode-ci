@@ -212,14 +212,14 @@ ck "R3234 shallow 分叉边界按 origin 可服务判 slim，dry-run 探测不�
      && grep -Fq 'def test_shallow_head_behind_split_boundary_stays_slim' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'R3234' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
-# R3235（D9）：env_db 的 -12 在 2026-12-03 实测中比 -8 多花 10.4s，只省
-# 17.1MB（约 0.8s 上传+下载）。压缩级别必须锁在实测点，长窗口不能丢。
-ck "R3235 env_db 压缩级别按实测降到 8，长窗口仍保留" \
-  "$(grep -Fq 'DB_ZSTD_LEVEL = 8' "$HERE/snapshot/capture.py" \
+# R3241（D9）：DB 长到 1.4GB 后 -8 实测 8.5-9.2s，-3 只要 3.3s 且只多
+# 27.6MiB（上传+下载约 0.8s）。压缩级别必须锁在实测点，长窗口不能丢。
+ck "R3241 env_db 压缩级别按实测降到 3，长窗口仍保留" \
+  "$(grep -Fq 'DB_ZSTD_LEVEL = 3' "$HERE/snapshot/capture.py" \
      && grep -Fq 'DB_ZSTD_LONG_WINDOW = 27' "$HERE/snapshot/capture.py" \
-     && grep -Fq 'R3235' "$HERE/snapshot/capture.py" \
-     && grep -Fq 'R3235' "$HERE/../../docs/snapshot.md" \
-     && grep -Fq 'assertGreaterEqual(capture.DB_ZSTD_LEVEL, 7)' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'R3241' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'R3241' "$HERE/../../docs/snapshot.md" \
+     && grep -Fq 'assertEqual(capture.DB_ZSTD_LEVEL, 3)' "$HERE/snapshot/tests/test_capture.py" \
      && echo 1 || echo 0)"
 # R3236（D9）：上传必须与捕获重叠，否则 publish 阶段独占传输时间。后台
 # 上传只是优化，publish 必须按远端尺寸复核，缺失/短包回退正常上传。

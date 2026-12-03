@@ -42,10 +42,16 @@ from .util import (
 # `-T0 --long=27`, compression only):
 #   -12 18.2s / 183,611,572 B    -9 14.1s / 195,237,142 B
 #    -8  7.8s / 200,743,733 B    -7  6.3s / 204,573,355 B
-# Level 8 saves ~10.4s of capture CPU for 17.1 MB more upload (about 0.3s with
-# four upload workers) and ~0.5s of restore download.  Level 7 saves another
-# 1.5s for 3.9 MB; keep 8 as the better size/time point.
-DB_ZSTD_LEVEL = 8
+# Level 8 saved ~10.4s of capture CPU for 17.1 MB more upload (about 0.3s with
+# four upload workers) and ~0.5s of restore download.
+# R3241 re-measured on the grown live DB (2026-12-03, warm backup file):
+#   -8 8.5-9.2s / 192.7MiB    -7 6.8s / 196.4MiB    -6 6.2s / 203.9MiB
+#   -5 5.1s / 209.8MiB        -4 4.0s / 217.7MiB    -3 3.3s / 220.3MiB
+#   -2 3.0s / 233.7MiB
+# Level 3 cuts 5.2-5.9s of capture CPU for 27.6MiB more upload (~0.4s with
+# four workers) and restore download (~0.4s); the 128MiB window still captures
+# the cross-file repetition, so level 3 is the better wall-time point.
+DB_ZSTD_LEVEL = 3
 DB_ZSTD_LONG_WINDOW = 27
 
 HOME_EXCLUDES: tuple[str, ...] = (
