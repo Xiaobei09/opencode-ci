@@ -520,6 +520,15 @@ env 捕获里；env 自身因 CPU 争用慢约 1s）。相对 R3248/R3249 线上
 **2.4–3.4s**。`CaptureOverlapTest` 增加了索引 fake 的 rendezvous 断言，
 旧顺序会在 5s 等待后失败。
 
+R3251 把 slim 目标的 `.git` 重建并行化。恢复时 `_apply_targets` 先搬入
+工作树，再逐个 `_rebuild_slim`（每个目标要 fetch origin、恢复本地分支和
+嵌套仓库）；13:51 生成上重建段实测 8.1s，四个目标互不依赖。改用
+`min(4, N)` worker 的线程池后，`_apply_targets` 9.5s → 7.3s，targets
+总耗时 **26.7s → 22.8s**，与并行的 env（~21.8s）基本打平；隔离恢复的
+body 仍是同一份 `git init`/fetch/refs 逻辑，任一 worker 失败都会在指纹
+循环前抛出，原有整体回滚不变。`TargetRebuildOverlapTest` 用 barrier 让
+两个目标互相等待，旧的串行循环 5s 后超时失败。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

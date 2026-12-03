@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -225,6 +226,50 @@ class BloblessRefFetchTest(unittest.TestCase):
             _git(repo, "show", f"{side}:big.bin").stdout,
             big,
         )
+
+
+class TargetRebuildOverlapTest(unittest.TestCase):
+    def test_slim_rebuilds_run_concurrently(self) -> None:
+        """R3251: independent slim targets rebuild in parallel.
+
+        Four serial origin fetches dominated the post-extract tail (8.1s on
+        the real 13:51 generation).  The fakes rendezvous on a barrier: with
+        the sequential loop the first call times out after 5s and fails.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            targets = root / "targets"
+            targets.mkdir()
+            cfg = Config.from_env(
+                home=root / "home",
+                sessions_dir=root / "sessions",
+                targets_dir=targets,
+                workspace=root / "ws",
+            )
+            stage = root / "stage"
+            names = ["alpha", "beta"]
+            index = {
+                "version": 1,
+                "snapshots": [
+                    {"dir": name, "mode": "dirtar-slim", "fp": ""} for name in names
+                ],
+            }
+            for name in names:
+                (stage / name).mkdir(parents=True)
+                (stage / name / "f.txt").write_text("x\n", encoding="utf-8")
+            barrier = threading.Barrier(len(names))
+            started: list[str] = []
+
+            def fake_rebuild(cfg, entry):
+                started.append(str(entry.get("dir") or ""))
+                barrier.wait(timeout=5)
+
+            with mock.patch.object(restore, "_rebuild_slim", side_effect=fake_rebuild), \
+                 mock.patch.object(restore, "_apply_target_aliases"), \
+                 mock.patch.object(restore, "fingerprint", return_value=""):
+                restore._apply_targets(cfg, stage, index)
+
+            self.assertEqual(sorted(started), names)
 
 
 if __name__ == "__main__":

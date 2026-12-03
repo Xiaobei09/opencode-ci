@@ -334,6 +334,13 @@ ck "R3248/R3250 targets+索引/env 并行捕获生产本体仍在（门禁自保
      && grep -Fq 'targets_future.result()' "$HERE/snapshotctl.py" \
      && grep -Fq 'refresh_fingerprints(cfg)' "$HERE/snapshotctl.py" \
      && echo 1 || echo 0)"
+# R3251（D6）：slim 目标重建并行；删掉重叠测试或退回顺序循环都要 FAIL。
+ck "R3251 slim 目标并行重建生产本体仍在（门禁自保护）" \
+  "$(grep -Fq 'class TargetRebuildOverlapTest(unittest.TestCase):' "$HERE/snapshot/tests/test_restore_blobless.py" \
+     && grep -Fq 'def test_slim_rebuilds_run_concurrently' "$HERE/snapshot/tests/test_restore_blobless.py" \
+     && grep -Fq 'thread_name_prefix="target-rebuild"' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'pool.submit(_rebuild_slim, cfg, entry)' "$HERE/snapshot/restore.py" \
+     && echo 1 || echo 0)"
 # R3249（D6）：DB 备份+压缩同 worker 且与 $HOME tar 重叠；删测试或退回
 # tar 结束后再压缩都要 FAIL。
 ck "R3249 env_db 压缩与 \$HOME tar 并行（门禁自保护）" \

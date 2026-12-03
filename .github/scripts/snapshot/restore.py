@@ -1028,9 +1028,25 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
             dst = cfg.targets_dir / str(entry["dir"])
             saved = _move_with_backup(src, dst, backup)
             moves.append((dst, saved))
-        for entry in available:
-            if str(entry.get("mode") or "").startswith("dirtar"):
-                _rebuild_slim(cfg, entry)
+        # R3251: rebuild the slim targets concurrently.  Each target is an
+        # independent checkout and the slow part is per-repo origin fetches and
+        # ref reconstruction; four workers overlap that network latency and git
+        # CPU instead of paying for four serial round trips.  A failure in any
+        # worker is re-raised here before the fingerprint loop, so the existing
+        # except block still rolls every moved workspace back.
+        rebuilds = [
+            entry
+            for entry in available
+            if str(entry.get("mode") or "").startswith("dirtar")
+        ]
+        if rebuilds:
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(rebuilds)),
+                thread_name_prefix="target-rebuild",
+            ) as pool:
+                futures = [pool.submit(_rebuild_slim, cfg, entry) for entry in rebuilds]
+                for future in futures:
+                    future.result()
         bad: list[str] = []
         strict = env_flag("SNAPSHOT_STRICT_TARGET_FP", False)
         for entry in available:
