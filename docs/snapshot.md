@@ -537,6 +537,19 @@ targets 包通常比 env 早约 7s 完成。现在 worker 的 `done()` 在返回
 targets 丢掉。`TargetPreuploadOverlapTest` 让 env 捕获等待 fake store 的
 第一次上传，旧的 join 后上传会 5s 超时。
 
+R3255 给 env-sync 的新鲜度判据加窗口。正常 run-end 的顺序是 release env
+先打包、env-sync 分支后提交：18:17:53 代实测 release `env_at=18:18:03`，
+分支 commit `18:18:08`，只新 5s。旧判据要求“严格更新”，于是每轮都选
+2.85GB 的 env-sync 分支，恢复要全量 clone（本段约 40s）再 apply 16.1s；
+而 230MiB 的 release 包同样来自这次 run-end。新判据只有分支比 release
+新超过 `ENV_SYNC_PREFER_RELEASE_WINDOW_S`（默认 120s）才值得 clone；窗口
+内优先 release。分支来自崩溃/旧轮、release 落后几分钟时仍会赢。若所有
+release 候选都因网络等非完整性原因失败，且分支不比 release 旧，则回退到
+分支，避免在分支可用时退回空 baseline；完整性失败仍 fail-closed。
+`test_branch_is_preferred_only_outside_the_release_window` 锁定窗口边界
+（+120s 不选、+121s 才选），`test_release_failure_falls_back_to_branch_inside_window`
+和 `..._does_not_fall_back_to_an_older_branch` 锁定回退方向。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

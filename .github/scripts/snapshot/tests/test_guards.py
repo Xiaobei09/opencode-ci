@@ -60,18 +60,102 @@ class FreshnessGuardTest(unittest.TestCase):
     def _candidate(epoch: int) -> EnvCandidate:
         return EnvCandidate(kind="new", label="test", epoch=epoch)
 
-    def test_branch_is_preferred_only_when_strictly_newer(self) -> None:
+    def test_branch_is_preferred_only_outside_the_release_window(self) -> None:
+        rel = [self._candidate(2000)]
         self.assertTrue(branch_is_preferred(BranchInfo(available=True, epoch=2000), []))
-        self.assertFalse(
-            branch_is_preferred(BranchInfo(available=True, epoch=2000), [self._candidate(2000)])
-        )
-        self.assertTrue(
-            branch_is_preferred(BranchInfo(available=True, epoch=2001), [self._candidate(2000)])
-        )
-        self.assertFalse(
-            branch_is_preferred(BranchInfo(available=True, epoch=1999), [self._candidate(2000)])
-        )
+        self.assertFalse(branch_is_preferred(BranchInfo(available=True, epoch=2000), rel))
+        # Direct callers keep the historical strict comparison unless they opt
+        # into a window.
+        self.assertTrue(branch_is_preferred(BranchInfo(available=True, epoch=2001), rel))
+        self.assertFalse(branch_is_preferred(BranchInfo(available=True, epoch=1999), rel))
+        # R3255: five seconds is run-end ordering noise, not freshness.  Only
+        # a branch beyond the window justifies the multi-GB clone.
+        self.assertFalse(branch_is_preferred(BranchInfo(available=True, epoch=2005), rel, 120))
+        self.assertFalse(branch_is_preferred(BranchInfo(available=True, epoch=2120), rel, 120))
+        self.assertTrue(branch_is_preferred(BranchInfo(available=True, epoch=2121), rel, 120))
         self.assertFalse(branch_is_preferred(BranchInfo(available=False, epoch=9999), []))
+
+    def test_release_is_chosen_inside_the_window(self) -> None:
+        now = int(time.time())
+        stage = self.tmp / "stage-env"
+        stage.mkdir()
+        with mock.patch(
+            "snapshot.restore.probe_branch",
+            return_value=BranchInfo(available=True, epoch=now - 5),
+        ), mock.patch(
+            "snapshot.restore.collect_env_candidates",
+            return_value=[self._candidate(now - 10)],
+        ), mock.patch(
+            "snapshot.restore._stage_new_env", return_value=stage
+        ), mock.patch(
+            "snapshot.restore._apply_staged_env"
+        ), mock.patch(
+            "snapshot.restore.token_overlay_api"
+        ), mock.patch(
+            "snapshot.restore.guard_bridge_version"
+        ), mock.patch(
+            "snapshot.restore.defer_remove_tree"
+        ), mock.patch(
+            "snapshot.restore._apply_branch_source"
+        ) as branch_source:
+            source = restore_env(self.cfg)
+        self.assertIn("test", source)
+        branch_source.assert_not_called()
+
+    def test_release_failure_falls_back_to_branch_inside_window(self) -> None:
+        now = int(time.time())
+        with mock.patch(
+            "snapshot.restore.probe_branch",
+            return_value=BranchInfo(available=True, epoch=now - 5),
+        ), mock.patch(
+            "snapshot.restore.collect_env_candidates",
+            return_value=[self._candidate(now - 10)],
+        ), mock.patch(
+            "snapshot.restore._stage_new_env",
+            side_effect=SnapshotError("network unavailable"),
+        ), mock.patch(
+            "snapshot.restore._apply_branch_source",
+            return_value="env-sync (abc, age 1min)",
+        ) as branch_source, mock.patch(
+            "snapshot.restore.guard_bridge_version"
+        ):
+            self.assertEqual(restore_env(self.cfg), "env-sync (abc, age 1min)")
+        branch_source.assert_called_once()
+
+    def test_release_failure_does_not_fall_back_to_an_older_branch(self) -> None:
+        now = int(time.time())
+        with mock.patch(
+            "snapshot.restore.probe_branch",
+            return_value=BranchInfo(available=True, epoch=now - 20),
+        ), mock.patch(
+            "snapshot.restore.collect_env_candidates",
+            return_value=[self._candidate(now - 10)],
+        ), mock.patch(
+            "snapshot.restore._stage_new_env",
+            side_effect=SnapshotError("network unavailable"),
+        ), mock.patch(
+            "snapshot.restore._apply_branch_source"
+        ) as branch_source:
+            self.assertEqual(restore_env(self.cfg), "bootstrap")
+        branch_source.assert_not_called()
+
+    def test_release_integrity_failure_stays_fail_closed(self) -> None:
+        now = int(time.time())
+        with mock.patch(
+            "snapshot.restore.probe_branch",
+            return_value=BranchInfo(available=True, epoch=now - 5),
+        ), mock.patch(
+            "snapshot.restore.collect_env_candidates",
+            return_value=[self._candidate(now - 10)],
+        ), mock.patch(
+            "snapshot.restore._stage_new_env",
+            side_effect=IntegrityError("database is corrupt"),
+        ), mock.patch(
+            "snapshot.restore._apply_branch_source"
+        ) as branch_source:
+            with self.assertRaises(SnapshotError):
+                restore_env(self.cfg)
+        branch_source.assert_not_called()
 
     def test_unknown_branch_freshness_still_attempts_the_branch(self) -> None:
         unknown = BranchInfo(available=True, epoch=0, reason="probe unknown")

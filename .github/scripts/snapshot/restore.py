@@ -467,7 +467,11 @@ def release_epoch(candidates: Sequence[EnvCandidate]) -> int:
     return max((candidate.epoch for candidate in candidates), default=0)
 
 
-def branch_is_preferred(branch: BranchInfo, candidates: Sequence[EnvCandidate]) -> bool:
+def branch_is_preferred(
+    branch: BranchInfo,
+    candidates: Sequence[EnvCandidate],
+    window_s: int = 0,
+) -> bool:
     if not branch.available:
         return False
     # A failed/partial freshness probe (epoch 0) must not silently prefer an
@@ -477,10 +481,17 @@ def branch_is_preferred(branch: BranchInfo, candidates: Sequence[EnvCandidate]) 
     if not branch.epoch:
         return True
     rel = release_epoch(candidates)
+    if not rel:
+        return True
     # R2904: when the release was packed at least as recently as the branch
-    # tip, it is the cheaper and equally fresh source.  Only a strictly newer
-    # branch justifies the multi-hundred-MB clone.
-    return not rel or branch.epoch > rel
+    # tip, it is the cheaper and equally fresh source.
+    # R3255: at a normal run end the release is packed *before* the env-sync
+    # branch commit (e.g. 18:18:03 vs 18:18:08), so a strict `>` picked the
+    # branch by five seconds and paid a 2.85GB clone instead of the 230MiB
+    # release.  Only a branch that is newer by more than the window is a
+    # meaningful freshness advantage; a branch from an old/crashed run still
+    # wins because the release is then minutes or hours older.
+    return branch.epoch > rel + max(0, window_s)
 
 
 def release_fallback_allowed(cfg: Config, branch: BranchInfo, rel_epoch: int) -> bool:
@@ -568,7 +579,8 @@ def restore_env(cfg: Config) -> str:
     rel_epoch = release_epoch(candidates)
     branch_error: Exception | None = None
 
-    if branch_is_preferred(branch, candidates):
+    window_s = int(getattr(cfg, "env_sync_prefer_release_window_s", 0) or 0)
+    if branch_is_preferred(branch, candidates, window_s):
         try:
             source = _apply_branch_source(cfg, branch)
             guard_bridge_version(cfg)
@@ -587,9 +599,11 @@ def restore_env(cfg: Config) -> str:
                     "availability-over-freshness trade-off."
                 ) from exc
     elif branch.available and candidates:
+        newer = branch.epoch - rel_epoch
         log(
-            f"env-sync branch is not newer than the release "
-            f"(branch commit {branch.commit[:12] or '?'}); using release packages"
+            f"env-sync branch is not newer enough than the release "
+            f"(branch commit {branch.commit[:12] or '?'}, delta={newer}s, "
+            f"window={window_s}s); using release packages"
         )
 
     if not candidates:
@@ -640,6 +654,24 @@ def restore_env(cfg: Config) -> str:
                     defer_remove_tree(stage)
                 else:
                     remove_tree(stage)
+    # R3255: the release is now preferred inside the freshness window, so a
+    # transient release failure must not silently boot the baseline while a
+    # verified branch from the same run end is available.  Only retry a branch
+    # that is not older than the release; an older branch would overwrite
+    # newer state.  Integrity failures stay fail-closed as before.
+    if (
+        branch_error is None
+        and branch.available
+        and branch.epoch >= rel_epoch
+        and not integrity_failure
+    ):
+        warn("all release env candidates failed; falling back to the env-sync branch")
+        try:
+            source = _apply_branch_source(cfg, branch)
+            guard_bridge_version(cfg)
+            return source
+        except Exception as exc:  # noqa: BLE001
+            warn(f"env-sync fallback after release failure failed: {exc}")
     if integrity_failure:
         # A checksum/size/quick_check failure is not an availability problem.
         # Booting the baseline would hide tampering or a truncated object, so

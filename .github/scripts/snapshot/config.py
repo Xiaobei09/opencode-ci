@@ -36,6 +36,11 @@ class Config:
     env_full_capture: str
     env_sync_enabled: bool
     env_sync_max_age_min: int
+    # R3255: a branch tip that is only seconds newer than the release is the
+    # normal run-end ordering (release packed first, branch commit last).
+    # Preferring it costs a multi-GB clone for no meaningful freshness.  The
+    # branch must beat the release by more than this window to justify it.
+    env_sync_prefer_release_window_s: int
     clone_timeout: float
     seed_fetch_timeout: float
     clone_attempts: int
@@ -116,6 +121,9 @@ class Config:
             env_full_capture=full,
             env_sync_enabled=not env_flag("SNAPSHOT_DISABLE_ENV_SYNC", False),
             env_sync_max_age_min=int(env.get("ENV_SYNC_MAX_AGE_MIN") or "1440"),
+            env_sync_prefer_release_window_s=max(
+                0, int(env.get("ENV_SYNC_PREFER_RELEASE_WINDOW_S") or "120")
+            ),
             clone_timeout=clone_timeout,
             # The incremental fetch only transfers the delta; keep the tighter
             # historical bound instead of inheriting the full-clone timeout.
