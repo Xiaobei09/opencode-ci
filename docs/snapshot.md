@@ -281,6 +281,17 @@ tar 完全遮住；DB 压缩仍在 backup 完成后串行（约 9.3–9.8s，含
 未返回”，退回顺序实现会超时失败。backup 失败现在会在 tar 结束后抛出，
 失败轮多花一次 tar 时间，但正常轮稳定省约 6s。
 
+R3238 让 run-end 的 env-sync push 与本地捕获并行。`SNAPSHOT_ENV_FULL_CAPTURE=always`
+时 pack 方案与 push 结果无关，所以 push 放进后台 worker，$HOME tar/DB、
+records、targets 同时进行，直到写 manifest 前才 join；push 失败仍用本地
+捕获的 release env 兜底并记 `live-home`，成功则标成 `live-home-after-sync`。
+`auto` 轮保持串行，因为是否 carry 取决于 push 结果。2026-12-03 的 run-end
+顺序是 env-sync 20.6s + capture 49.6s（优化前），并行后 push 基本完全被
+capture 遮住，预计快照尾段再省约 19–20s。
+`test_snapshot.test_always_mode_overlaps_env_sync_with_capture` 让假 bridge
+脚本只在 build 目录已出现时才成功，退回串行会超时并把 env_source 留在
+`live-home`。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few

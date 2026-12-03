@@ -245,6 +245,17 @@ ck "R3237 DB 备份与 home tar 并行，失败仍等 worker 收尾" \
      && grep -Fq 'def test_tar_runs_while_the_db_backup_waits' "$HERE/snapshot/tests/test_capture.py" \
      && grep -Fq 'R3237' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3238（D9）：always 轮的 env-sync push 不能串在捕获前面；auto 轮必须保持
+# 串行，因为 carry 方案依赖 push 结果。join 必须晚于 records/targets。
+ck "R3238 always 轮 env-sync 与捕获并行，auto 轮仍串行" \
+  "$(grep -Fq 'R3238' "$HERE/snapshotctl.py" \
+     && grep -Fq 'thread_name_prefix="env-sync"' "$HERE/snapshotctl.py" \
+     && grep -Fq 'sync_future = sync_pool.submit(_run_env_sync, cfg)' "$HERE/snapshotctl.py" \
+     && grep -Fq 'if sync_future is None:' "$HERE/snapshotctl.py" \
+     && grep -Fq 'if sync_ok and env_source == "live-home":' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def test_always_mode_overlaps_env_sync_with_capture' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'R3238' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

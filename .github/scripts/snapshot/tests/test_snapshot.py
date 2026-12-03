@@ -265,6 +265,41 @@ class SnapshotFlowTest(unittest.TestCase):
         )
         self.assertEqual({e["dir"] for e in restored_index["snapshots"]}, {"alpha", "beta"})
 
+    def test_always_mode_overlaps_env_sync_with_capture(self) -> None:
+        # R3238: the run-end push must not serialise in front of the local
+        # pack.  The fake bridge script only succeeds if the build directory
+        # appears while it is still running; a sequential sync would time out
+        # and leave env_source at "live-home".
+        script = self.sessions / "opencode/config/scripts/env-sync.sh"
+        script.parent.mkdir(parents=True)
+        marker = self.state / "sync-saw-build"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "for _ in $(seq 1 100); do\n"
+            f"  if compgen -G '{self.state}/build-*' >/dev/null; then\n"
+            f"    touch '{marker}'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "  sleep 0.1\n"
+            "done\n"
+            "echo 'capture never started' >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+
+        proc = self.publish(
+            extra_env={
+                "SNAPSHOT_ENV_FULL_CAPTURE": "always",
+                "SNAPSHOT_DISABLE_ENV_SYNC": "0",
+            }
+        )
+        text = proc.stdout + proc.stderr
+        self.assertIn("run-end env-sync ok", text)
+        self.assertTrue(marker.is_file(), text)
+        newest = self.manifests()[0]
+        self.assertEqual(newest["sources"]["env"], "live-home-after-sync")
+
     def test_snapshot_prunes_stale_repo_bundles_before_capture(self) -> None:
         # R3192: repo-bundle archives are per-run notifications.  Keeping every
         # historical archive inflated the branch tip and the release env by

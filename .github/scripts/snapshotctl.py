@@ -451,19 +451,47 @@ def cmd_snapshot(cfg: Config, args) -> int:
             warn(f"repo bundle prune failed: {exc}")
 
     sync_ok = False
-    if not args.skip_env_sync:
-        sync_ok = _run_env_sync(cfg)
     branch_commit = ""
-    if sync_ok:
-        try:
-            branch_commit = _env_sync_commit(cfg)
-        except Exception as exc:  # noqa: BLE001 - provenance only
-            warn(f"could not record the env-sync branch commit: {exc}")
-    print(
-        f"snapshot timing: env-sync {'ok' if sync_ok else 'not durable'} "
-        f"({time.monotonic() - started:.1f}s)",
-        flush=True,
-    )
+    sync_t0 = time.monotonic()
+    # R3238: in `always` mode the release env is packed regardless of the
+    # push outcome, so env-sync does not gate the capture plan.  Run the
+    # 20s branch push in a worker and let $HOME capture, records and targets
+    # proceed underneath it.  `auto` still waits: carry depends on sync_ok.
+    sync_pool: ThreadPoolExecutor | None = None
+    sync_future: Future | None = None
+    if cfg.env_full_capture == "always" and cfg.env_sync_enabled and not args.skip_env_sync:
+        sync_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="env-sync")
+        sync_future = sync_pool.submit(_run_env_sync, cfg)
+    elif not args.skip_env_sync:
+        sync_ok = _run_env_sync(cfg)
+
+    def finish_env_sync() -> bool:
+        nonlocal sync_ok, branch_commit
+        if sync_future is not None:
+            try:
+                sync_ok = sync_future.result()
+            except Exception as exc:  # noqa: BLE001 - fallback capture still runs
+                warn(f"env-sync worker failed: {exc}")
+                sync_ok = False
+        if sync_ok:
+            try:
+                branch_commit = _env_sync_commit(cfg)
+            except Exception as exc:  # noqa: BLE001 - provenance only
+                warn(f"could not record the env-sync branch commit: {exc}")
+        elapsed = (
+            time.monotonic() - sync_t0
+            if sync_future is not None
+            else time.monotonic() - started
+        )
+        print(
+            f"snapshot timing: env-sync {'ok' if sync_ok else 'not durable'} "
+            f"({elapsed:.1f}s)",
+            flush=True,
+        )
+        return sync_ok
+
+    if sync_future is None:
+        finish_env_sync()
 
     store = ReleaseStore(cfg)
     try:
@@ -660,6 +688,14 @@ def cmd_snapshot(cfg: Config, args) -> int:
             raise SnapshotError("nothing was captured (no env and no targets)")
         phase("capture", phase_t0)
 
+        # R3238: join the background push only now, after env/records/targets
+        # have used its 20s window.  A failed push still leaves the fresh
+        # release env usable, exactly like the sequential path.
+        if sync_future is not None:
+            finish_env_sync()
+            if sync_ok and env_source == "live-home":
+                env_source = "live-home-after-sync"
+
         manifest = Manifest(
             generation=generation,
             created_at=_now(),
@@ -746,6 +782,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
         )
         return 0
     finally:
+        # R3238: a worker that never reached the join must not outlive the
+        # process (or the branch marker it may still be writing).
+        if sync_pool is not None:
+            sync_pool.shutdown(wait=True, cancel_futures=True)
         # R3236: never delete the staging tree while a background upload is
         # still reading a part.  settle_uploads() has already drained the pool
         # on the success path, so this is only a real wait when capture failed.
