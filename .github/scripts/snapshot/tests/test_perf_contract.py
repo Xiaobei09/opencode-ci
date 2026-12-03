@@ -117,6 +117,61 @@ class StageConcurrencyTest(unittest.TestCase):
             self.assertEqual(sorted(seen), ["decompress", "extract"])
             self.assertTrue((stage / "opencode.db.sha256").is_file())
 
+    def test_db_download_starts_while_home_extract_runs(self) -> None:
+        # R3243: env_db used to be downloaded before extraction started, which
+        # added its network time to the restore critical path.  The DB download
+        # must now overlap the (much longer) home tar extraction.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            extract_started = threading.Event()
+            order: list[str] = []
+
+            def fake_extract(parts, home, fmt, **kwargs):
+                order.append("extract")
+                (home / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+                extract_started.set()
+                time.sleep(0.05)
+
+            def fake_decompress(parts, out, codec):
+                order.append("decompress")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"db")
+
+            def fake_download(section, dest_dir):
+                if section.label == "env":
+                    order.append("env-download")
+                else:
+                    self.assertEqual(section.label, "env_db")
+                    self.assertTrue(
+                        extract_started.wait(5),
+                        "env_db download must start after home extraction begins",
+                    )
+                    order.append("db-download")
+                return []
+
+            manifest = mock.Mock(generation="20261202T141542Z-r1-a1-abcdef")
+            manifest.env = Section(label="env", state="complete", format="tar.zst", parts=[])
+            manifest.env_db = Section(label="env_db", state="complete", format="zstd", parts=[])
+            candidate = mock.Mock(manifest=manifest)
+            candidate.store.download_section.side_effect = fake_download
+            cfg = mock.Mock(state_dir=root / "state")
+            cfg.path.return_value = stage
+
+            with mock.patch.object(restore, "extract_tar", side_effect=fake_extract), \
+                 mock.patch.object(restore, "_decompress_parts", side_effect=fake_decompress), \
+                 mock.patch.object(restore, "sha256_file", return_value="0" * 64), \
+                 mock.patch.object(
+                     restore, "sqlite_quick_check", return_value=(True, "ok")
+                 ):
+                result = restore._stage_new_env(cfg, candidate)
+
+            self.assertEqual(result, stage)
+            self.assertEqual(
+                order,
+                ["env-download", "extract", "db-download", "decompress"],
+            )
+
 
 class DeferredStageCleanupTest(unittest.TestCase):
     """R3242: a successful restore must not wait for the 1.5GB stage delete."""

@@ -284,7 +284,6 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         ensure_dir(cfg.state_dir)
         require_space(cfg.state_dir, total * 2 + (256 << 20), "env restore staging")
         home_parts = candidate.store.download_section(manifest.env, stage / "download")
-        db_parts = candidate.store.download_section(manifest.env_db, stage / "download-db")
         home = ensure_dir(stage / "home")
         t0 = time.monotonic()
         db_file = stage / "opencode.db"
@@ -293,6 +292,11 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         # earlier; the later install rename otherwise blocks on that writeback
         # for seconds.  Both legs are bounded subprocesses and a failure in
         # either is re-raised before anything reaches $HOME.
+        #
+        # R3243: the DB download (~173-221MiB) used to finish before the home
+        # extraction started.  Start unpacking the home archive first and fetch
+        # the DB while it runs; the DB download then hides under the much longer
+        # tar extraction instead of adding to the restore critical path.
         with ThreadPoolExecutor(max_workers=2) as pool:
             home_future = pool.submit(
                 extract_tar,
@@ -300,6 +304,9 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
                 home,
                 manifest.env.format,
                 label="env home extract",
+            )
+            db_parts = candidate.store.download_section(
+                manifest.env_db, stage / "download-db"
             )
             db_future = pool.submit(
                 _decompress_parts, db_parts, db_file, manifest.env_db.format
