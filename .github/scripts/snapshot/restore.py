@@ -799,6 +799,7 @@ def _slim_fallback_commit(repo: Path, message: str) -> None:
 def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
     name = str(entry["dir"])
     target = cfg.targets_dir / name
+    started = time.monotonic()
     if not target.is_dir():
         raise SnapshotError(f"slim target {name} missing after extraction")
     bundle_root = cfg.sessions_dir / "workspace-snapshots"
@@ -866,6 +867,7 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
         sub = target / nd
         if not sub.is_dir() or (sub / ".git").exists():
             continue
+        nested_t0 = time.monotonic()
         remote = str(nested.get("repo") or "")
         branch = str(nested.get("branch") or "")
         commit = str(nested.get("commit") or "")
@@ -918,6 +920,8 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
                         f"nested slim target {name}/{nd}: bundled current commit is missing: {commit[:12]}"
                     )
                 _slim_attach(sub, commit, branch, origin_tracking=False)
+        log(f"target rebuild {name}/{nd}: {time.monotonic() - nested_t0:.1f}s")
+    log(f"target rebuild {name}: {time.monotonic() - started:.1f}s")
 
 
 ALIASES_NAME = "aliases.json"
@@ -1023,11 +1027,13 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
             )
         if not available:
             raise SnapshotError("target archive contains none of the indexed workspaces")
+        move_t0 = time.monotonic()
         for entry in available:
             src = stage / str(entry["dir"])
             dst = cfg.targets_dir / str(entry["dir"])
             saved = _move_with_backup(src, dst, backup)
             moves.append((dst, saved))
+        log(f"targets moved in {time.monotonic() - move_t0:.1f}s")
         # R3251: rebuild the slim targets concurrently.  Each target is an
         # independent checkout and the slow part is per-repo origin fetches and
         # ref reconstruction; four workers overlap that network latency and git
@@ -1040,6 +1046,7 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
             if str(entry.get("mode") or "").startswith("dirtar")
         ]
         if rebuilds:
+            rebuild_t0 = time.monotonic()
             with ThreadPoolExecutor(
                 max_workers=min(4, len(rebuilds)),
                 thread_name_prefix="target-rebuild",
@@ -1047,8 +1054,10 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
                 futures = [pool.submit(_rebuild_slim, cfg, entry) for entry in rebuilds]
                 for future in futures:
                     future.result()
+            log(f"target rebuilds finished in {time.monotonic() - rebuild_t0:.1f}s")
         bad: list[str] = []
         strict = env_flag("SNAPSHOT_STRICT_TARGET_FP", False)
+        fp_t0 = time.monotonic()
         for entry in available:
             name = str(entry["dir"])
             want = str(entry.get("fp") or "")
@@ -1059,6 +1068,7 @@ def _apply_targets(cfg: Config, stage: Path, index: dict[str, Any]) -> None:
                 bad.append(f"{name} index={want[:12]} packed={got[:12]}")
                 entry["fp"] = got
                 entry["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log(f"target fingerprints checked in {time.monotonic() - fp_t0:.1f}s")
         if bad:
             message = "restored target fingerprint differs from the index: " + "; ".join(bad[:6])
             if strict:
@@ -1170,6 +1180,7 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
             "records extraction",
         )
         if manifest.records:
+            stage_t0 = time.monotonic()
             _stage_section(
                 candidate.store,
                 manifest.records,
@@ -1177,6 +1188,7 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
                 rec_root,
                 "records",
             )
+            log(f"records staged in {time.monotonic() - stage_t0:.1f}s")
         elif (cfg.sessions_dir / "workspace-snapshots/index.json").is_file():
             # A targets-only generation is unusual (save step always writes
             # records).  The live index is still a safe manifest of what the
@@ -1187,6 +1199,7 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
                 rec_root / "workspace-snapshots/index.json",
             )
         if manifest.targets:
+            stage_t0 = time.monotonic()
             _stage_section(
                 candidate.store,
                 manifest.targets,
@@ -1194,6 +1207,7 @@ def _stage_new_targets(cfg: Config, candidate: TargetCandidate) -> TargetStage:
                 tgt_root,
                 "targets",
             )
+            log(f"targets staged in {time.monotonic() - stage_t0:.1f}s")
     except BaseException:
         remove_tree(rec_root)
         remove_tree(tgt_root)
@@ -1308,7 +1322,9 @@ def restore_targets(cfg: Config) -> bool:
                 log(f"records applied from {candidate.label} (no target workspaces)")
                 return True
             # Apply records first (the index), then workspaces transactionally.
+            rec_t0 = time.monotonic()
             rec_moves, rec_backup = _apply_records(cfg, stage.records)
+            log(f"records applied in {time.monotonic() - rec_t0:.1f}s")
             try:
                 index = load_index(cfg)
                 _apply_targets(cfg, stage.targets, index)
