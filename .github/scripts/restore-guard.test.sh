@@ -256,6 +256,14 @@ ck "R3238 always 轮 env-sync 与捕获并行，auto 轮仍串行" \
      && grep -Fq 'def test_always_mode_overlaps_env_sync_with_capture' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3238' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3239（D9）：refresh_fingerprints 不会重判 dirtar→slim；pre-pack 索引
+# 缺失/过旧时必须整表重建，否则 R3234 的 slim 结果会被旧模式覆盖。
+ck "R3239 pre-pack 索引过旧时整表重建，正常路径仍只 refresh" \
+  "$(grep -Fq 'R3239' "$HERE/snapshotctl.py" \
+     && grep -Fq 'index_age > 600' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def test_stale_prepack_index_forces_full_rebuild' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'R3239' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

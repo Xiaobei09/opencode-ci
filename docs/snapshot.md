@@ -292,6 +292,14 @@ capture 遮住，预计快照尾段再省约 19–20s。
 脚本只在 build 目录已出现时才成功，退回串行会超时并把 env_source 留在
 `live-home`。
 
+R3239 补上 pre-pack 索引缺失时的自愈：`refresh_fingerprints` 只对已经是
+slim 的条目重判 slim 条件，`dirtar → dirtar-slim` 的翻转只发生在
+`index_targets`。若 workflow 的 `save-workspace-snapshots.sh` 没跑或失败
+（索引超过 10 分钟），快照内必须整表重建，否则 R3234 修好的浅克隆分叉
+仍会按旧 `dirtar` 模式打进 400MB `.git`。正常路径索引只有几秒，仍走
+refresh，不增加开销。`test_snapshot.test_stale_prepack_index_forces_full_rebuild`
+把索引 mtime 拨旧一小时，断言出现 `index target ...` 且没有 `refresh fp ...`。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few

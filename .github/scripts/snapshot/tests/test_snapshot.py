@@ -300,6 +300,24 @@ class SnapshotFlowTest(unittest.TestCase):
         newest = self.manifests()[0]
         self.assertEqual(newest["sources"]["env"], "live-home-after-sync")
 
+    def test_stale_prepack_index_forces_full_rebuild(self) -> None:
+        # R3239: refresh_fingerprints never re-plans a dirtar entry, so a
+        # skipped pre-pack save would keep the 400MB .git classification.  An
+        # index older than the fast-path window must rebuild from scratch.
+        proc = self.run_cli("save-workspace")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        old = time.time() - 3600
+        os.utime(index_path, (old, old))
+
+        proc = self.run_cli(
+            "snapshot", extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "always"}
+        )
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("index target alpha", text)
+        self.assertNotIn("refresh fp alpha", text)
+
     def test_snapshot_prunes_stale_repo_bundles_before_capture(self) -> None:
         # R3192: repo-bundle archives are per-run notifications.  Keeping every
         # historical archive inflated the branch tip and the release env by

@@ -635,13 +635,22 @@ def cmd_snapshot(cfg: Config, args) -> int:
         index: dict = {"snapshots": []}
         try:
             index_path = cfg.sessions_dir / "workspace-snapshots/index.json"
-            if not index_path.is_file() or not (load_index(cfg).get("snapshots") or []):
-                # R2960：workflow 可能留下一个空 index；不能当成「已索引」，
-                # 否则 targets 段会被静默丢弃。
+            try:
+                index_age = time.time() - index_path.stat().st_mtime
+            except OSError:
+                index_age = float("inf")
+            if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
+                # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
+                # 条件，dirtar→slim 的翻转只发生在 index_targets。若 workflow
+                # 的 pre-pack save 没跑（索引超过 10 分钟），必须整表重建，否则
+                # R3234 修好的浅克隆分叉仍会按旧 dirtar 模式打包 400MB .git。
+                # R2960：空 index 也要重建，不能当成「已索引」，否则 targets
+                # 段会被静默丢弃。
                 index_targets(cfg)
             else:
-                # The workflow normally ran save-workspace earlier.  Re-hash now
-                # so a file appended during env-sync is represented by the tar.
+                # The workflow normally ran save-workspace seconds earlier.
+                # Re-hash now so a file appended during env-sync is represented
+                # by the tar.
                 refresh_fingerprints(cfg)
             index = load_index(cfg)
             target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)
