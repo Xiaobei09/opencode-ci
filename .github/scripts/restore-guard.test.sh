@@ -341,6 +341,14 @@ ck "R3251 slim 目标并行重建生产本体仍在（门禁自保护）" \
      && grep -Fq 'thread_name_prefix="target-rebuild"' "$HERE/snapshot/restore.py" \
      && grep -Fq 'pool.submit(_rebuild_slim, cfg, entry)' "$HERE/snapshot/restore.py" \
      && echo 1 || echo 0)"
+# R3253（D6）：targets 预上传在打包 worker 内启动；退回 join 之后再上传要 FAIL。
+ck "R3253 targets 预上传在 worker 内启动（门禁自保护）" \
+  "$(grep -Fq 'target preupload submission failed' "$HERE/snapshotctl.py" \
+     && grep -Fq 'preupload(section)' "$HERE/snapshotctl.py" \
+     && ! grep -Fq 'preupload(targets_section)' "$HERE/snapshotctl.py" \
+     && grep -Fq 'class TargetPreuploadOverlapTest(unittest.TestCase):' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'def test_targets_preupload_starts_during_env_capture' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && echo 1 || echo 0)"
 # R3249（D6）：DB 备份+压缩同 worker 且与 $HOME tar 重叠；删测试或退回
 # tar 结束后再压缩都要 FAIL。
 ck "R3249 env_db 压缩与 \$HOME tar 并行（门禁自保护）" \

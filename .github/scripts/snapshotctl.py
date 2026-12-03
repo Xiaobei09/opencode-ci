@@ -600,6 +600,19 @@ def cmd_snapshot(cfg: Config, args) -> int:
         def done(section: Section | None) -> tuple[
             Section | None, str, list[dict], str
         ]:
+            # R3253: the target package is usually ready ~7s before the env
+            # capture (targets pack 8s vs env 15s).  Submit its pages here so
+            # the 104MiB upload hides under the rest of the env capture instead
+            # of starting only after the join.  A submission failure is not a
+            # capture failure: settle_uploads() warns and publish() retries.
+            if section is not None:
+                try:
+                    preupload(section)
+                except Exception as exc:  # noqa: BLE001 - publish owns the retry
+                    warn(
+                        f"target preupload submission failed ({exc}); "
+                        "publish will retry"
+                    )
             return section, target_fp, target_entries, target_mode
 
         if not target_entries:
@@ -713,10 +726,9 @@ def cmd_snapshot(cfg: Config, args) -> int:
             warn(f"targets capture failed ({exc}); publishing without targets")
         finally:
             targets_pool.shutdown(wait=True)
-        # R3246: targets used to be the only packed section left for publish()
-        # to upload synchronously.  Start its pages in the background now, so
-        # the transfer overlaps the manifest write and remote-size checks.
-        preupload(targets_section)
+        # R3253: the target worker already submitted its pages via done().
+        # preupload() is not idempotent (it would upload every part twice), so
+        # do not call it again here.
 
         # -------------------------------------------------------------- records
         # Records are independent of env completeness.  A failure here must not

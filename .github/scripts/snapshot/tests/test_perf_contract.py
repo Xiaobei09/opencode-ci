@@ -446,5 +446,137 @@ class CaptureOverlapTest(unittest.TestCase):
         self.assertEqual(labels, {"env", "env_db", "targets", "records"})
 
 
+class TargetPreuploadOverlapTest(unittest.TestCase):
+    def test_targets_preupload_starts_during_env_capture(self) -> None:
+        """R3253: target pages upload while the env capture is still running.
+
+        fake_env records whether the fake store's _upload_batch fired within
+        5s.  With the R3246 post-join preupload it records False; with the
+        worker-side preupload it records True.  The result is asserted after
+        cmd_snapshot returns so an env-capture failure cannot mask it.
+        """
+        import snapshotctl
+        from snapshot.config import Config
+        from snapshot.manifest import Part, Section
+
+        tmp = Path(tempfile.mkdtemp(prefix="preupload-overlap-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, sessions, targets, state = (
+            tmp / "home",
+            tmp / "sessions",
+            tmp / "targets",
+            tmp / "state",
+        )
+        for path in (home, sessions, targets, state):
+            path.mkdir(parents=True)
+
+        env_started = threading.Event()
+        upload_started = threading.Event()
+        env_observations: list[bool] = []
+
+        def section(label: str, parts: list[Part] | None = None) -> Section:
+            return Section(
+                label=label,
+                state="packed",
+                format="tar.zst",
+                parts=list(parts or []),
+            )
+
+        def fake_env(cfg, build, on_home_packed=None):
+            env_started.set()
+            env_observations.append(upload_started.wait(5))
+            return section("env"), section("env_db")
+
+        def fake_targets(cfg, index, build):
+            self.assertTrue(env_started.wait(5), "env capture never started")
+            (build.assets / "g.targets.000.zst").write_bytes(b"x")
+            return build.add(
+                section(
+                    "targets",
+                    [Part(name="g.targets.000.zst", bytes=1, sha256="0" * 64)],
+                )
+            )
+
+        class FakeStore:
+            def __init__(self, cfg):
+                self.published = None
+                self.uploads: list[str] = []
+
+            def valid_manifests(self, limit=4):
+                return []
+
+            def ensure_release(self):
+                pass
+
+            def _upload_batch(self, paths):
+                self.uploads.extend(str(path) for path in paths)
+                upload_started.set()
+
+            def publish(self, manifest, manifest_path, assets, preuploaded=None):
+                self.published = manifest
+
+            def prune(self, keep):
+                pass
+
+        store = FakeStore(None)
+        args = mock.Mock(no_prune=True, skip_env_sync=True)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SNAPSHOT_DISABLE_ENV_SYNC": "1",
+                "SNAPSHOT_ENV_FULL_CAPTURE": "auto",
+                "SNAPSHOT_STATE_DIR": str(state),
+                "SESSIONS_REPO": "fake/repo",
+            },
+        ):
+            cfg = Config.from_env(
+                home=home,
+                sessions_dir=sessions,
+                targets_dir=targets,
+                workspace=SCRIPTS.parent,
+            )
+            with (
+                mock.patch.object(snapshotctl, "require_tools"),
+                mock.patch.object(snapshotctl, "_privacy_check"),
+                mock.patch.object(snapshotctl, "_repo_bundle_keep", return_value=0),
+                mock.patch.object(snapshotctl, "ReleaseStore", return_value=store),
+                mock.patch.object(
+                    snapshotctl, "capture_env_from_home", side_effect=fake_env
+                ),
+                mock.patch.object(
+                    snapshotctl, "capture_targets", side_effect=fake_targets
+                ),
+                mock.patch.object(
+                    snapshotctl,
+                    "capture_records",
+                    side_effect=lambda cfg, build: section("records"),
+                ),
+                mock.patch.object(snapshotctl, "index_targets"),
+                mock.patch.object(snapshotctl, "refresh_fingerprints"),
+                mock.patch.object(
+                    snapshotctl,
+                    "load_index",
+                    return_value={"snapshots": [{"dir": "alpha"}]},
+                ),
+                mock.patch.object(
+                    snapshotctl,
+                    "_targets_fingerprint",
+                    return_value=("fp", [{"dir": "alpha"}], "dirtar-slim"),
+                ),
+                mock.patch.object(
+                    snapshotctl, "make_generation", return_value="gen-preupload"
+                ),
+            ):
+                rc = snapshotctl.cmd_snapshot(cfg, args)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(env_observations, [True])
+        self.assertTrue(upload_started.is_set())
+        self.assertEqual(len(store.uploads), 1)
+        self.assertIsNotNone(store.published)
+        self.assertIsNotNone(store.published.env)
+        self.assertIsNotNone(store.published.targets)
+
+
 if __name__ == "__main__":
     unittest.main()

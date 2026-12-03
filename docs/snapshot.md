@@ -529,6 +529,14 @@ body 仍是同一份 `git init`/fetch/refs 逻辑，任一 worker 失败都会�
 循环前抛出，原有整体回滚不变。`TargetRebuildOverlapTest` 用 barrier 让
 两个目标互相等待，旧的串行循环 5s 后超时失败。
 
+R3253 把 targets 的预上传提前到打包 worker 内。R3246 在 env 捕获 join
+之后才提交 targets 页面，104MiB 的上传只能与 records/manifest 重叠；而
+targets 包通常比 env 早约 7s 完成。现在 worker 的 `done()` 在返回前立即
+`preupload(section)`，上传与 env 捕获尾部重叠，`settle_uploads()` 与
+`publish()` 仍负责等待和失败重试；提交失败只告警，不会把已打包好的
+targets 丢掉。`TargetPreuploadOverlapTest` 让 env 捕获等待 fake store 的
+第一次上传，旧的 join 后上传会 5s 超时。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
