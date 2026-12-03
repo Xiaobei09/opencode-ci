@@ -377,18 +377,44 @@ def _bundle_path(cfg: Config, info: dict[str, Any]) -> Path | None:
     rel = str(info.get("bundle") or "")
     if not rel:
         return None
+    return _artifact_path(cfg, rel)
+
+
+def _artifact_path(cfg: Config, rel: str) -> Path | None:
     parts = Path(rel).parts
     if not parts or parts[0] != BUNDLE_DIRNAME:
         return None
     return cfg.sessions_dir / "workspace-snapshots" / rel
 
 
+def _local_ref_artifacts(info: dict[str, Any]) -> list[tuple[str, str]]:
+    """Recorded (path, sha256) pairs that rebuild local refs.
+
+    R3256 pack generations carry a self-indexed ``.pack`` + ``.idx``; older
+    generations still carry one ``.bundle``.  Both must be checked as a pair:
+    a pack without its index cannot be installed without paying the 30s
+    re-index cost, and a tampered index must force a full reindex before the
+    next snapshot.
+    """
+    pack = str(info.get("pack") or "")
+    idx = str(info.get("pack_idx") or "")
+    bundle = str(info.get("bundle") or "")
+    if pack or idx:
+        return [
+            (pack, str(info.get("pack_sha256") or "")),
+            (idx, str(info.get("pack_idx_sha256") or "")),
+        ]
+    if bundle:
+        return [(bundle, str(info.get("bundle_sha256") or ""))]
+    return []
+
+
 def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:
-    """True when the recorded local-ref bundle exists and matches its digest."""
-    rel = str(info.get("bundle") or "")
-    if not rel:
-        # A bundled current branch, stash or ref without a bundle is broken.
-        needs_bundle = bool(
+    """True when the recorded local-ref artifacts exist and match digests."""
+    artifacts = _local_ref_artifacts(info)
+    if not artifacts:
+        # A bundled current branch, stash or ref without an artifact is broken.
+        needs_artifact = bool(
             info.get("stashes")
             or info.get("bundle_shallow")
             or str(info.get("current_source") or "") == "bundle"
@@ -397,15 +423,17 @@ def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:
                 for item in info.get("refs") or []
             )
         )
-        return not needs_bundle
-    path = _bundle_path(cfg, info)
-    want = str(info.get("bundle_sha256") or "")
-    if path is None or not want or not path.is_file():
-        return False
-    try:
-        return sha256_file(path) == want
-    except OSError:
-        return False
+        return not needs_artifact
+    for rel, want in artifacts:
+        path = _artifact_path(cfg, rel)
+        if path is None or not want or not path.is_file():
+            return False
+        try:
+            if sha256_file(path) != want:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _plan_nested_repos(
@@ -793,6 +821,12 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             "dir": name,
             "mode": mode,
             "fp": fp,
+            "pack": "",
+            "pack_sha256": "",
+            "pack_bytes": 0,
+            "pack_idx": "",
+            "pack_idx_sha256": "",
+            "pack_idx_bytes": 0,
             "bundle": "",
             "bundle_sha256": "",
             "bundle_bytes": 0,
@@ -815,6 +849,12 @@ def index_targets(cfg: Config) -> dict[str, Any]:
                 "refs",
                 "stashes",
                 "refs_digest",
+                "pack",
+                "pack_sha256",
+                "pack_bytes",
+                "pack_idx",
+                "pack_idx_sha256",
+                "pack_idx_bytes",
                 "bundle",
                 "bundle_sha256",
                 "bundle_bytes",
@@ -825,7 +865,9 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             entry["nested_seen"] = _nested_keys(nested_candidate)
         by_dir[name] = entry
         bundle_note = ""
-        if top_plan and top_plan.get("bundle_bytes"):
+        if top_plan and top_plan.get("pack_bytes"):
+            bundle_note = f" pack={top_plan['pack_bytes']}B"
+        elif top_plan and top_plan.get("bundle_bytes"):
             bundle_note = f" bundle={top_plan['bundle_bytes']}B"
         log(
             f"index target {name}: commit={commit[:12] or '-'} mode={mode} "
@@ -862,9 +904,13 @@ def index_targets(cfg: Config) -> dict[str, Any]:
         for info in infos:
             if not isinstance(info, dict):
                 continue
-            rel = str(info.get("bundle") or "")
-            if rel:
-                keep_bundles.add(Path(rel).name)
+            for rel in (
+                str(info.get("pack") or ""),
+                str(info.get("pack_idx") or ""),
+                str(info.get("bundle") or ""),
+            ):
+                if rel:
+                    keep_bundles.add(Path(rel).name)
     _cleanup_bundles(bundle_dir, keep_bundles)
     index["snapshots"] = [by_dir[name] for name in sorted(by_dir)]
     save_index(cfg, index)

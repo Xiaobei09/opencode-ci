@@ -786,11 +786,12 @@ def _apply_records(cfg: Config, stage: Path) -> tuple[list[tuple[Path, Path | No
 
 
 def _slim_has_refs(info: dict[str, Any]) -> bool:
-    """True when the entry carries the R3229 ref/bundle contract."""
+    """True when the entry carries the R3229/R3256 local-ref contract."""
     return bool(
         info.get("current_source")
         or info.get("refs")
         or info.get("stashes")
+        or info.get("pack")
         or info.get("bundle")
         or info.get("refs_digest")
     )
@@ -850,9 +851,9 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
             # origin first wasted 20.4s for proxyip/.probe/pcb-data on
             # 2026-12-02 before GitHub answered "not our ref"; restore_refs()
             # below fetches the bundle and verifies the commit fail-closed.
-            if not entry.get("bundle"):
+            if not (entry.get("pack") or entry.get("bundle")):
                 raise SnapshotError(
-                    f"slim target {name}: bundled current branch has no bundle"
+                    f"slim target {name}: bundled current branch has no local-ref artifact"
                 )
         else:
             ok = False
@@ -913,9 +914,9 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
             # one commit ahead of origin; the origin fetch can only fail, and a
             # shallow clone rebuild never needed its objects.  The bundle fetch
             # in restore_refs() provides the branch tip and prereqs.
-            if not nested.get("bundle"):
+            if not (nested.get("pack") or nested.get("bundle")):
                 raise SnapshotError(
-                    f"nested slim target {name}/{nd}: bundled current branch has no bundle"
+                    f"nested slim target {name}/{nd}: bundled current branch has no local-ref artifact"
                 )
         else:
             ok = False

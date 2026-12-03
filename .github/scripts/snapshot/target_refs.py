@@ -7,17 +7,23 @@ payload (proxyip/PCB alone were ~1.7 GiB compressed).
 
 Local branches that are reachable from ``origin`` can be fetched again by SHA.
 Everything else that only exists locally (usually a user stash or an
-experiment branch) is packed into a small ``git bundle`` under the records
-section; the bundle's prerequisites are recorded so restore can fetch the
-origin-side objects before unbundling.  Tags, notes and unknown ref namespaces
-still force the full representation: there is no compatibility contract for
+experiment branch) is packed into a pre-indexed ``.pack``/``.idx`` pair under
+the records section; the origin-side boundary commits are recorded so restore
+can make history traversable.  Tags, notes and unknown ref namespaces still
+force the full representation: there is no compatibility contract for
 reconstructing them yet, and silently dropping them is worse than a larger
 archive.
 
-The bundle is written next to the target index (``workspace-snapshots/
+R3256：旧版写 ``git bundle``，恢复时要 ``git fetch <bundle>`` 现场解包
+（proxyip 实测 30.9s）。bundle 内嵌的 pack 本来就是自包含的，缺的只是
+索引；保存时用 ``git pack-objects`` 一次产出 ``.pack`` + ``.idx``，恢复
+直接硬链接进 ``.git/objects/pack`` 即可，省掉整段 delta 解析。旧代仍
+保留 bundle 读取路径。
+
+The artifacts are written next to the target index (``workspace-snapshots/
 target-bundles``) because records are applied before targets on restore.  The
-records archive already carries the index, so the bundle and the metadata that
-describes it travel in the same generation and are verified together.
+records archive already carries the index, so the artifacts and the metadata
+that describe them travel in the same generation and are verified together.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +43,7 @@ from .util import (
     fetch_blobless,
     git,
     git_text,
+    run,
     sha256_file,
     warn,
 )
@@ -293,60 +301,102 @@ def _shallow_commits(repo_dir: Path, revs: list[str]) -> list[str] | None:
     return sorted(reachable & shallow)
 
 
-def _create_bundle(
+def _pack_digest(stdout: bytes) -> str:
+    for line in reversed((stdout or b"").decode("utf-8", "replace").splitlines()):
+        value = line.strip()
+        if _is_sha(value):
+            return value
+    return ""
+
+
+def _cleanup_pack_prefix(prefix: Path) -> None:
+    for child in prefix.parent.glob(f"{prefix.name}-*"):
+        try:
+            child.unlink()
+        except OSError:
+            pass
+
+
+def _create_local_ref_pack(
     repo_dir: Path,
     bundle_dir: Path,
     label: str,
     revs: list[str],
 ) -> dict[str, Any] | None:
+    """Write a self-contained pack + idx for local-only refs (R3256).
+
+    ``git bundle create`` writes the same pack but throws the index away, so
+    every restore pays 30.9s to resolve 85k deltas again (proxyip measured).
+    The producer already pays the pack cost; ``pack-objects`` also writes the
+    ``.idx`` in the same pass.  Restore can then link both files into
+    ``.git/objects/pack`` without re-indexing.
+    """
     ensure_dir(bundle_dir)
-    dest = bundle_dir / f"{label}.bundle"
-    tmp = bundle_dir / f".{label}.bundle.tmp-{os.getpid()}"
+    prefix = bundle_dir / f".{label}.pack.tmp-{os.getpid()}"
+    _cleanup_pack_prefix(prefix)
+    # pack-objects' --revs parser does not accept --remotes=<name>; expand
+    # the same exclusion set that `git bundle create --not --remotes=origin`
+    # would compute.
+    excludes = [
+        f"^{name}"
+        for name in git_text(
+            repo_dir,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/remotes/origin",
+            timeout=30,
+        ).splitlines()
+        if name
+    ]
+    payload = "\n".join([*revs, *excludes]) + "\n"
     try:
-        tmp.unlink()
-    except OSError:
-        pass
-    proc = git(
-        repo_dir,
-        "bundle",
-        "create",
-        str(tmp),
-        *revs,
-        "--not",
-        "--remotes=origin",
-        timeout=300,
-    )
+        proc = run(
+            [
+                "git",
+                "-C",
+                str(repo_dir),
+                "-c",
+                "pack.writeReverseIndex=false",
+                "pack-objects",
+                "--revs",
+                "--non-empty",
+                "--delta-base-offset",
+                str(prefix),
+            ],
+            input_bytes=payload.encode("utf-8", "surrogateescape"),
+            timeout=300,
+        )
+    except SnapshotError as exc:
+        warn(f"cannot pack local refs for {repo_dir.name}: {exc}")
+        _cleanup_pack_prefix(prefix)
+        return None
     if proc.returncode != 0:
-        warn(f"cannot bundle local refs for {repo_dir.name}: {_text(proc)[-500:]}")
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        warn(f"cannot pack local refs for {repo_dir.name}: {_text(proc)[-500:]}")
+        _cleanup_pack_prefix(prefix)
         return None
-    verify = git(repo_dir, "bundle", "verify", str(tmp), timeout=120)
-    if verify.returncode != 0:
-        warn(f"local-ref bundle for {repo_dir.name} failed verification: {_text(verify)[-500:]}")
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    digest = _pack_digest(proc.stdout)
+    if not digest:
+        warn(f"local-ref pack for {repo_dir.name} printed no pack hash")
+        _cleanup_pack_prefix(prefix)
         return None
-    prereqs = _boundary(repo_dir, revs)
-    if prereqs is None:
-        warn(f"cannot compute prerequisites for {repo_dir.name} local-ref bundle")
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    tmp_pack = bundle_dir / f"{prefix.name}-{digest}.pack"
+    tmp_idx = bundle_dir / f"{prefix.name}-{digest}.idx"
+    if not tmp_pack.is_file() or not tmp_idx.is_file():
+        warn(f"local-ref pack for {repo_dir.name} is incomplete")
+        _cleanup_pack_prefix(prefix)
         return None
-    digest = sha256_file(tmp)
-    size = tmp.stat().st_size
-    os.replace(tmp, dest)
+    dest_pack = bundle_dir / f"{label}-{digest}.pack"
+    dest_idx = bundle_dir / f"{label}-{digest}.idx"
+    os.replace(tmp_pack, dest_pack)
+    os.replace(tmp_idx, dest_idx)
+    _cleanup_pack_prefix(prefix)
     return {
-        "bundle": f"{BUNDLE_DIRNAME}/{dest.name}",
-        "bundle_sha256": digest,
-        "bundle_bytes": size,
-        "bundle_prereqs": prereqs,
+        "pack": f"{BUNDLE_DIRNAME}/{dest_pack.name}",
+        "pack_sha256": sha256_file(dest_pack),
+        "pack_bytes": dest_pack.stat().st_size,
+        "pack_idx": f"{BUNDLE_DIRNAME}/{dest_idx.name}",
+        "pack_idx_sha256": sha256_file(dest_idx),
+        "pack_idx_bytes": dest_idx.stat().st_size,
     }
 
 
@@ -415,6 +465,15 @@ def plan_refs(
     # bundle header noisy and the boundary scan slower.
     bundle_revs = list(dict.fromkeys(bundle_revs))
     bundle: dict[str, Any] = {
+        "pack": "",
+        "pack_sha256": "",
+        "pack_bytes": 0,
+        "pack_idx": "",
+        "pack_idx_sha256": "",
+        "pack_idx_bytes": 0,
+        # Legacy bundle fields stay in every new entry: restore keeps the old
+        # reader for generations written before R3256, and the carry key must
+        # see both shapes.
         "bundle": "",
         "bundle_sha256": "",
         "bundle_bytes": 0,
@@ -422,13 +481,18 @@ def plan_refs(
         "bundle_shallow": [],
     }
     if bundle_revs:
-        created = _create_bundle(repo_dir, bundle_dir, label, bundle_revs)
+        created = _create_local_ref_pack(repo_dir, bundle_dir, label, bundle_revs)
         if created is None:
+            return None
+        prereqs = _boundary(repo_dir, bundle_revs)
+        if prereqs is None:
+            warn(f"cannot compute prerequisites for {repo_dir.name} local-ref pack")
             return None
         shallow = _shallow_commits(repo_dir, bundle_revs)
         if shallow is None:
-            warn(f"cannot compute shallow boundaries for {repo_dir.name} local-ref bundle")
+            warn(f"cannot compute shallow boundaries for {repo_dir.name} local-ref pack")
             return None
+        created["bundle_prereqs"] = prereqs
         created["bundle_shallow"] = shallow
         bundle.update(created)
 
@@ -534,6 +598,81 @@ def _valid_refname(repo_dir: Path, name: str) -> bool:
     return proc.returncode == 0
 
 
+def _resolve_local_ref_artifact(root: Path, rel: str, what: str) -> Path:
+    assert_safe_relpath(rel)
+    parts = Path(rel).parts
+    if not parts or parts[0] != BUNDLE_DIRNAME:
+        raise SnapshotError(f"unsafe local-ref {what} path: {rel!r}")
+    return root / rel
+
+
+def _artifact_hash(path: Path) -> str:
+    match = re.search(r"-([0-9a-f]{40}|[0-9a-f]{64})\.(?:pack|idx)$", path.name)
+    return match.group(1) if match else ""
+
+
+def _trailer_hex(path: Path, size: int, offset: int = 0) -> str:
+    with open(path, "rb") as fh:
+        fh.seek(-size - offset, os.SEEK_END)
+        return fh.read(size).hex()
+
+
+def _install_local_ref_pack(
+    repo_dir: Path, info: dict[str, Any], artifact_root: Path
+) -> None:
+    """Install a producer-built pack + idx into the restored repository.
+
+    R3256：bundle 内嵌的 pack 本来就是自包含的，缺的只是索引。恢复不再
+    `git fetch <bundle>` 现场解析 8.5 万个 delta（proxyip 30.9s），而是校验
+    两个产物的 sha256、pack/idx 彼此的校验和，再硬链接进 objects/pack。
+    传输完整性由保存端计算的 sha256 保证，这里额外确认文件名哈希、pack
+    trailer 与 idx 里的 pack 校验和一致，防止错配的 idx 被静默使用。
+    """
+    pack_rel = str(info.get("pack") or "")
+    idx_rel = str(info.get("pack_idx") or "")
+    if not pack_rel or not idx_rel:
+        raise SnapshotError("slim restore: local-ref pack is missing its index")
+    pack = _resolve_local_ref_artifact(artifact_root, pack_rel, "pack")
+    idx = _resolve_local_ref_artifact(artifact_root, idx_rel, "pack index")
+    for path, rel, want in (
+        (pack, pack_rel, str(info.get("pack_sha256") or "")),
+        (idx, idx_rel, str(info.get("pack_idx_sha256") or "")),
+    ):
+        if not path.is_file():
+            raise SnapshotError(f"slim restore: local-ref pack artifact is missing: {rel}")
+        if not want:
+            raise SnapshotError(f"slim restore: local-ref pack has no checksum: {rel}")
+        if sha256_file(path) != want:
+            raise SnapshotError(f"slim restore: local-ref pack checksum mismatch: {rel}")
+    digest = _artifact_hash(pack)
+    if not digest or _artifact_hash(idx) != digest or not _is_sha(digest):
+        raise SnapshotError("slim restore: local-ref pack/index names disagree")
+    raw = len(digest) // 2
+    if _trailer_hex(pack, raw) != digest:
+        raise SnapshotError("slim restore: local-ref pack trailer mismatch")
+    if _trailer_hex(idx, raw, offset=raw) != digest:
+        raise SnapshotError("slim restore: local-ref pack index points at another pack")
+    dest_dir = _git_path(repo_dir, "objects/pack")
+    if dest_dir is None:
+        raise SnapshotError("slim restore: cannot locate .git/objects/pack")
+    ensure_dir(dest_dir)
+    for src, ext in ((pack, ".pack"), (idx, ".idx")):
+        dest = dest_dir / f"pack-{digest}{ext}"
+        if dest.exists():
+            if dest.stat().st_size != src.stat().st_size:
+                raise SnapshotError(f"slim restore: conflicting pack file: {dest.name}")
+            continue
+        try:
+            os.link(src, dest)
+        except OSError:
+            try:
+                shutil.copyfile(src, dest)
+            except OSError as exc:
+                raise SnapshotError(
+                    f"slim restore: cannot install local-ref pack {dest.name}: {exc}"
+                )
+
+
 def _bundle_refspecs(
     info: dict[str, Any], current_branch: str, current_source: str
 ) -> list[str]:
@@ -569,16 +708,23 @@ def restore_refs(
     """
     refs = [item for item in (info.get("refs") or []) if isinstance(item, dict)]
     stashes = [item for item in (info.get("stashes") or []) if isinstance(item, dict)]
+    pack_rel = str(info.get("pack") or "")
+    idx_rel = str(info.get("pack_idx") or "")
     bundle_rel = str(info.get("bundle") or "")
-    if not refs and not stashes and not bundle_rel:
+    artifact_rel = pack_rel or bundle_rel
+    if not refs and not stashes and not artifact_rel:
         return
 
     if current_source not in ("", "origin", "bundle"):
         raise SnapshotError(f"slim restore: unknown current source {current_source!r}")
     if current_source == "bundle" and not current_branch:
         raise SnapshotError("slim restore: bundled current branch has no branch name")
-    if (stashes or current_source == "bundle") and not bundle_rel:
-        raise SnapshotError("slim restore: rebuilt refs reference a missing bundle")
+    if bool(pack_rel) != bool(idx_rel):
+        raise SnapshotError("slim restore: local-ref pack is missing its index")
+    if pack_rel and bundle_rel:
+        raise SnapshotError("slim restore: local refs record both a pack and a bundle")
+    if (stashes or current_source == "bundle") and not artifact_rel:
+        raise SnapshotError("slim restore: rebuilt refs reference a missing local-ref artifact")
 
     for item in refs:
         name = str(item.get("name") or "")
@@ -590,8 +736,8 @@ def restore_refs(
             raise SnapshotError(f"slim restore: invalid commit for {name!r}")
         if source not in ("origin", "bundle"):
             raise SnapshotError(f"slim restore: unknown source for local ref {name!r}")
-        if source == "bundle" and not bundle_rel:
-            raise SnapshotError(f"slim restore: bundled ref {name!r} has no bundle")
+        if source == "bundle" and not artifact_rel:
+            raise SnapshotError(f"slim restore: bundled ref {name!r} has no local-ref artifact")
 
     for item in stashes:
         sha = str(item.get("commit") or "")
@@ -609,8 +755,8 @@ def restore_refs(
     for sha in shallow:
         if not _is_sha(sha):
             raise SnapshotError(f"slim restore: invalid bundle shallow boundary {sha!r}")
-    if shallow and not bundle_rel:
-        raise SnapshotError("slim restore: shallow boundaries recorded without a bundle")
+    if shallow and not artifact_rel:
+        raise SnapshotError("slim restore: shallow boundaries recorded without a local-ref artifact")
 
     missing: list[str] = []
     for item in refs:
@@ -634,7 +780,24 @@ def restore_refs(
     if shallow:
         _mark_shallow(repo_dir, shallow)
 
-    if bundle_rel:
+    if pack_rel:
+        _install_local_ref_pack(repo_dir, info, bundle_root)
+        if current_source == "bundle":
+            target_ref = f"refs/heads/{current_branch}"
+            commit = str(info.get("commit") or "")
+            if not _valid_refname(repo_dir, target_ref):
+                raise SnapshotError(
+                    f"slim restore: unsafe bundled current branch {current_branch!r}"
+                )
+            if not _is_sha(commit):
+                raise SnapshotError("slim restore: bundled current commit is invalid")
+            proc = git(repo_dir, "update-ref", target_ref, commit, timeout=15)
+            if proc.returncode != 0:
+                raise SnapshotError(
+                    f"slim restore: cannot restore current branch {current_branch!r}: "
+                    f"{_text(proc)[-300:]}"
+                )
+    elif bundle_rel:
         bundle = resolve_bundle(bundle_root, bundle_rel)
         if not bundle.is_file():
             raise SnapshotError(f"slim restore: local-ref bundle is missing: {bundle_rel}")

@@ -550,6 +550,23 @@ release 候选都因网络等非完整性原因失败，且分支不比 release 
 （+120s 不选、+121s 才选），`test_release_failure_falls_back_to_branch_inside_window`
 和 `..._does_not_fall_back_to_an_older_branch` 锁定回退方向。
 
+R3256 把本地 ref 的恢复产物从 bundle 换成已建索引的 pack+idx。R3254 的
+分段计时把 proxyip 的 38.1s 重建段单独暴露出来；用真实恢复起点
+（blobless depth=1 + 边界提交）复测 `git fetch <bundle>` 稳定 **30.89s**，
+同一 bundle 在 4 线程 `index.threads=4/8/0` 下分别是 **73.36 / 70.24 /
+71.05s**（对照组 70.96s），说明瓶颈不是解包线程，而是 bundle 丢掉了 pack
+索引，每次恢复都要重新解析 85,979 个 delta。保存端本来就要跑
+`pack-objects` 生成这 240.9MB 的 pack；改成直接写 pack+idx 实测
+**14.86s**（与 bundle 创建同量级），产物 245.8MB + 2.4MB idx。恢复端只做
+三件事：校验两个产物的 sha256、确认 pack trailer 与 idx 里的 pack 校验和
+一致、把 `pack-<hash>.pack/.idx` 硬链接进 `.git/objects/pack`（实测
+**0.01s**）。`git index-pack --verify` / `git verify-pack` 都要 **11.3s**，
+所以不放进恢复关键路径；sha256 覆盖传输完整性，双重校验和覆盖错配。
+旧代仍走 bundle 读取路径；新索引条目增加 `pack`/`pack_idx` 字段，清理和
+carry key 同时认识两种产物。测试覆盖预建索引直装
+（`test_restored_pack_uses_prebuilt_index`）、pack/idx 被篡改、缺失以及
+refresh 重建。预期线上 targets 重建段 38.1s → ~9s。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

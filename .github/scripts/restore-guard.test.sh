@@ -138,7 +138,7 @@ ck "R3139 全量目标暂存 index 变化必须重打包 targets" \
 # 指针本身必须随工作树原样恢复。shallow 克隆的 stash 基座是 `.git/shallow`
 # 边界，恢复必须先取回边界并写入 shallow 再解 bundle，否则 fetch 缺少父提交。
 # 锁计划/恢复生产本体、嵌套 bundle、carry 摘要、重启漂移与端到端夹具。
-ck "R3229 slim 本地 refs/stash 由 bundle 重建且缺失即失败" \
+ck "R3229/R3256 slim 本地 refs/stash 由 pack/bundle 重建且缺失即失败" \
   "$(grep -Fq 'def plan_refs(' "$HERE/snapshot/target_refs.py" \
      && grep -Fq 'def restore_refs(' "$HERE/snapshot/target_refs.py" \
      && grep -Fq 'def _live_gitfile_dir(path: Path) -> Path | None:' "$HERE/snapshot/targets_index.py" \
@@ -148,19 +148,24 @@ ck "R3229 slim 本地 refs/stash 由 bundle 重建且缺失即失败" \
      && grep -Fq 'def _bundle_intact(cfg: Config, info: dict[str, Any]) -> bool:' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def _refs_drifted(cfg: Config, repo_dir: Path, info: dict[str, Any]) -> bool:' "$HERE/snapshot/targets_index.py" \
      && grep -Fq 'def _cleanup_bundles(bundle_dir: Path, keep: set[str]) -> None:' "$HERE/snapshot/targets_index.py" \
+     && grep -Fq 'def _create_local_ref_pack(' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'def _install_local_ref_pack(' "$HERE/snapshot/target_refs.py" \
+     && grep -Fq 'pack_idx_sha256' "$HERE/snapshot/target_refs.py" \
      && grep -Fq 'raise SnapshotError(f"slim restore: local-ref bundle is missing: {bundle_rel}")' "$HERE/snapshot/target_refs.py" \
      && grep -Fq '"refs_digest": str(entry.get("refs_digest") or "")' "$HERE/snapshotctl.py" \
      && grep -Fq 'def test_local_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_local_tag_still_forces_full_mode_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_nested_current_branch_is_bundled_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_nested_bundled_current_with_stash_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_missing_bundle_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_tampered_bundle_during_restore_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_missing_pack_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_tampered_pack_during_restore_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_restored_pack_uses_prebuilt_index' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_tampered_pack_index_during_restore_fails_closed' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_dangling_gitfile_does_not_force_full_mode' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_shallow_stash_bundle_marks_boundary_and_survives_restore' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_missing_target_keeps_its_bundle' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_missing_target_keeps_its_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'def test_local_only_nested_repo_keeps_git_in_parent_tar' "$HERE/snapshot/tests/test_targets_index.py" \
-     && grep -Fq 'def test_refresh_recreates_tampered_bundle' "$HERE/snapshot/tests/test_targets_index.py" \
+     && grep -Fq 'def test_refresh_recreates_tampered_pack' "$HERE/snapshot/tests/test_targets_index.py" \
      && grep -Fq 'R3229' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
 # R3159（D6）：`git branch -r --contains` 同时列出 upstream 等其它 remote；

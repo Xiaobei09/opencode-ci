@@ -297,6 +297,12 @@ def _entry_carry_key(entry: dict) -> str:
             # 和 target-bundles/ 里的 bundle 描述。carry key 不含这些字段时，
             # 本地 ref 变化后旧 slim 包会被复用，新 ref 在恢复后静默丢失。
             "refs_digest": str(entry.get("refs_digest") or ""),
+            # R3256：新代把本地 ref 历史写成已建索引的 pack+idx；carry key
+            # 必须带上两者，否则旧 slim 包会被复用，恢复端读不到新产物。
+            "pack": str(entry.get("pack") or ""),
+            "pack_sha256": str(entry.get("pack_sha256") or ""),
+            "pack_idx": str(entry.get("pack_idx") or ""),
+            "pack_idx_sha256": str(entry.get("pack_idx_sha256") or ""),
             "bundle": str(entry.get("bundle") or ""),
             "bundle_sha256": str(entry.get("bundle_sha256") or ""),
             # R3229（D6）：shallow 边界决定 bundle 能否被正常 fetch；旧索引

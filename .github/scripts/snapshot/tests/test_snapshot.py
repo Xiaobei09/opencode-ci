@@ -471,7 +471,8 @@ class SnapshotFlowTest(unittest.TestCase):
             "工作树 fp 未变，repack 只能由本地 ref 元数据触发",
         )
         self.assertEqual(beta_entry["mode"], "dirtar-slim")
-        self.assertTrue(beta_entry["bundle"])
+        self.assertTrue(beta_entry["pack"])
+        self.assertTrue(beta_entry["pack_idx"])
         self.assertEqual(
             beta_entry["refs"],
             [
@@ -483,7 +484,10 @@ class SnapshotFlowTest(unittest.TestCase):
             ],
         )
         self.assertTrue(
-            (self.sessions / "workspace-snapshots" / beta_entry["bundle"]).is_file()
+            (self.sessions / "workspace-snapshots" / beta_entry["pack"]).is_file()
+        )
+        self.assertTrue(
+            (self.sessions / "workspace-snapshots" / beta_entry["pack_idx"]).is_file()
         )
 
     def test_full_target_staged_index_change_forces_targets_repack(self) -> None:

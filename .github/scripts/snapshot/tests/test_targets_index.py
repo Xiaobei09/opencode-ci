@@ -245,8 +245,9 @@ class SlimModeGitStateTest(unittest.TestCase):
         self.assertEqual(len(git_text(self.repo, "stash", "list").splitlines()), 2)
 
         entry = index_targets(self.cfg)["snapshots"][0]
-        self.assertEqual(entry["mode"], "dirtar-slim", "用户 stash 应由 bundle 携带")
-        self.assertTrue(entry["bundle"], "用户 stash 必须写入本地 ref bundle")
+        self.assertEqual(entry["mode"], "dirtar-slim", "用户 stash 应由本地 ref pack 携带")
+        self.assertTrue(entry["pack"], "用户 stash 必须写入本地 ref pack")
+        self.assertTrue(entry["pack_idx"], "本地 ref pack 必须带索引")
         self.assertEqual(
             [s["message"] for s in entry["stashes"]], ["On main: keep-stash"]
         )
@@ -434,7 +435,8 @@ class SlimModeGitStateTest(unittest.TestCase):
             "dirtar-slim",
             "本地分支可写入 bundle，不再需要整份 .git",
         )
-        self.assertTrue(entry["bundle"], "本地分支必须写入本地 ref bundle")
+        self.assertTrue(entry["pack"], "本地分支必须写入本地 ref pack")
+        self.assertTrue(entry["pack_idx"], "本地 ref pack 必须带索引")
         self.assertEqual(
             entry["refs"],
             [
@@ -499,20 +501,23 @@ class SlimModeGitStateTest(unittest.TestCase):
             "keep-local",
         )
 
-    def test_refresh_recreates_tampered_bundle(self) -> None:
-        """R3229（D6）：bundle 在 pack 前损坏/被替换时必须重建。"""
+    def test_refresh_recreates_tampered_pack(self) -> None:
+        """R3256：pack 在索引前损坏/被替换时必须重建。"""
         self._local_branch_with_commit()
         index = index_targets(self.cfg)
         entry = index["snapshots"][0]
-        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
-        self.assertTrue(bundle.is_file())
-        bundle.write_bytes(bundle.read_bytes() + b"tamper")
-        self.assertNotEqual(sha256_file(bundle), entry["bundle_sha256"])
+        pack = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack"]
+        self.assertTrue(pack.is_file())
+        pack.chmod(0o644)
+        pack.write_bytes(pack.read_bytes() + b"tamper")
+        self.assertNotEqual(sha256_file(pack), entry["pack_sha256"])
 
         refreshed = refresh_fingerprints(self.cfg)
         new_entry = refreshed["snapshots"][0]
         self.assertEqual(new_entry["mode"], "dirtar-slim")
-        self.assertEqual(sha256_file(bundle), new_entry["bundle_sha256"])
+        rebuilt = self.cfg.sessions_dir / "workspace-snapshots" / new_entry["pack"]
+        self.assertEqual(sha256_file(rebuilt), new_entry["pack_sha256"])
+        self.assertTrue(rebuilt.is_file())
         self.assertEqual(
             git_text(self.repo, "branch", "--list", "keep-local").strip(),
             "keep-local",
@@ -553,7 +558,8 @@ class SlimModeGitStateTest(unittest.TestCase):
         nested_entry = entry["nested"][0]
         self.assertEqual(nested_entry["dir"], "nested")
         self.assertEqual(nested_entry["current_source"], "bundle")
-        self.assertTrue(nested_entry["bundle"])
+        self.assertTrue(nested_entry["pack"])
+        self.assertTrue(nested_entry["pack_idx"])
         self.assertEqual(
             nested_entry["refs"],
             [
@@ -620,36 +626,86 @@ class SlimModeGitStateTest(unittest.TestCase):
             "On main: keep-nested",
         )
 
-    def test_missing_bundle_fails_closed(self) -> None:
-        """R3229（D6）：bundle 缺失时必须报错，不能静默丢本地分支。"""
+    def test_tampered_pack_index_during_restore_fails_closed(self) -> None:
+        """R3256：idx 与 pack 的校验和错配时必须报错，不能装入坏索引。"""
         self._local_branch_with_commit()
         index = index_targets(self.cfg)
         entry = index["snapshots"][0]
-        self.assertTrue(entry["bundle"])
-        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
-        self.assertTrue(bundle.is_file())
-        bundle.unlink()
+        idx = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack_idx"]
+        self.assertTrue(idx.is_file())
+        idx.chmod(0o644)
+        data = bytearray(idx.read_bytes())
+        raw = len(entry["pack"].rsplit("-", 1)[-1].split(".")[0]) // 2
+        data[-2 * raw : -raw] = bytes([0x11]) * raw
+        idx.write_bytes(data)
+        # 同步篡改记录里的 sha256，逼恢复走到 pack/idx 校验和一致性检查。
+        entry["pack_idx_sha256"] = sha256_file(idx)
 
         self._capture_and_restore(index, expect_error=True)
 
-    def test_tampered_bundle_during_restore_fails_closed(self) -> None:
-        """R3229（D6）：恢复时 bundle 校验不符必须报错，不能静默丢本地分支。"""
+    def test_missing_pack_index_fails_closed(self) -> None:
+        """R3256：pack 存在但 idx 缺失时必须报错，不能退回 30s 现场解包。"""
         self._local_branch_with_commit()
         index = index_targets(self.cfg)
         entry = index["snapshots"][0]
-        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
-        self.assertTrue(bundle.is_file())
-        bundle.write_bytes(bundle.read_bytes() + b"tamper")
+        idx = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack_idx"]
+        self.assertTrue(idx.is_file())
+        idx.unlink()
 
         self._capture_and_restore(index, expect_error=True)
 
-    def test_missing_target_keeps_its_bundle(self) -> None:
-        """R3229（D6）：目标临时缺失时索引保留旧条目，bundle 不能被清理。"""
+    def test_restored_pack_uses_prebuilt_index(self) -> None:
+        """R3256：恢复直接装入保存端产出的 pack+idx。"""
+        local = self._local_branch_with_commit()
+        self._capture_and_restore(index_targets(self.cfg))
+        restored = self.targets / "demo"
+        entry = index_targets(self.cfg)["snapshots"][0]
+        digest = entry["pack"].rsplit("-", 1)[-1].split(".")[0]
+        pack = restored / ".git" / "objects" / "pack" / f"pack-{digest}.pack"
+        idx = restored / ".git" / "objects" / "pack" / f"pack-{digest}.idx"
+        self.assertTrue(pack.is_file(), "恢复必须装入保存端的 pack")
+        self.assertTrue(idx.is_file(), "恢复必须装入保存端的 idx")
+        verify = subprocess.run(
+            ["git", "-C", str(restored), "verify-pack", "-s", str(idx)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        self.assertEqual(git_text(restored, "rev-parse", "keep-local"), local)
+
+    def test_missing_pack_fails_closed(self) -> None:
+        """R3256：pack 缺失时必须报错，不能静默丢本地分支。"""
         self._local_branch_with_commit()
         index = index_targets(self.cfg)
         entry = index["snapshots"][0]
-        bundle = self.cfg.sessions_dir / "workspace-snapshots" / entry["bundle"]
-        self.assertTrue(bundle.is_file())
+        self.assertTrue(entry["pack"])
+        pack = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack"]
+        self.assertTrue(pack.is_file())
+        pack.unlink()
+
+        self._capture_and_restore(index, expect_error=True)
+
+    def test_tampered_pack_during_restore_fails_closed(self) -> None:
+        """R3256：恢复时 pack 校验不符必须报错，不能静默丢本地分支。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        pack = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack"]
+        self.assertTrue(pack.is_file())
+        pack.chmod(0o644)
+        pack.write_bytes(pack.read_bytes() + b"tamper")
+
+        self._capture_and_restore(index, expect_error=True)
+
+    def test_missing_target_keeps_its_pack(self) -> None:
+        """R3256：目标临时缺失时索引保留旧条目，pack/idx 不能被清理。"""
+        self._local_branch_with_commit()
+        index = index_targets(self.cfg)
+        entry = index["snapshots"][0]
+        pack = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack"]
+        idx = self.cfg.sessions_dir / "workspace-snapshots" / entry["pack_idx"]
+        self.assertTrue(pack.is_file())
+        self.assertTrue(idx.is_file())
 
         with tempfile.TemporaryDirectory() as outside:
             backup = Path(outside) / "demo"
@@ -657,10 +713,11 @@ class SlimModeGitStateTest(unittest.TestCase):
             kept = index_targets(self.cfg)["snapshots"]
             shutil.move(str(backup), str(self.repo))
         self.assertEqual([item["dir"] for item in kept], ["demo"])
-        self.assertEqual(kept[0]["bundle"], entry["bundle"])
+        self.assertEqual(kept[0]["pack"], entry["pack"])
+        self.assertEqual(kept[0]["pack_idx"], entry["pack_idx"])
         self.assertTrue(
-            bundle.is_file(),
-            "缺失目标的旧条目仍会被恢复使用，bundle 必须保留",
+            pack.is_file() and idx.is_file(),
+            "缺失目标的旧条目仍会被恢复使用，pack/idx 必须保留",
         )
 
     def test_local_only_nested_repo_keeps_git_in_parent_tar(self) -> None:

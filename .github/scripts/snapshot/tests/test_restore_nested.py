@@ -236,7 +236,7 @@ class BundleOnlyRebuildTest(unittest.TestCase):
             return real_git(repo, *args, **kwargs)
 
         with mock.patch.object(restore, "git", new=guarded):
-            with self.assertRaisesRegex(restore.SnapshotError, "has no bundle"):
+            with self.assertRaisesRegex(restore.SnapshotError, "no local-ref artifact"):
                 restore._rebuild_slim(cfg, entry)
 
     def test_bundle_source_missing_bundle_file_fails_closed(self) -> None:
