@@ -264,6 +264,15 @@ ck "R3239 pre-pack 索引过旧时整表重建，正常路径仍只 refresh" \
      && grep -Fq 'def test_stale_prepack_index_forces_full_rebuild' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3239' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3240（D9）：已结束的 R2194 验证目录排除后，归档必须同时证明
+# pcb-r2194 消失、pcb-r2195 这类邻居仍保留，防止排除规则退化成前缀误伤。
+ck "R3240 release env 排除 pcb-r2194，保留同名前缀邻居" \
+  "$(grep -Fq 'R3240' "$HERE/snapshot/capture.py" \
+     && grep -Fq '"./pcb-r2194"' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'pcb-r2194/shards-r2194/part.json' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'pcb-r2195/keep.json' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'R3240' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

@@ -51,6 +51,12 @@ DB_ZSTD_LONG_WINDOW = 27
 HOME_EXCLUDES: tuple[str, ...] = (
     "./work",
     "./.cache",
+    # R3240: the R2194 shard-verification workspace (425 MB / 8,027 files,
+    # last touched 2026-12-02) is a finished round product, not live state.
+    # Packaging it cost 1.8s of tar time and 23 MiB of upload every round and
+    # forced the restore to write the same 425 MB back.  The operator approved
+    # dropping this one directory; opencode-verify is still live and stays.
+    "./pcb-r2194",
     "./.opencode/bin",
     "./.ssh",
     "./.config/gh",

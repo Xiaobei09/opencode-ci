@@ -132,6 +132,7 @@ class HomeExcludesTest(unittest.TestCase):
             ".config/opencode/repo-bundles/20261202-073240-targets-PCB-branches.tar.gz",
             "cnwatch/china_after_1.json",
             "r72/mihomo",
+            "pcb-r2194/shards-r2194/part.json",
         ]
         kept = [
             ".config/opencode/keep.json",
@@ -141,6 +142,7 @@ class HomeExcludesTest(unittest.TestCase):
             ".opencode/repos/keep",
             "cnwatch/china_latest.json",
             "r72/notes.txt",
+            "pcb-r2195/keep.json",
             "notes.txt",
         ]
         for rel in excluded + kept:

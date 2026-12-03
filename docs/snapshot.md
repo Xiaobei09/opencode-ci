@@ -300,6 +300,14 @@ slim 的条目重判 slim 条件，`dirtar → dirtar-slim` 的翻转只发生�
 refresh，不增加开销。`test_snapshot.test_stale_prepack_index_forces_full_rebuild`
 把索引 mtime 拨旧一小时，断言出现 `index target ...` 且没有 `refresh fp ...`。
 
+R3240 经运营者批准，把已结束的 R2194 分片验证目录 `~/pcb-r2194`
+（425 MB / 8,027 文件，2026-12-02 后未再更新）移出 release env。
+2026-12-03 在 live `$HOME` 上用同一套 exclude 实测：完整 env tar
+9.0s / 248 MiB，排除后 7.2s / 225 MiB；恢复端也少写回 425 MB。
+`opencode-verify`（838 MB，10:32 仍在更新）属于并行链的 live 工作产物，
+继续保留。`test_capture` 的归档测试同时放入 `pcb-r2194/...`（必须消失）
+和 `pcb-r2195/...`（必须保留），防止排除规则写成前缀误伤邻居。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few
