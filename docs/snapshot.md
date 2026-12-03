@@ -278,6 +278,15 @@ level 3 比 8 省 5.2–5.9s 捕获 CPU，只多 27.6MiB 上传（4 并发约 0.
 恢复下载（约 0.4s）；长窗口仍保留跨文件重复的收益，因此生产改为 -3。
 level 2 再省 0.3s 但多 13.4MiB，不划算。
 
+R3242 把成功恢复后的 stage 清理移出关键路径。2026-12-03 的 run
+`47074350291` 里，`bridge code freshness ok` 到 `environment source` 之间
+有 2.9s，正是 `_stage_new_env` 留下的 ~1.5GB home/download 在 `finally`
+里同步 `rm -rf`。现在成功应用后先 `os.replace` 到同目录 `.trash-*`
+（同文件系统 O(1)），再由 detached `rm` 在 bootstrap 的 v2lib/凭据检查
+期间释放空间；失败候选仍同步删除，避免下一个候选缺磁盘。
+`test_perf_contract.DeferredStageCleanupTest` 同时覆盖 rename+detached
+命令、跨设备回退、真实删除和危险根路径拒绝。
+
 R3236 把上传从 publish 阶段前移到捕获阶段：env 的 home tar 一落盘（此时
 DB 还没开始压缩）就提交后台上传，env_db 与 records 同样在后续段还在打包
 时上传；manifest 仍然最后写。publish() 只跳过 `preuploaded` 集合里、且

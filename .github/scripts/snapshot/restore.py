@@ -41,6 +41,7 @@ from .targets_index import (
 from .util import (
     IntegrityError,
     SnapshotError,
+    defer_remove_tree,
     ensure_dir,
     env_flag,
     git,
@@ -502,15 +503,22 @@ def guard_bridge_version(cfg: Config) -> None:
 def _apply_branch_source(cfg: Config, branch: BranchInfo | None = None) -> str:
     # R2943：复用 restore_env 已经拿到的 freshness probe，避免重复 gh api 往返。
     checkout, info = prepare_branch(cfg, branch)
+    applied = False
     try:
         started = time.monotonic()
         info = apply_branch(cfg, checkout, info)
         token_overlay(cfg, checkout)
         seed_after_apply(cfg, checkout)
         log(f"restore timing: env-sync applied in {time.monotonic() - started:.1f}s")
+        applied = True
         return f"env-sync ({info.commit[:12] or '?'}, age {info.age_min}min)"
     finally:
-        remove_tree(cfg.path("envsync"))
+        # R3242: a successful branch seed may be large; delete it while the
+        # bootstrap steps run instead of blocking the restore tail.
+        if applied:
+            defer_remove_tree(cfg.path("envsync"))
+        else:
+            remove_tree(cfg.path("envsync"))
 
 
 def restore_env(cfg: Config) -> str:
@@ -560,6 +568,7 @@ def restore_env(cfg: Config) -> str:
     integrity_failure = isinstance(branch_error, IntegrityError)
     for candidate in candidates:
         stage = None
+        applied = False
         try:
             if candidate.kind == "new":
                 stage = _stage_new_env(cfg, candidate)
@@ -573,6 +582,7 @@ def restore_env(cfg: Config) -> str:
                 # API is enough and keeps the fallback fast.
                 token_overlay_api(cfg)
             guard_bridge_version(cfg)
+            applied = True
             return f"{candidate.label} ({candidate.when})"
         except Exception as exc:  # noqa: BLE001
             integrity_failure = integrity_failure or isinstance(exc, IntegrityError)
@@ -580,7 +590,15 @@ def restore_env(cfg: Config) -> str:
             warn(f"env candidate {candidate.label} rejected: {exc}")
         finally:
             if stage is not None:
-                remove_tree(stage)
+                # R3242: the staged home/downloads are ~1.5GB.  A successful
+                # apply no longer needs them; rename now and let a detached rm
+                # delete them while the bootstrap checks run.  Failed
+                # candidates stay synchronous: the next candidate may want the
+                # disk space first.
+                if applied:
+                    defer_remove_tree(stage)
+                else:
+                    remove_tree(stage)
     if integrity_failure:
         # A checksum/size/quick_check failure is not an availability problem.
         # Booting the baseline would hide tampering or a truncated object, so

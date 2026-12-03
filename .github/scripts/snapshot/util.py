@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -196,17 +197,58 @@ def ensure_dir(path: str | os.PathLike[str]) -> Path:
     return p
 
 
-def remove_tree(path: str | os.PathLike[str]) -> None:
+def _check_removable(path: str | os.PathLike[str]) -> Path:
     p = Path(path)
     # Never let a missing/garbled path variable turn into `rm -rf .`, `..` or
     # `/`.  Snapshot paths are always explicit children of a configured root.
     if p.name in ("", ".", "..") or any(part == ".." for part in p.parts) or p.anchor == str(p):
         raise SnapshotError(f"refusing to remove unsafe path {path!r}")
+    return p
+
+
+def remove_tree(path: str | os.PathLike[str]) -> None:
+    p = _check_removable(path)
     if p.is_symlink() or p.is_file():
         with contextlib.suppress(FileNotFoundError):
             p.unlink()
     elif p.exists():
         shutil.rmtree(p, ignore_errors=True)
+
+
+def defer_remove_tree(path: str | os.PathLike[str]) -> None:
+    """R3242: move a finished stage aside and delete it outside this process.
+
+    Removing the ~1.5GB staged home synchronously took ~2.9s on the release
+    restore critical path, immediately before bootstrap steps that only need
+    $HOME.  Renaming to a sibling is O(1) on the same filesystem; a detached
+    ``rm`` then frees the space while the bridge/token checks run.  If the
+    rename fails we fall back to the historical synchronous delete.
+    """
+    p = _check_removable(path)
+    if not p.exists() and not p.is_symlink():
+        return
+    trash = p.with_name(f".{p.name}.trash-{os.getpid()}-{time.time_ns()}")
+    try:
+        os.replace(p, trash)
+    except OSError:
+        remove_tree(p)
+        return
+    try:
+        proc = subprocess.Popen(
+            ["rm", "-rf", "--", str(trash)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        # No rm: leave the trash for the runner's /tmp cleanup.  Blocking the
+        # restore on a best-effort cleanup would defeat the optimization.
+        return
+    # Hold the Popen until rm exits so Python does not warn about a running
+    # child; the thread is daemonised and never delays interpreter shutdown.
+    threading.Thread(target=proc.wait, name="snapshot-trash-reaper", daemon=True).start()
 
 
 def atomic_write(path: str | os.PathLike[str], data: bytes, mode: int = 0o644) -> None:

@@ -8,9 +8,11 @@ manifest order with exactly the same verdicts as the serial implementation.
 from __future__ import annotations
 
 import hashlib
+import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,7 +24,7 @@ from snapshot import envsync, restore  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.manifest import Part, Section  # noqa: E402
 from snapshot.store import ReleaseStore  # noqa: E402
-from snapshot.util import SnapshotError  # noqa: E402
+from snapshot.util import SnapshotError, defer_remove_tree  # noqa: E402
 
 
 class PerfContractTest(unittest.TestCase):
@@ -114,6 +116,57 @@ class StageConcurrencyTest(unittest.TestCase):
             self.assertEqual(result, stage)
             self.assertEqual(sorted(seen), ["decompress", "extract"])
             self.assertTrue((stage / "opencode.db.sha256").is_file())
+
+
+class DeferredStageCleanupTest(unittest.TestCase):
+    """R3242: a successful restore must not wait for the 1.5GB stage delete."""
+
+    def test_defer_renames_now_and_spawns_detached_rm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage-env-g1"
+            (stage / "home/.config/opencode").mkdir(parents=True)
+            (stage / "home/file").write_text("x\n", encoding="utf-8")
+            with mock.patch("snapshot.util.subprocess.Popen") as popen:
+                defer_remove_tree(stage)
+            self.assertFalse(stage.exists())
+            trash = list(root.glob(".stage-env-g1.trash-*"))
+            self.assertEqual(len(trash), 1)
+            self.assertTrue(trash[0].is_dir())
+            popen.assert_called_once()
+            argv = popen.call_args.args[0]
+            self.assertEqual(argv[:3], ["rm", "-rf", "--"])
+            self.assertEqual(argv[3], str(trash[0]))
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            # The patched Popen never ran; remove the renamed tree ourselves.
+            for item in trash:
+                shutil.rmtree(item)
+
+    def test_defer_falls_back_to_synchronous_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td) / "stage-env-g2"
+            stage.mkdir()
+            (stage / "f").write_text("x\n", encoding="utf-8")
+            with mock.patch("snapshot.util.os.replace", side_effect=OSError("cross-device")):
+                defer_remove_tree(stage)
+            self.assertFalse(stage.exists())
+
+    def test_defer_real_rm_eventually_removes_trash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage-env-g3"
+            (stage / "home").mkdir(parents=True)
+            (stage / "home/file").write_text("x\n", encoding="utf-8")
+            defer_remove_tree(stage)
+            self.assertFalse(stage.exists())
+            deadline = time.time() + 10
+            while list(root.glob(".stage-env-g3.trash-*")) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(list(root.glob(".stage-env-g3.trash-*")), [])
+
+    def test_defer_refuses_unsafe_root(self) -> None:
+        with self.assertRaises(SnapshotError):
+            defer_remove_tree(".")
 
 
 if __name__ == "__main__":

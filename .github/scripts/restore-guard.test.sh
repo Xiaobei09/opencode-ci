@@ -273,6 +273,16 @@ ck "R3240 release env 排除 pcb-r2194，保留同名前缀邻居" \
      && grep -Fq 'pcb-r2195/keep.json' "$HERE/snapshot/tests/test_capture.py" \
      && grep -Fq 'R3240' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3242（D9）：成功恢复后的 1.5GB stage 删除不能挡在 bootstrap 前面；
+# 失败候选必须继续同步删除，且危险根路径不能被 defer 绕过。
+ck "R3242 成功恢复后 stage 异步删除，失败候选仍同步" \
+  "$(grep -Fq 'def defer_remove_tree' "$HERE/snapshot/util.py" \
+     && grep -Fq 'defer_remove_tree(stage)' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'applied = True' "$HERE/snapshot/restore.py" \
+     && grep -Fq 'def test_defer_real_rm_eventually_removes_trash' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'def test_defer_refuses_unsafe_root' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'R3242' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \
