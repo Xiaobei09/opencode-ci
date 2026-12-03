@@ -221,6 +221,20 @@ ck "R3235 env_db 压缩级别按实测降到 8，长窗口仍保留" \
      && grep -Fq 'R3235' "$HERE/../../docs/snapshot.md" \
      && grep -Fq 'assertGreaterEqual(capture.DB_ZSTD_LEVEL, 7)' "$HERE/snapshot/tests/test_capture.py" \
      && echo 1 || echo 0)"
+# R3236（D9）：上传必须与捕获重叠，否则 publish 阶段独占传输时间。后台
+# 上传只是优化，publish 必须按远端尺寸复核，缺失/短包回退正常上传。
+ck "R3236 打包中后台上传，publish 只跳过尺寸一致的已传对象" \
+  "$(grep -Fq 'R3236' "$HERE/snapshotctl.py" \
+     && grep -Fq 'on_home_packed=preupload' "$HERE/snapshotctl.py" \
+     && grep -Fq 'preuploaded=preuploaded' "$HERE/snapshotctl.py" \
+     && grep -Fq 'upload_pool.shutdown(wait=True, cancel_futures=True)' "$HERE/snapshotctl.py" \
+     && grep -Fq 'on_home_packed: Callable[[Section], None] | None' "$HERE/snapshot/capture.py" \
+     && grep -Fq 'preuploaded: set[str] | None' "$HERE/snapshot/store.py" \
+     && grep -Fq 'preuploaded object is missing or short remotely' "$HERE/snapshot/store.py" \
+     && grep -Fq 'def test_home_hook_fires_before_db_compression' "$HERE/snapshot/tests/test_capture.py" \
+     && grep -Fq 'class PreuploadSkipTest' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'R3236' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3009（D6）：旧 slim 包 carry 判据此前只比工作树 fp，commit 变不可达时
 # 恢复落本地 fallback。行为测试 + 两处生产本体必须一起钉住。
 ck "R3009 slim 包可达性行为/生产本体仍在（门禁自保护）" \

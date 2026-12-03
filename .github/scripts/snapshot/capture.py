@@ -6,7 +6,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import Config
 from .manifest import Manifest, Part, Section
@@ -263,11 +263,20 @@ def capture_db_from_home(cfg: Config, build: Build) -> Section:
     return _compress_db(build, db_path, cfg)
 
 
-def capture_env_from_home(cfg: Config, build: Build) -> tuple[Section, Section]:
+def capture_env_from_home(
+    cfg: Config,
+    build: Build,
+    *,
+    on_home_packed: Callable[[Section], None] | None = None,
+) -> tuple[Section, Section]:
     """Build the fallback env package directly from $HOME.
 
     Only used when env-sync failed or the previous fallback is too old.  The
     SQLite DB is still copied with the backup API, never tarred live.
+
+    R3236: ``on_home_packed`` fires as soon as the (larger) home archive is
+    split and hashed, before the DB is compressed.  The caller uses it to start
+    uploading while the remaining seconds of capture CPU are still running.
     """
     db_path = _backup_live_db(cfg, build)
 
@@ -283,6 +292,8 @@ def capture_env_from_home(cfg: Config, build: Build) -> tuple[Section, Section]:
         label="env home ($HOME)",
     )
     home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
+    if on_home_packed is not None:
+        on_home_packed(home)
     if db_path is None:
         # A manifest with env but no env_db is rejected by the validator.  Keep
         # the home archive but make the whole env unavailable as a restart

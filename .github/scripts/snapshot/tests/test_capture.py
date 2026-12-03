@@ -194,6 +194,39 @@ class EnvDbCompressionTest(unittest.TestCase):
             self.assertEqual(section.extra["db_bytes"], len(b"sqlite-ish payload"))
 
 
+class EnvPreuploadHookTest(unittest.TestCase):
+    """R3236：home 包一落盘就交给后台上传，DB 压缩与上传重叠。"""
+
+    def test_home_hook_fires_before_db_compression(self) -> None:
+        from snapshot.manifest import Section
+
+        order: list[str] = []
+        home = Section(label="env", state="packed", format="tar.zst")
+        db = Section(label="env_db", state="packed", format="zstd")
+        cfg = Mock(home=Path("/nonexistent"), restore_env_deadline=120)
+        cfg.split_size = 1 << 20
+        build = Mock()
+        build.tmp = Path("/tmp")
+
+        def fake_db(*_args: object) -> Section:
+            order.append("db")
+            return db
+
+        with (
+            patch.object(capture, "_backup_live_db", return_value=Path("/tmp/db")),
+            patch.object(capture, "best_tar_codec", return_value=Codec("tar.zst", "", "tar.zst")),
+            patch.object(capture, "tar_create"),
+            patch.object(capture, "_section_from_archive", return_value=home),
+            patch.object(capture, "_compress_db", side_effect=fake_db),
+        ):
+            result = capture.capture_env_from_home(
+                cfg, build, on_home_packed=lambda section: order.append(f"hook:{section.label}")
+            )
+
+        self.assertEqual(result, (home, db))
+        self.assertEqual(order, ["hook:env", "db"])
+
+
 class FingerprintCompatibilityTest(unittest.TestCase):
     def test_fingerprint_matches_the_historical_shell_formula(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="snap-fp-"))

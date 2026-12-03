@@ -23,6 +23,7 @@ import os
 import sys
 import time
 import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -482,6 +483,43 @@ def cmd_snapshot(cfg: Config, args) -> int:
     build = Build.create(cfg, generation)
     log(f"generation {generation} ({cfg.summary()})")
 
+    # R3236: upload each packed section while the later sections are still
+    # being captured.  Release object names are generation-unique, so an early
+    # object can only become unreferenced garbage if this capture later fails;
+    # the manifest still goes last and publish() retries any failed preupload.
+    upload_jobs = max(1, min(8, int(os.environ.get("SNAPSHOT_UPLOAD_JOBS", "4"))))
+    upload_pool = ThreadPoolExecutor(max_workers=upload_jobs)
+    upload_futures: list[tuple[str, Future]] = []
+    uploaded: set[str] = set()
+
+    def preupload(section: Section | None) -> None:
+        if section is None or section.state != "packed":
+            return
+        for part in section.parts:
+            path = build.assets / part.name
+            upload_futures.append(
+                (part.name, upload_pool.submit(store._upload_batch, [path]))
+            )
+
+    def settle_uploads() -> set[str]:
+        for name, future in upload_futures:
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 - publish() retries
+                warn(f"preupload failed for {name}: {exc}")
+            else:
+                uploaded.add(name)
+        if uploaded:
+            log(f"preuploaded {len(uploaded)} object(s) while capturing later sections")
+        return uploaded
+
+    try:
+        # A preupload needs the tag to exist.  publish() repeats this call; it
+        # is idempotent and cached on the store.
+        store.ensure_release()
+    except Exception as exc:  # noqa: BLE001 - publish() owns the hard failure
+        warn(f"could not ensure the release before preupload: {exc}")
+
     # R2943：只看总数无法定位保存耗时。各阶段打点，不改任何快照字节或门禁。
     def phase(label: str, t0: float) -> None:
         log(f"snapshot timing: {label} {time.monotonic() - t0:.1f}s")
@@ -524,6 +562,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
                     env_db_section = capture_db_from_home(cfg, build)
                     env_db_source = "live-home"
                     env_db_at = env_db_section.packed_at
+                    preupload(env_db_section)
                     log(
                         f"env carried from {previous.generation} (packed {env_at}); "
                         f"db refreshed from $HOME: {human_bytes(env_db_section.bytes)}"
@@ -535,7 +574,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
                     env_db_at = previous.env_db.packed_at or env_at
         else:
             try:
-                env_section, env_db_section = capture_env_from_home(cfg, build)
+                env_section, env_db_section = capture_env_from_home(
+                    cfg, build, on_home_packed=preupload
+                )
+                preupload(env_db_section)
                 env_source = "live-home" if not sync_ok else "live-home-after-sync"
                 env_db_source = "live-home"
                 env_at = _now()
@@ -581,6 +623,8 @@ def cmd_snapshot(cfg: Config, args) -> int:
             records_section = capture_records(cfg, build)
         except Exception as exc:  # noqa: BLE001 - env capture still matters
             warn(f"records capture failed ({exc}); publishing without records")
+        else:
+            preupload(records_section)
 
         # -------------------------------------------------------------- targets
         targets_section: Section | None = None
@@ -654,9 +698,20 @@ def cmd_snapshot(cfg: Config, args) -> int:
         )
 
         # -------------------------------------------------------------- publish
+        # Wait for the background uploads so publish() can verify their sizes
+        # against one stable remote listing instead of racing each upload.
+        preupload_t0 = time.monotonic()
+        preuploaded = settle_uploads()
+        if upload_futures:
+            phase("upload-settle", preupload_t0)
         phase_t0 = time.monotonic()
         try:
-            store.publish(manifest, manifest_path, build.assets_for(manifest))
+            store.publish(
+                manifest,
+                manifest_path,
+                build.assets_for(manifest),
+                preuploaded=preuploaded,
+            )
         except Exception as exc:  # noqa: BLE001
             # Never pretend a torn generation is usable: the manifest is last,
             # so readers keep using the previous complete generation.
@@ -691,6 +746,10 @@ def cmd_snapshot(cfg: Config, args) -> int:
         )
         return 0
     finally:
+        # R3236: never delete the staging tree while a background upload is
+        # still reading a part.  settle_uploads() has already drained the pool
+        # on the success path, so this is only a real wait when capture failed.
+        upload_pool.shutdown(wait=True, cancel_futures=True)
         build.cleanup()
         _non_opencode_timing(started)
 

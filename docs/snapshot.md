@@ -261,6 +261,17 @@ level 8 比 level 12 少约 10.4s 捕获 CPU，只多 17.1MB 上传（4 并发�
 但只多 3.9MB，收益接近，保留 8 作为余量。长窗口仍是标准 zstd 帧，恢复端
 无需改参数。
 
+R3236 把上传从 publish 阶段前移到捕获阶段：env 的 home tar 一落盘（此时
+DB 还没开始压缩）就提交后台上传，env_db 与 records 同样在后续段还在打包
+时上传；manifest 仍然最后写。publish() 只跳过 `preuploaded` 集合里、且
+远端 listing 尺寸完全一致的对象，缺失或短包一律回退正常上传（后台失败只
+记 warn，不影响发布）。2026-12-03 run-end 实测 env 246MiB + env_db 约
+200MB，4 并发上传约 56MiB/s，约 8s 传输可与 DB 压缩（7.8s）及
+records/targets 捕获重叠；捕获中途失败只留下 generation 命名孤儿对象，
+由下一轮 prune 清理。`test_capture.EnvPreuploadHookTest` 锁定 home 钩子
+早于 DB 压缩，`test_snapshot.PreuploadSkipTest` 锁定“尺寸一致才跳过、
+缺失/短包重传”的三条分支。
+
 A DB too large for one object is stored as fixed-size chunks. Since R3202 the
 env-sync branch may use `chunks-zstd`: each chunk is an independent zstd frame.
 R3206 shrinks the chunk from 32 MiB to 1 MiB because a tick changes only a few

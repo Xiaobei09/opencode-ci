@@ -593,18 +593,41 @@ class ReleaseStore:
         return [bad_by_name[p.name] for p in section.parts if p.name in bad_by_name]
 
     # ---------------------------------------------------------------- publish
-    def publish(self, manifest: Manifest, manifest_path: Path, assets: Sequence[Path]) -> None:
+    def publish(
+        self,
+        manifest: Manifest,
+        manifest_path: Path,
+        assets: Sequence[Path],
+        *,
+        preuploaded: set[str] | None = None,
+    ) -> None:
+        """Upload the generation, manifest last.
+
+        R3236: ``preuploaded`` lists objects the caller already transferred in
+        the background while later sections were still being packed.  A name
+        only counts when the remote listing shows the exact expected size; a
+        missing or short object falls back to the normal upload.  Objects not
+        in the set are always re-uploaded (the historical retry-authority
+        rule), because generation-unique names make the only other reachable
+        case a retry of the same generation.
+        """
         self.ensure_release()
         self.refresh()
         remote = self.assets(refresh=True)
+        done = preuploaded or set()
         to_upload: list[Path] = []
         for path in assets:
             remote_asset = remote.get(path.name)
             if remote_asset and remote_asset.size == path.stat().st_size:
+                if path.name in done:
+                    log(f"object already preuploaded: {path.name}")
+                    continue
                 # Generation-unique names make this only reachable on a retry
                 # of the same generation.  Upload anyway so a same-size but
                 # different body can never be inherited from a torn attempt.
                 log(f"re-uploading {path.name} to make the retry authoritative")
+            elif path.name in done:
+                warn(f"preuploaded object is missing or short remotely: {path.name}; retrying")
             to_upload.append(path)
         if to_upload:
             log(

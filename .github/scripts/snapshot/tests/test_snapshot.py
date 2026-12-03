@@ -198,7 +198,13 @@ class SnapshotFlowTest(unittest.TestCase):
     # ------------------------------------------------------------------- tests
     def test_publish_and_restore(self) -> None:
         proc = self.publish()
-        self.assertIn("published generation", proc.stdout + proc.stderr)
+        text = proc.stdout + proc.stderr
+        self.assertIn("published generation", text)
+        # R3236: the home/db/records objects are uploaded while the remaining
+        # sections are still being packed, and publish() must not send them a
+        # second time.
+        self.assertIn("preuploaded", text)
+        self.assertIn("object already preuploaded", text)
         manifests = self.manifests()
         self.assertEqual(len(manifests), 1, manifests)
         manifest = manifests[0]
@@ -923,6 +929,79 @@ class UploadConcurrencyTest(unittest.TestCase):
             release.publish(mock.MagicMock(), manifest_path, assets)
 
         self.assertEqual(len(started), len(assets), started)
+
+
+class PreuploadSkipTest(unittest.TestCase):
+    """R3236: objects uploaded during capture must not be sent twice.
+
+    The background upload is an optimisation only; publish() still verifies the
+    remote size and falls back to a normal upload when the object is missing or
+    short (for example because the preupload failed and was swallowed).
+    """
+
+    class _Cfg:
+        repo = "owner/repo"
+        tag = "env"
+
+    def _publish(self, remote_sizes, preuploaded):
+        tmp = Path(tempfile.mkdtemp(prefix="preupload-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        env = tmp / "g1.env.000.zst"
+        env.write_bytes(b"e" * 10)
+        db = tmp / "g1.env_db.000.zst"
+        db.write_bytes(b"d" * 20)
+        manifest_path = tmp / "snapshot.g1.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        remote = {
+            name: store.Asset(name=name, id=1, size=size, created_at="")
+            for name, size in remote_sizes.items()
+        }
+        release = store.ReleaseStore(self._Cfg())
+        calls: list[str] = []
+
+        def upload(paths) -> None:
+            calls.extend(path.name for path in paths)
+
+        with (
+            mock.patch.object(release, "ensure_release"),
+            mock.patch.object(release, "refresh"),
+            mock.patch.object(release, "assets", return_value=remote),
+            mock.patch.object(release, "_verify_remote_sizes"),
+            mock.patch.object(release, "_verify_manifest_objects"),
+            mock.patch.object(release, "fetch_manifest"),
+            mock.patch.object(release, "_upload_batch", side_effect=upload),
+        ):
+            release.publish(
+                mock.MagicMock(),
+                manifest_path,
+                [env, db],
+                preuploaded=set(preuploaded),
+            )
+        return calls
+
+    def test_verified_preuploads_are_skipped(self) -> None:
+        calls = self._publish(
+            {"g1.env.000.zst": 10, "g1.env_db.000.zst": 20},
+            {"g1.env.000.zst", "g1.env_db.000.zst"},
+        )
+        # Only the manifest commit marker is left for publish().
+        self.assertEqual(calls, ["snapshot.g1.json"])
+
+    def test_missing_preupload_and_unlisted_object_are_uploaded(self) -> None:
+        calls = self._publish(
+            # env is absent remotely, db exists at the exact size but was not
+            # preuploaded: both must go through the authoritative upload path.
+            {"g1.env_db.000.zst": 20},
+            {"g1.env.000.zst"},
+        )
+        self.assertCountEqual(calls, ["g1.env.000.zst", "g1.env_db.000.zst", "snapshot.g1.json"])
+
+    def test_short_preupload_is_uploaded_again(self) -> None:
+        calls = self._publish(
+            {"g1.env.000.zst": 9, "g1.env_db.000.zst": 20},
+            {"g1.env.000.zst", "g1.env_db.000.zst"},
+        )
+        self.assertCountEqual(calls, ["g1.env.000.zst", "snapshot.g1.json"])
 
 
 if __name__ == "__main__":
