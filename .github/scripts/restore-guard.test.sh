@@ -272,6 +272,21 @@ ck "R3257 无 rollover 请求跳过 env-sync，失败时兜底" \
      && grep -Fq 'def test_publish_failure_after_skip_pushes_env_sync' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3257' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
+# R3258（D9）：records 的 tar/上传必须在 targets join 后就启动，不能等 env
+# 捕获结束；worker 必须先等 targets future 再读 index.json。退回 join 后
+# 串行捕获或删掉失败路径的 pool 收尾都要 FAIL。
+ck "R3258 records 捕获/上传与 env 捕获重叠（门禁自保护）" \
+  "$(grep -Fq 'def capture_records_after_targets()' "$HERE/snapshotctl.py" \
+     && grep -Fq 'records_future = records_pool.submit(capture_records_after_targets)' "$HERE/snapshotctl.py" \
+     && grep -Fq 'records_section = records_future.result()' "$HERE/snapshotctl.py" \
+     && grep -Fq 'if records_pool is not None:' "$HERE/snapshotctl.py" \
+     && ! grep -Fq 'records_section = capture_records(cfg, build)' "$HERE/snapshotctl.py" \
+     && grep -Fq 'class RecordsOverlapTest(unittest.TestCase):' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'def test_records_capture_and_upload_start_during_env_capture' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'class RecordsFailureTest(unittest.TestCase):' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'def test_records_failure_still_publishes_env_and_targets' "$HERE/snapshot/tests/test_perf_contract.py" \
+     && grep -Fq 'R3258' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
 # R3239（D9）：refresh_fingerprints 不会重判 dirtar→slim；pre-pack 索引
 # 缺失/过旧时必须整表重建，否则 R3234 的 slim 结果会被旧模式覆盖。
 ck "R3239 pre-pack 索引过旧时整表重建，正常路径仍只 refresh" \

@@ -620,7 +620,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
     # refresh (4-5s of worktree hashing) moves into the same worker, so both it
     # and the 4-6s target tar hide under the much longer $HOME capture.  The
     # worker returns the index metadata; the main thread only reads it after
-    # the join.  The join also now happens before records are tarred, so the
+    # the join.  R3258 chains the records tar behind the same future, so the
     # worker can never write workspace-snapshots/index.json while the records
     # archive reads that directory.
     records_section: Section | None = None
@@ -699,6 +699,28 @@ def cmd_snapshot(cfg: Config, args) -> int:
 
     targets_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="targets")
     targets_future = targets_pool.submit(capture_targets_beside_env)
+
+    # R3258: records depend on the target index, not on the env capture.  The
+    # targets worker usually finishes well before the $HOME tar; chain the
+    # records tar/upload behind it so the ~244MiB records upload hides under
+    # the remaining env capture instead of starting only after the join.  The
+    # worker waits for targets first, so index.json is stable while the
+    # records tar reads it.
+    def capture_records_after_targets() -> Section | None:
+        try:
+            targets_future.result()
+        except Exception:  # noqa: BLE001 - the main join reports this failure
+            pass
+        try:
+            section = capture_records(cfg, build)
+        except Exception as exc:  # noqa: BLE001 - env capture still matters
+            warn(f"records capture failed ({exc}); publishing without records")
+            return None
+        preupload(section)
+        return section
+
+    records_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="records")
+    records_future = records_pool.submit(capture_records_after_targets)
 
     try:
         # ---------------------------------------------------------- environment
@@ -787,15 +809,15 @@ def cmd_snapshot(cfg: Config, args) -> int:
         # do not call it again here.
 
         # -------------------------------------------------------------- records
-        # Records are independent of env completeness.  A failure here must not
-        # throw away a perfectly usable env package (the old shell writer
-        # dropped the failed section and published the rest).
+        # R3258: the worker has been tarring/uploading records since the
+        # targets join, so this join is usually free.  A records failure still
+        # publishes the env/targets sections.
         try:
-            records_section = capture_records(cfg, build)
+            records_section = records_future.result()
         except Exception as exc:  # noqa: BLE001 - env capture still matters
             warn(f"records capture failed ({exc}); publishing without records")
-        else:
-            preupload(records_section)
+        finally:
+            records_pool.shutdown(wait=True)
 
         if env_section is None and targets_section is None:
             raise SnapshotError("nothing was captured (no env and no targets)")
@@ -939,6 +961,11 @@ def cmd_snapshot(cfg: Config, args) -> int:
         # staging tree that build.cleanup() is about to delete.
         if targets_pool is not None:
             targets_pool.shutdown(wait=True, cancel_futures=True)
+        # R3258: the records worker waits on the targets future, so join it
+        # after targets and before the upload pool it submits into.  A failed
+        # env capture must not let it read build.tmp during cleanup().
+        if records_pool is not None:
+            records_pool.shutdown(wait=True, cancel_futures=True)
         # R3236: never delete the staging tree while a background upload is
         # still reading a part.  settle_uploads() has already drained the pool
         # on the success path, so this is only a real wait when capture failed.

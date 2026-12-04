@@ -579,6 +579,16 @@ env，R3255 又让 restore 在 120s 窗口内优先 release，所以无请求时
 publish 失败兜底；原有的 overlap 测试改为先放一个请求文件，继续锁定有请求
 时的并行路径。
 
+R3258 把 records 的打包和预上传挂到 targets future 之后。records 只依赖
+targets 刷新后的 `index.json`，不依赖 env；targets 通常比 env 早约 7s 完成，
+而 records 包约 244MiB，旧顺序要等 env join 后才开始打包/上传，正好压在
+upload-settle 的关键路径上。新 worker 先等 `targets_future.result()`（保证
+`index.json` 稳定），再 `capture_records` + `preupload`；主线程在 env join
+后直接取 future 结果，失败仍只丢 records。`RecordsOverlapTest` 让 fake env
+阻塞等待 records 上传事件来锁定重叠，`RecordsFailureTest` 锁定失败降级；
+外层 finally 也会先收 records worker 再关上传池，避免失败路径在
+`build.cleanup()` 时仍有线程读 staging 树。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进
