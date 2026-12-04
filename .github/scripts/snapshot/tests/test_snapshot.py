@@ -27,6 +27,7 @@ sys.path.insert(0, str(SCRIPTS))
 from snapshot import store  # noqa: E402
 from snapshot.manifest import Manifest, manifest_asset_name  # noqa: E402
 from snapshot.retention import prune_repo_bundles  # noqa: E402
+from snapshot.target_refs import plan_refs  # noqa: E402
 
 CLI = SCRIPTS / "snapshotctl.py"
 FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
@@ -172,6 +173,16 @@ class SnapshotFlowTest(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return _run([sys.executable, CLI, *args], cwd=self.tmp, env=env, check=False)
+
+    def _add_local_branch(self, repo: Path, name: str = "keep-local") -> str:
+        branch = _git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        _git(repo, "checkout", "-q", "-b", name)
+        (repo / f"{name}.txt").write_text("local\n", encoding="utf-8")
+        _git(repo, "add", f"{name}.txt")
+        _git(repo, "commit", "-qm", "local only")
+        sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "-q", branch)
+        return sha
 
     def assets(self) -> list[Path]:
         return [
@@ -485,7 +496,11 @@ class SnapshotFlowTest(unittest.TestCase):
             "dirtar-slim",
         )
         # 远端分支 + 本地 remote-tracking 都删掉，commit 才真正不可达。
+        # 本地 bare origin 删除 ref 后对象仍在，`fetch <sha>` 依然能取到；
+        # 必须 gc 掉才能模拟 GitHub 的 "not our ref"（R3259 的 origin 探测）。
         _git(self.tmp / "beta-origin.git", "update-ref", "-d", "refs/heads/master")
+        _git(self.tmp / "beta-origin.git", "reflog", "expire", "--expire=now", "--all")
+        _git(self.tmp / "beta-origin.git", "gc", "--prune=now", "-q")
         _git(self.targets / "beta", "update-ref", "-d", "refs/remotes/origin/master")
         self.publish(extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"})
         manifests = self.manifests()
@@ -539,6 +554,10 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertEqual(beta_entry["mode"], "dirtar-slim")
         self.assertTrue(beta_entry["pack"])
         self.assertTrue(beta_entry["pack_idx"])
+        self.assertNotEqual(
+            beta_entry["pack"], first_beta["pack"],
+            "R3259: ref 变了就不能复用上一代 pack",
+        )
         self.assertEqual(
             beta_entry["refs"],
             [
@@ -555,6 +574,279 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(
             (self.sessions / "workspace-snapshots" / beta_entry["pack_idx"]).is_file()
         )
+
+    def test_origin_probe_keeps_pruned_remote_branch_out_of_pack(self) -> None:
+        # R3259: a slim restore does not recreate extra branches'
+        # refs/remotes/origin/*.  Local containment then misses a commit that
+        # origin can still serve; without the probe the branch is packed again
+        # (the 245MB proxyip rebuild).  The probe must classify it as origin.
+        beta = self.targets / "beta"
+        sha = self._add_local_branch(beta, "feature")
+        _git(beta, "push", "-q", "origin", "feature")
+        _git(beta, "fetch", "-q", "origin")
+        self.assertEqual(
+            _git(
+                beta, "show-ref", "--verify", "refs/remotes/origin/feature",
+                check=False,
+            ).returncode,
+            0,
+            "the remote-tracking ref must exist before it is pruned",
+        )
+        _git(beta, "update-ref", "-d", "refs/remotes/origin/feature")
+        bundle_dir = self.sessions / "workspace-snapshots/target-bundles"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        before_config = _git(beta, "config", "--local", "--list").stdout
+        before_shallow = (
+            (beta / ".git/shallow").read_text(encoding="utf-8")
+            if (beta / ".git/shallow").exists()
+            else None
+        )
+        plan = plan_refs(beta, bundle_dir, "beta")
+        self.assertIsNotNone(plan)
+        # R3259: probing on a named remote writes promisor config and a shallow
+        # marker into the target even with --dry-run.  The probe runs in a
+        # throw-away bare repo, so the user's target stays byte-identical.
+        self.assertEqual(
+            _git(beta, "config", "--local", "--list").stdout, before_config,
+            "origin probe must not write remote config into the target",
+        )
+        after_shallow = (
+            (beta / ".git/shallow").read_text(encoding="utf-8")
+            if (beta / ".git/shallow").exists()
+            else None
+        )
+        self.assertEqual(
+            after_shallow, before_shallow,
+            "origin probe must not leave a shallow marker in the target",
+        )
+        feature = next(
+            item for item in plan["refs"] if item["name"] == "refs/heads/feature"
+        )
+        self.assertEqual(feature["commit"], sha)
+        self.assertEqual(
+            feature["source"], "origin",
+            "origin can still serve the commit; it must not be packed again",
+        )
+        self.assertEqual(plan["pack"], "")
+        self.assertEqual(plan["bundle"], "")
+
+    def test_origin_probe_without_remote_does_not_create_one(self) -> None:
+        # R3259: `git fetch origin <sha>` with no origin creates a remote with
+        # an empty URL.  The guard must return False before touching the repo.
+        alpha = self.targets / "alpha"
+        bundle_dir = self.sessions / "workspace-snapshots/target-bundles"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        before = _git(alpha, "config", "--local", "--list").stdout
+        self.assertIsNone(
+            plan_refs(alpha, bundle_dir, "alpha"),
+            "a repo without origin cannot prove slim restore",
+        )
+        self.assertEqual(_git(alpha, "config", "--local", "--list").stdout, before)
+        self.assertNotIn(
+            "remote.origin",
+            _git(alpha, "config", "--local", "--list").stdout,
+            "probing must not create an empty origin remote",
+        )
+
+    def test_bundled_current_commit_change_forces_new_pack(self) -> None:
+        # R3259: when the current branch itself is bundled, the pack must
+        # contain its commit; a new local-only commit cannot reuse the old
+        # pack (the current branch is not in the refs/stashes plan).
+        repo = self.targets / "alpha"
+        bundle_dir = self.sessions / "workspace-snapshots/target-bundles"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        first = plan_refs(repo, bundle_dir, "alpha", allow_bundled_current=True)
+        self.assertIsNotNone(first)
+        self.assertEqual(first["current_source"], "bundle")
+        self.assertTrue(first["pack"])
+        (repo / "next.txt").write_text("next\n", encoding="utf-8")
+        _git(repo, "add", "next.txt")
+        _git(repo, "commit", "-qm", "next local")
+        head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        second = plan_refs(
+            repo, bundle_dir, "alpha", allow_bundled_current=True, prior=first
+        )
+        self.assertIsNotNone(second)
+        self.assertEqual(second["commit"], head)
+        self.assertNotEqual(
+            second["pack"], first["pack"],
+            "the new bundled commit must be packed, not served by the old pack",
+        )
+
+    def test_snapshot_without_preindex_captures_targets(self) -> None:
+        # R3259: the workflow no longer runs save-workspace before the
+        # snapshot.  A missing index must be built by the targets worker.
+        proc = self.run_cli(
+            "snapshot", extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "always"}
+        )
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("index target alpha", text)
+        self.assertIn("index target beta", text)
+        manifest = self.manifests()[0]
+        self.assertEqual(manifest["targets"]["state"], "packed")
+        index = json.loads(
+            (self.sessions / "workspace-snapshots/index.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            sorted(e["dir"] for e in index["snapshots"]), ["alpha", "beta"]
+        )
+
+    def test_unchanged_local_refs_reuse_restored_pack(self) -> None:
+        # R3259: the workflow no longer pre-indexes before the snapshot.  The
+        # restored index is always older than the 600s fast-path window, so the
+        # targets worker runs index_targets; an unchanged ref plan must reuse
+        # the restored pack instead of rebuilding 245MB under the env capture.
+        beta = self.targets / "beta"
+        # An extra remote-tracking ref that a real restore does not recreate
+        # (only the current branch is fetched).  Its disappearance must not
+        # break reuse: the full refs_digest changes, the local-ref plan does
+        # not.
+        _git(beta, "push", "-q", "origin", "HEAD:refs/heads/extra")
+        _git(beta, "fetch", "-q", "origin")
+        self._add_local_branch(beta)
+        proc = self.publish()
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        first = self.manifests()[0]
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        self.assertTrue(first_beta["pack"], first_beta)
+        pack_path = self.sessions / "workspace-snapshots" / first_beta["pack"]
+        self.assertTrue(pack_path.is_file())
+        before = pack_path.stat()
+        before_names = {p.name for p in pack_path.parent.iterdir()}
+
+        # Simulate a restored index: old mtime and no save-workspace pre-pass.
+        # A real restore only fetches the current branch, so prune the extra
+        # remote-tracking ref; reuse must key on the plan, not refs_digest.
+        _git(beta, "update-ref", "-d", "refs/remotes/origin/extra")
+        # Touch the worktree so the targets section cannot simply be carried.
+        old = time.time() - 3600
+        os.utime(index_path, (old, old))
+        (self.targets / "beta" / "untracked.txt").write_text(
+            "beta changed\n", encoding="utf-8"
+        )
+
+        proc = self.run_cli(
+            "snapshot", extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"}
+        )
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("index target beta", text)
+        self.assertIn("reuse local-ref pack beta", text)
+        self.assertNotIn("refresh fp beta", text)
+        after = pack_path.stat()
+        self.assertEqual(
+            (after.st_ino, after.st_mtime_ns, after.st_size),
+            (before.st_ino, before.st_mtime_ns, before.st_size),
+            "unchanged refs must keep the restored pack bytes",
+        )
+        self.assertEqual(
+            {p.name for p in pack_path.parent.iterdir()},
+            before_names,
+            "reuse must not leave a second pack behind",
+        )
+        newest = self.manifests()[0]
+        self.assertNotEqual(newest["generation"], first["generation"])
+        self.assertEqual(newest["targets"]["state"], "packed")
+        second_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        self.assertEqual(second_beta["pack"], first_beta["pack"])
+        self.assertEqual(second_beta["pack_sha256"], first_beta["pack_sha256"])
+
+    def test_nested_local_refs_reuse_restored_pack(self) -> None:
+        # R3259: nested packs take the same reuse path as top-level ones.
+        beta = self.targets / "beta"
+        nested = beta / "nested"
+        self._git_repo(nested, remote=self.tmp / "nested-origin.git")
+        self._add_local_branch(nested)
+        self.publish()
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        nested_entry = next(
+            (n for n in first_beta["nested"] if n["dir"] == "nested"), None
+        )
+        self.assertIsNotNone(nested_entry, first_beta)
+        self.assertTrue(nested_entry["pack"], nested_entry)
+        pack_path = self.sessions / "workspace-snapshots" / nested_entry["pack"]
+        self.assertTrue(pack_path.is_file())
+        before = pack_path.stat()
+
+        old = time.time() - 3600
+        os.utime(index_path, (old, old))
+        (beta / "untracked.txt").write_text("beta changed\n", encoding="utf-8")
+
+        proc = self.run_cli(
+            "snapshot", extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"}
+        )
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("reuse local-ref pack beta__nested-", text)
+        after = pack_path.stat()
+        self.assertEqual(
+            (after.st_ino, after.st_mtime_ns, after.st_size),
+            (before.st_ino, before.st_mtime_ns, before.st_size),
+        )
+        second_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        second_nested = next(n for n in second_beta["nested"] if n["dir"] == "nested")
+        self.assertEqual(second_nested["pack"], nested_entry["pack"])
+        self.assertEqual(
+            second_nested["pack_sha256"], nested_entry["pack_sha256"]
+        )
+
+    def test_damaged_restored_pack_forces_rebuild(self) -> None:
+        # R3259: reuse is gated on the recorded sha256, so a damaged pack must
+        # be rebuilt instead of being carried into the next generation.
+        self._add_local_branch(self.targets / "beta")
+        self.publish()
+        index_path = self.sessions / "workspace-snapshots/index.json"
+        first_beta = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        pack_path = self.sessions / "workspace-snapshots" / first_beta["pack"]
+        self.assertTrue(pack_path.is_file())
+        # git pack-objects writes packs read-only.
+        os.chmod(pack_path, 0o644)
+        pack_path.write_bytes(b"truncated\n")
+        old = time.time() - 3600
+        os.utime(index_path, (old, old))
+        (self.targets / "beta" / "untracked.txt").write_text(
+            "beta changed again\n", encoding="utf-8"
+        )
+
+        proc = self.run_cli(
+            "snapshot", extra_env={"SNAPSHOT_ENV_FULL_CAPTURE": "never"}
+        )
+        text = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("index target beta", text)
+        self.assertNotIn("reuse local-ref pack beta", text)
+        repaired = next(
+            e
+            for e in json.loads(index_path.read_text(encoding="utf-8"))["snapshots"]
+            if e["dir"] == "beta"
+        )
+        self.assertEqual(repaired["pack"], first_beta["pack"])
+        self.assertEqual(repaired["pack_sha256"], first_beta["pack_sha256"])
+        self.assertEqual(pack_path.stat().st_size, first_beta["pack_bytes"])
 
     def test_full_target_staged_index_change_forces_targets_repack(self) -> None:
         # R3139（D6）：alpha 没有 remote，第一代是 dirtar 全量。暂存内容与工作树

@@ -441,8 +441,10 @@ def _plan_nested_repos(
     candidates: list[dict[str, str]],
     bundle_dir: Path,
     label: str,
+    prior_nested: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Plan nested repos; ones that cannot be rebuilt keep their .git in the tar."""
+    prior_nested = prior_nested or {}
     planned: list[dict[str, Any]] = []
     for candidate in candidates:
         nd = str(candidate.get("dir") or "")
@@ -459,6 +461,8 @@ def _plan_nested_repos(
             # `.probe/pcb-data` is one commit ahead of origin; its current
             # branch is carried by the bundle instead of forcing full mode.
             allow_bundled_current=True,
+            # R3259: reuse the restored nested pack when its ref plan matches.
+            prior=prior_nested.get(nd),
         )
         if plan is None:
             log(f"keep {label}/{nd}/.git in archive: refs cannot be rebuilt")
@@ -802,7 +806,14 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             # R3229（D6）：本地分支/用户 stash 不再强制全量，而是记录到索引
             # 并写入 target-bundles/ 下的小 bundle；标签/注释等尚无重建契约
             # 的 ref 仍由 plan_refs 返回 None，保留完整 .git。
-            top_plan = plan_refs(target, bundle_dir, name)
+            # R3259: pass the previous entry so an unchanged ref plan can reuse
+            # the restored pack instead of rebuilding it under the env capture.
+            top_plan = plan_refs(target, bundle_dir, name, prior=prior)
+        prior_nested = {
+            str(item.get("dir") or ""): item
+            for item in (prior.get("nested") or [])
+            if isinstance(item, dict) and str(item.get("dir") or "")
+        }
 
         slim = top_plan is not None
         mode = "dirtar-slim" if slim else "dirtar"
@@ -811,7 +822,9 @@ def index_targets(cfg: Config) -> dict[str, Any]:
             # nothing (restore rebuilds .git) and would cost a full gc.
             _reclaim_stash_objects(target)
         nested = (
-            _plan_nested_repos(target, nested_candidate, bundle_dir, name)
+            _plan_nested_repos(
+                target, nested_candidate, bundle_dir, name, prior_nested
+            )
             if slim
             else []
         )
