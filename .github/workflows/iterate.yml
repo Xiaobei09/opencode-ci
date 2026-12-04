@@ -193,8 +193,8 @@ jobs:
       - name: Self-test default workspace
         # R3330: every host launch must point OpenCode at the targets root, not
         # the public CI checkout. Runs the decision block for real (override /
-        # TARGETS_DIR / hard default / missing-dir fail closed) and locks the
-        # positional-argument wiring; no cd, no network.
+        # TARGETS_DIR / hard-default expression / missing-dir fail closed) and
+        # locks the positional-argument wiring; no cd, no network.
         run: bash .github/scripts/default-workspace.test.sh
 
       - name: Self-test unbound session startup gate

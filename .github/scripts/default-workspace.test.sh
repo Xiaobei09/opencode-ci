@@ -52,7 +52,14 @@ out="$(resolve "$TD" "" "$TD/targets")"
 [ "$out" = "$TD/targets" ]
 ck "未显式覆盖时跟随 TARGETS_DIR（=$out）" $?
 
-out="$(env -u DEFAULT_WORKSPACE -u TARGETS_DIR bash -c 'set +eu; GITHUB_WORKSPACE=/tmp/x; eval "$1" >/dev/null 2>&1; printf "%s" "$WORK_DIR"' _ "$BLOCK")"
+# R3331：本自检在 Prepare target workspace 之前运行，/home/runner/work/targets
+# 还不存在；直接执行整个决策块会被 fail-closed 拦下，拿不到默认值。这里只执行
+# 赋值行验证硬默认，目录缺失分支由下一条用例覆盖。
+WORK_DIR_LINE="$(grep -m1 '^WORK_DIR=' "$SCRIPT")"
+[ -n "$WORK_DIR_LINE" ]
+ck "存在默认工作区赋值行" $?
+
+out="$(env -u DEFAULT_WORKSPACE -u TARGETS_DIR bash -c 'set +eu; eval "$1"; printf "%s" "$WORK_DIR"' _ "$WORK_DIR_LINE")"
 [ "$out" = "/home/runner/work/targets" ]
 ck "无任何环境变量时硬默认 /home/runner/work/targets（=$out）" $?
 
