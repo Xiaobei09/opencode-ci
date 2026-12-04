@@ -96,11 +96,14 @@ class FreshnessGuardTest(unittest.TestCase):
         ), mock.patch(
             "snapshot.restore.defer_remove_tree"
         ), mock.patch(
+            "snapshot.restore.seed_branch_tip"
+        ) as seed_tip, mock.patch(
             "snapshot.restore._apply_branch_source"
         ) as branch_source:
             source = restore_env(self.cfg)
         self.assertIn("test", source)
         branch_source.assert_not_called()
+        seed_tip.assert_called_once()
 
     def test_release_failure_falls_back_to_branch_inside_window(self) -> None:
         now = int(time.time())

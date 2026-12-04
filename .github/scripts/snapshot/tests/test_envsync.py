@@ -25,7 +25,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from snapshot import envsync  # noqa: E402
 from snapshot.config import Config  # noqa: E402
-from snapshot.envsync import BranchInfo, apply, probe, seed_after_apply, token_overlay  # noqa: E402
+from snapshot.envsync import BranchInfo, apply, probe, seed_after_apply, seed_branch_tip, token_overlay  # noqa: E402
 from snapshot.util import SnapshotError  # noqa: E402
 
 
@@ -289,6 +289,102 @@ class EnvSyncTest(unittest.TestCase):
         self.assertFalse((branch / ".git").exists())
         self.assertTrue((self.tmp / "seed/.git/HEAD").is_file())
         self.assertTrue((self.tmp / "seed/env-sync.json").is_file())
+
+    def _seed_origin(self) -> tuple[Path, Path, str]:
+        origin = self.tmp / "origin.git"
+        _run(["git", "init", "-q", "--bare", "-b", "env-sync", origin])
+        _git(origin, "config", "uploadpack.allowFilter", "true")
+        _git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        src = self.tmp / "src"
+        _run(["git", "init", "-q", "-b", "env-sync", src])
+        _git(src, "config", "user.email", "t@example.invalid")
+        _git(src, "config", "user.name", "t")
+        (src / "payload").mkdir()
+        (src / "payload/keep.txt").write_text("keep\n")
+        (src / "payload/big.bin").write_bytes(b"x" * 200_000)
+        _git(src, "add", "-A")
+        _git(src, "commit", "-qm", "root")
+        _git(src, "remote", "add", "origin", str(origin))
+        _git(src, "push", "-q", "origin", "env-sync")
+        return origin, src, _git(src, "rev-parse", "HEAD").stdout.strip()
+
+    def test_seed_branch_tip_enables_a_fast_forward_push(self) -> None:
+        origin, src, tip = self._seed_origin()
+        seed = self.tmp / "seed"
+        with mock.patch.dict(
+            os.environ,
+            dict(self.env, ENV_SYNC_SEED_DIR=str(seed), ENV_SYNC_ORIGIN=str(origin)),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        self.assertTrue(seed_branch_tip(cfg, BranchInfo(available=True, commit=tip), timeout=30))
+        self.assertTrue((seed / ".git").is_dir())
+        self.assertEqual(_git(seed, "rev-parse", "refs/heads/env-sync").stdout.strip(), tip)
+        # No checkout: the bridge rsyncs the payload from $HOME afterwards.
+        self.assertFalse((seed / "payload").exists())
+
+        shutil.copytree(src / "payload", seed / "payload")
+        (seed / "payload/keep.txt").write_text("keep changed\n")
+        _git(seed, "config", "user.email", "t@example.invalid")
+        _git(seed, "config", "user.name", "t")
+        _git(seed, "add", "-A", "-f", "--", "payload")
+        tree = _git(seed, "write-tree").stdout.strip()
+        commit = _git(seed, "commit-tree", tree, "-p", tip, "-m", "delta").stdout.strip()
+        _git(seed, "update-ref", "refs/heads/env-sync", commit)
+        _git(seed, "push", "-q", "-f", "origin", "refs/heads/env-sync:refs/heads/env-sync")
+
+        self.assertEqual(_git(origin, "rev-parse", "env-sync").stdout.strip(), commit)
+        self.assertEqual(_git(origin, "rev-parse", "env-sync^").stdout.strip(), tip)
+        # Only the changed blob/tree/commit may be pushed; the unchanged
+        # 200KB blob must not appear in the delta.
+        big_blob = _git(src, "rev-parse", "HEAD:payload/big.bin").stdout.strip()
+        delta = _git(origin, "rev-list", "--objects", f"{tip}..{commit}").stdout
+        self.assertNotIn(big_blob, delta)
+        self.assertIn("payload/keep.txt", delta)
+
+    def test_seed_branch_tip_is_fail_open(self) -> None:
+        seed = self.tmp / "seed"
+        with mock.patch.dict(
+            os.environ,
+            dict(
+                self.env,
+                ENV_SYNC_SEED_DIR=str(seed),
+                ENV_SYNC_ORIGIN=str(self.tmp / "does-not-exist.git"),
+            ),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        self.assertFalse(seed_branch_tip(cfg, BranchInfo(available=True, commit="a" * 40), timeout=5))
+        self.assertFalse((seed / ".git").exists())
+        with mock.patch.object(envsync, "_seed_branch_tip", side_effect=RuntimeError("boom")):
+            self.assertFalse(
+                seed_branch_tip(cfg, BranchInfo(available=True, commit="a" * 40), timeout=5)
+            )
+
+    def test_seed_branch_tip_leaves_an_existing_parent(self) -> None:
+        origin, src, tip = self._seed_origin()
+        seed = self.tmp / "seed"
+        _run(["git", "clone", "-q", "-b", "env-sync", origin, seed])
+        before = _git(seed, "rev-parse", "refs/heads/env-sync").stdout.strip()
+        with mock.patch.dict(
+            os.environ,
+            dict(self.env, ENV_SYNC_SEED_DIR=str(seed), ENV_SYNC_ORIGIN=str(origin)),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        self.assertFalse(seed_branch_tip(cfg, BranchInfo(available=True, commit=tip), timeout=5))
+        self.assertEqual(_git(seed, "rev-parse", "refs/heads/env-sync").stdout.strip(), before)
+
+    def test_seed_branch_tip_skips_when_no_branch_exists(self) -> None:
+        seed = self.tmp / "seed"
+        with mock.patch.dict(
+            os.environ,
+            dict(self.env, ENV_SYNC_SEED_DIR=str(seed)),
+            clear=False,
+        ):
+            cfg = Config.from_env()
+        self.assertFalse(seed_branch_tip(cfg, BranchInfo(available=False, commit=""), timeout=5))
+        self.assertFalse((seed / ".git").exists())
 
     def test_prepare_uses_a_hardlinked_seed(self) -> None:
         origin = self.tmp / "origin.git"

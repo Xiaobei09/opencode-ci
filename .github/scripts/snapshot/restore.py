@@ -19,7 +19,7 @@ from typing import Any, Sequence
 
 from .config import Config
 from .envsync import BranchInfo, apply as apply_branch, prepare as prepare_branch, probe as probe_branch
-from .envsync import seed_after_apply, token_overlay, token_overlay_api
+from .envsync import seed_after_apply, seed_branch_tip, token_overlay, token_overlay_api
 from .manifest import Manifest, Section
 from .pack import (
     Codec,
@@ -637,6 +637,10 @@ def restore_env(cfg: Config) -> str:
                 # API is enough and keeps the fallback fast.
                 token_overlay_api(cfg)
             guard_bridge_version(cfg)
+            if branch_error is None and (branch.available or branch.commit):
+                # R3260: the release path never clones env-sync, so seed just
+                # the branch tip (commit+trees) for the next bridge push.
+                seed_branch_tip(cfg, branch)
             applied = True
             return f"{candidate.label} ({candidate.when})"
         except Exception as exc:  # noqa: BLE001

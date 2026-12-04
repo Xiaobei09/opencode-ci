@@ -352,6 +352,93 @@ def seed_after_apply(cfg: Config, branch: Path) -> None:
             warn(f"env-sync seed move failed (next push may be an orphan root): {exc}")
 
 
+def _seed_tip(seed: Path) -> str:
+    proc = git(seed, "rev-parse", "--verify", "-q", "refs/heads/env-sync", timeout=15)
+    return (proc.stdout or b"").decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
+
+
+def seed_branch_tip(cfg: Config, info: BranchInfo, timeout: float | None = None) -> bool:
+    """R3260: give the next push a parent even when restore used the release.
+
+    R3255 prefers the release inside the 120s freshness window.  That path
+    never clones env-sync, so the bridge worktree starts without ``.git`` and
+    its first sync creates an orphan root and re-uploads the whole ~2.9GB tree
+    (2026-12-04 21:41Z: 652MB pack, 108s).  Fetch only the branch commit and
+    trees (blobless, depth 1) into the seed worktree: the bridge re-rsyncs the
+    payload from $HOME, so no checkout is needed, and ``git add``/``push`` can
+    fast-forward from the old tip and send only the delta.
+
+    Fail-open: a missing seed only costs the previous orphan-root upload.  A
+    timeout or an unsupported server must never fail the restore.
+    """
+    try:
+        return _seed_branch_tip(cfg, info, timeout)
+    except Exception as exc:  # noqa: BLE001 - seeding must never reject a release
+        warn(f"env-sync: next-run seed failed ({exc}); push may be an orphan root")
+        return False
+
+
+def _seed_branch_tip(cfg: Config, info: BranchInfo, timeout: float | None = None) -> bool:
+    seed = cfg.seed_dir
+    if seed is None or not (info.available or info.commit):
+        return False
+    if _valid_git(seed) and _seed_tip(seed):
+        log("env-sync: next-run seed already has a parent; leaving it untouched")
+        return False
+    _clean_seed_junk(seed)
+    if (seed / ".git").exists():
+        _quarantine_seed(cfg)
+    ensure_dir(seed)
+    if git(seed, "init", "-q", timeout=15).returncode != 0:
+        warn("env-sync: could not init the next-run seed; push may be an orphan root")
+        return False
+    git(seed, "remote", "add", "origin", _origin(cfg), timeout=15)
+    t0 = time.monotonic()
+    try:
+        proc = git(
+            seed,
+            "fetch",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "--no-tags",
+            "origin",
+            "env-sync",
+            timeout=timeout if timeout is not None else min(cfg.seed_fetch_timeout, 20.0),
+        )
+    except SnapshotError as exc:
+        warn(f"env-sync: next-run seed fetch failed ({exc}); push may be an orphan root")
+        remove_tree(seed / ".git")
+        return False
+    tip = ""
+    if proc.returncode == 0:
+        try:
+            tip = git(seed, "rev-parse", "FETCH_HEAD", timeout=15).stdout.decode().strip()
+        except SnapshotError:
+            tip = ""
+    if not tip:
+        remove_tree(seed / ".git")
+        warn(
+            "env-sync: could not fetch the next-run parent "
+            f"after {time.monotonic() - t0:.1f}s; push may be an orphan root"
+        )
+        return False
+    try:
+        ok = git(seed, "update-ref", "refs/heads/env-sync", tip, timeout=15).returncode == 0
+    except SnapshotError:
+        ok = False
+    if not ok:
+        remove_tree(seed / ".git")
+        warn("env-sync: could not record the next-run parent; push may be an orphan root")
+        return False
+    git(seed, "symbolic-ref", "HEAD", "refs/heads/env-sync", timeout=15)
+    log(
+        "env-sync: seeded the next run's worktree from branch "
+        f"{tip[:12]} (blobless, {time.monotonic() - t0:.1f}s)"
+    )
+    return True
+
+
 def token_overlay(cfg: Config, branch: Path) -> int:
     """Copy only missing bot credential files from the branch.
 
