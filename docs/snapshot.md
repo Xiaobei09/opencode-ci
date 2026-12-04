@@ -567,6 +567,18 @@ carry key 同时认识两种产物。测试覆盖预建索引直装
 （`test_restored_pack_uses_prebuilt_index`）、pack/idx 被篡改、缺失以及
 refresh 重建。预期线上 targets 重建段 38.1s → ~9s。
 
+R3257 在没有 429 rollover 请求时跳过 run-end 的 env-sync push。分支 push
+的唯一不可替代作用是把 `$HOME/.config/opencode/rollover-requests/ses_*.json`
+变成跨轮持久状态；正常恢复已经从 `always` 轮的 `$HOME` 打包了新的 release
+env，R3255 又让 restore 在 120s 窗口内优先 release，所以无请求时再推一次
+2.87GB 分支既慢又和 DB 备份/压缩抢 I/O。新逻辑只在 24h 内存在请求文件时
+保留 R3238 的并行 push；捕获期间新出现的请求会在写 manifest 前补跑 push。
+若 release publish 失败且 push 被跳过，则把 push 作为最后兜底再跑一次，
+保证请求仍有持久载体。`test_snapshot.test_always_mode_skips_env_sync_without_rollover_request`
+锁定无请求跳过，`test_publish_failure_after_skip_pushes_env_sync` 锁定
+publish 失败兜底；原有的 overlap 测试改为先放一个请求文件，继续锁定有请求
+时的并行路径。
+
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部
 条目只会让 `.git` 每轮多存一份修改（R3229 之后也会被误当成用户 stash 打进

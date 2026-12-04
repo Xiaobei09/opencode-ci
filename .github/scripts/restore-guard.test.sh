@@ -256,10 +256,21 @@ ck "R3238 always 轮 env-sync 与捕获并行，auto 轮仍串行" \
   "$(grep -Fq 'R3238' "$HERE/snapshotctl.py" \
      && grep -Fq 'thread_name_prefix="env-sync"' "$HERE/snapshotctl.py" \
      && grep -Fq 'sync_future = sync_pool.submit(_run_env_sync, cfg)' "$HERE/snapshotctl.py" \
-     && grep -Fq 'if sync_future is None:' "$HERE/snapshotctl.py" \
+     && grep -Fq 'if sync_future is None and not skip_env_sync:' "$HERE/snapshotctl.py" \
      && grep -Fq 'if sync_ok and env_source == "live-home":' "$HERE/snapshotctl.py" \
      && grep -Fq 'def test_always_mode_overlaps_env_sync_with_capture' "$HERE/snapshot/tests/test_snapshot.py" \
      && grep -Fq 'R3238' "$HERE/../../docs/snapshot.md" \
+     && echo 1 || echo 0)"
+# R3257（D9）：没有 rollover 请求时跳过 run-end push；有请求时保留 R3238
+# 的并行路径，publish 失败且跳过时再用 push 兜底。
+ck "R3257 无 rollover 请求跳过 env-sync，失败时兜底" \
+  "$(grep -Fq 'R3257' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def _rollover_requests_pending' "$HERE/snapshotctl.py" \
+     && grep -Fq 'run-end env-sync skipped: no pending rollover request' "$HERE/snapshotctl.py" \
+     && grep -Fq 'publish failed after skipping env-sync' "$HERE/snapshotctl.py" \
+     && grep -Fq 'def test_always_mode_skips_env_sync_without_rollover_request' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'def test_publish_failure_after_skip_pushes_env_sync' "$HERE/snapshot/tests/test_snapshot.py" \
+     && grep -Fq 'R3257' "$HERE/../../docs/snapshot.md" \
      && echo 1 || echo 0)"
 # R3239（D9）：refresh_fingerprints 不会重判 dirtar→slim；pre-pack 索引
 # 缺失/过旧时必须整表重建，否则 R3234 的 slim 结果会被旧模式覆盖。

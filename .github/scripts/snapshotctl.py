@@ -4,7 +4,8 @@
 Commands
 --------
   save-workspace [--refresh-fp]   index target worktrees / fingerprints
-  snapshot                        push env-sync, capture, publish a generation
+  snapshot                        capture and publish a generation (env-sync
+                                  branch push only when a rollover request waits)
   restore-env                     restore $HOME (branch, v3 release, legacy)
   restore-targets                 restore records + target workspaces
   list                            show published generations
@@ -134,6 +135,37 @@ def _privacy_check(cfg: Config) -> None:
 def _durable_marker() -> Path:
     root = Path(os.environ.get("RUNNER_TEMP") or "/tmp")
     return root / "snapshot-env.durable"
+
+
+def _rollover_requests_pending(cfg: Config) -> bool:
+    """R3257: only the branch push makes a 429 rollover request durable.
+
+    The release env is packed from $HOME on every `always` round, so the
+    run-end branch push is redundant for restore and for the relay unless a
+    request is waiting in $HOME.  Any recent request file counts (not only an
+    "actionable" one): a false positive merely runs the old path, while a
+    false negative could drop the request.  The workflow's relay check uses
+    the same 24h mtime window.
+    """
+    override = os.environ.get("ROLLOVER_REQUEST_DIR", "")
+    root = (
+        Path(override)
+        if override
+        else cfg.home / ".config/opencode/rollover-requests"
+    )
+    try:
+        candidates = list(root.glob("ses_*.json"))
+    except OSError:
+        return True
+    cutoff = time.time() - 24 * 3600
+    for path in candidates:
+        try:
+            if path.stat().st_mtime >= cutoff:
+                return True
+        except OSError:
+            # A request we cannot inspect must keep the old, safe path.
+            return True
+    return False
 
 
 def _run_env_sync(cfg: Config) -> bool:
@@ -463,13 +495,31 @@ def cmd_snapshot(cfg: Config, args) -> int:
     # push outcome, so env-sync does not gate the capture plan.  Run the
     # 20s branch push in a worker and let $HOME capture, records and targets
     # proceed underneath it.  `auto` still waits: carry depends on sync_ok.
+    # R3257: skip the run-end push entirely when no rollover request is
+    # waiting.  The branch push exists to make those requests durable; the
+    # release env is packed fresh from $HOME and is the restore source.  A
+    # request that appears mid-capture is caught after the capture below.
+    skip_env_sync = (
+        cfg.env_full_capture == "always"
+        and cfg.env_sync_enabled
+        and not args.skip_env_sync
+        and not _rollover_requests_pending(cfg)
+    )
     sync_pool: ThreadPoolExecutor | None = None
     sync_future: Future | None = None
-    if cfg.env_full_capture == "always" and cfg.env_sync_enabled and not args.skip_env_sync:
+    env_sync_ran = False
+    if skip_env_sync:
+        log(
+            "run-end env-sync skipped: no pending rollover request; "
+            "the fresh release env is the durable source"
+        )
+    elif cfg.env_full_capture == "always" and cfg.env_sync_enabled and not args.skip_env_sync:
         sync_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="env-sync")
         sync_future = sync_pool.submit(_run_env_sync, cfg)
+        env_sync_ran = True
     elif not args.skip_env_sync:
         sync_ok = _run_env_sync(cfg)
+        env_sync_ran = True
 
     def finish_env_sync() -> bool:
         nonlocal sync_ok, branch_commit
@@ -496,7 +546,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
         )
         return sync_ok
 
-    if sync_future is None:
+    if sync_future is None and not skip_env_sync:
         finish_env_sync()
 
     store = ReleaseStore(cfg)
@@ -751,6 +801,30 @@ def cmd_snapshot(cfg: Config, args) -> int:
             raise SnapshotError("nothing was captured (no env and no targets)")
         phase("capture", phase_t0)
 
+        # R3257: a rollover request can appear while the capture is running.
+        # The branch push is the request's only durable carrier, so run it now
+        # instead of relying on the relay's synchronous fallback.
+        if skip_env_sync and not env_sync_ran and _rollover_requests_pending(cfg):
+            warn(
+                "a rollover request appeared during capture; "
+                "running the env-sync branch push before publish"
+            )
+            deferred_t0 = time.monotonic()
+            sync_ok = _run_env_sync(cfg)
+            env_sync_ran = True
+            if sync_ok:
+                try:
+                    branch_commit = _env_sync_commit(cfg)
+                except Exception as exc:  # noqa: BLE001 - provenance only
+                    warn(f"could not record the env-sync branch commit: {exc}")
+                if env_source == "live-home":
+                    env_source = "live-home-after-sync"
+            print(
+                f"snapshot timing: env-sync {'ok' if sync_ok else 'not durable'} "
+                f"({time.monotonic() - deferred_t0:.1f}s)",
+                flush=True,
+            )
+
         # R3238: join the background push only now, after env/records/targets
         # have used its 20s window.  A failed push still leaves the fresh
         # release env usable, exactly like the sequential path.
@@ -758,6 +832,8 @@ def cmd_snapshot(cfg: Config, args) -> int:
             finish_env_sync()
             if sync_ok and env_source == "live-home":
                 env_source = "live-home-after-sync"
+        elif skip_env_sync and not env_sync_ran:
+            print("snapshot timing: env-sync skipped (0.0s)", flush=True)
 
         manifest = Manifest(
             generation=generation,
@@ -819,6 +895,16 @@ def cmd_snapshot(cfg: Config, args) -> int:
                 # The branch already holds the final state.  Failing the whole
                 # step would skip relay/notify for a transient GitHub hiccup.
                 return 0
+            if skip_env_sync and not env_sync_ran and not args.skip_env_sync:
+                # R3257: the branch push was skipped because no rollover
+                # request was waiting.  If the release publish fails, the
+                # branch is the only durable copy left, so pay for it now.
+                warn(
+                    "publish failed after skipping env-sync; "
+                    "pushing the branch as the durability fallback"
+                )
+                if _run_env_sync(cfg):
+                    return 0
             return 1
 
         phase("publish", phase_t0)

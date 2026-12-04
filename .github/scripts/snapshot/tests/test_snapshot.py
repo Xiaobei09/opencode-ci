@@ -274,11 +274,22 @@ class SnapshotFlowTest(unittest.TestCase):
         )
         self.assertEqual({e["dir"] for e in restored_index["snapshots"]}, {"alpha", "beta"})
 
+    def _make_rollover_request(self, sid: str = "ses_testrollover") -> Path:
+        folder = self.home / ".config/opencode/rollover-requests"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{sid}.json"
+        path.write_text(
+            json.dumps({"sid": sid, "ts": int(time.time() * 1000)}),
+            encoding="utf-8",
+        )
+        return path
+
     def test_always_mode_overlaps_env_sync_with_capture(self) -> None:
         # R3238: the run-end push must not serialise in front of the local
         # pack.  The fake bridge script only succeeds if the build directory
         # appears while it is still running; a sequential sync would time out
         # and leave env_source at "live-home".
+        self._make_rollover_request()
         script = self.sessions / "opencode/config/scripts/env-sync.sh"
         script.parent.mkdir(parents=True)
         marker = self.state / "sync-saw-build"
@@ -308,6 +319,61 @@ class SnapshotFlowTest(unittest.TestCase):
         self.assertTrue(marker.is_file(), text)
         newest = self.manifests()[0]
         self.assertEqual(newest["sources"]["env"], "live-home-after-sync")
+
+    def test_always_mode_skips_env_sync_without_rollover_request(self) -> None:
+        # R3257: the release env is packed from $HOME on every `always`
+        # round, so the branch push is redundant unless a rollover request
+        # is waiting for its only durable carrier.
+        script = self.sessions / "opencode/config/scripts/env-sync.sh"
+        script.parent.mkdir(parents=True)
+        called = self.state / "env-sync-called"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f"touch '{called}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+
+        proc = self.publish(
+            extra_env={
+                "SNAPSHOT_ENV_FULL_CAPTURE": "always",
+                "SNAPSHOT_DISABLE_ENV_SYNC": "0",
+            }
+        )
+        text = proc.stdout + proc.stderr
+        self.assertIn("run-end env-sync skipped", text)
+        self.assertFalse(called.exists(), text)
+        newest = self.manifests()[0]
+        self.assertEqual(newest["sources"]["env"], "live-home")
+        self.assertEqual(newest["sources"]["env_sync"], "unavailable")
+
+    def test_publish_failure_after_skip_pushes_env_sync(self) -> None:
+        # R3257: when the branch push was skipped and the release publish
+        # fails, the branch is the only durable copy left; the snapshot must
+        # run env-sync before reporting failure.
+        script = self.sessions / "opencode/config/scripts/env-sync.sh"
+        script.parent.mkdir(parents=True)
+        called = self.state / "env-sync-fallback"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            f"touch '{called}'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+
+        proc = self.publish(
+            extra_env={
+                "SNAPSHOT_ENV_FULL_CAPTURE": "always",
+                "SNAPSHOT_DISABLE_ENV_SYNC": "0",
+                "FAKE_GH_FAIL_UPLOAD": "snapshot.*.json",
+            }
+        )
+        text = proc.stdout + proc.stderr
+        self.assertIn("publish failed after skipping env-sync", text)
+        self.assertTrue(called.exists(), text)
+        # The branch push succeeded, so the wrapper reports rc=0 even though
+        # the release manifest was not published.
+        self.assertEqual(proc.returncode, 0, text)
 
     def test_stale_prepack_index_forces_full_rebuild(self) -> None:
         # R3239: refresh_fingerprints never re-plans a dirtar entry, so a

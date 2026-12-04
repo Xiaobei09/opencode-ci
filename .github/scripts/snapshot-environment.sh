@@ -5,12 +5,15 @@
 # keeps the historical entry point (the workflow calls this file, sometimes in
 # the background and sometimes synchronously) and the historical contract:
 #
-#   * rc=0 when the run-end env-sync branch became durable, even if release
-#     upload later failed (the branch already holds the final state);
-#   * rc=1 when nothing durable was saved (packaging failed before the branch
-#     push), so the workflow surfaces the failure instead of pretending;
-#   * $RUNNER_TEMP/snapshot-env.durable is written as soon as the branch push
-#     succeeds, which is what the rollover relay waits for;
+#   * rc=0 when the release was published, or when the run-end env-sync branch
+#     became durable even if release upload later failed (the branch already
+#     holds the final state);
+#   * rc=1 when nothing durable was saved (packaging failed and the branch push
+#     could not cover it), so the workflow surfaces the failure instead of
+#     pretending;
+#   * $RUNNER_TEMP/snapshot-env.durable is written only when the branch push
+#     runs and succeeds; the relay waits for it only while a rollover request
+#     is pending.
 #   * the 30s advisory and the non-opencode 60s budget are printed here.
 #
 # Environment knobs (all optional):
