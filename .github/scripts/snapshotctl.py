@@ -622,7 +622,9 @@ def cmd_snapshot(cfg: Config, args) -> int:
     # worker returns the index metadata; the main thread only reads it after
     # the join.  R3258 chains the records tar behind the same future, so the
     # worker can never write workspace-snapshots/index.json while the records
-    # archive reads that directory.
+    # archive reads that directory.  R3259 removes the workflow's serial
+    # save-workspace pre-pass: the full re-plan (which preserves dirtar→slim
+    # flips) and the restored-pack reuse both happen in this worker.
     records_section: Section | None = None
     targets_section: Section | None = None
     carried_targets = False
@@ -642,11 +644,15 @@ def cmd_snapshot(cfg: Config, args) -> int:
             if index_age > 600 or not (load_index(cfg).get("snapshots") or []):
                 # R3239：refresh_fingerprints 只对已经是 slim 的条目重判 slim
                 # 条件，dirtar→slim 的翻转只发生在 index_targets。
+                # R3259：workflow 不再预先 save-workspace，恢复出的 index mtime
+                # 必然超过 600s，所以 run-end 正常走这里；index_targets 会按
+                # refs_digest 复用上一代 target-bundles pack，不再每轮重建
+                # 245MB 的 proxyip 本地 ref 包。
                 index_targets(cfg)
             else:
-                # The workflow normally ran save-workspace seconds earlier.
-                # Re-hash now so a file appended during env-sync is represented
-                # by the tar.
+                # Only a snapshot right after an explicit save-workspace lands
+                # here.  Re-hash now so a file appended during env-sync is
+                # represented by the tar.
                 refresh_fingerprints(cfg)
             index = load_index(cfg)
             target_fp, target_entries, target_mode = _targets_fingerprint(cfg, index)

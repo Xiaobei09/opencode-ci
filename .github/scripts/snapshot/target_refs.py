@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from .util import (
     fetch_blobless,
     git,
     git_text,
+    log,
     run,
     sha256_file,
     warn,
@@ -75,21 +77,6 @@ def _ref_kind(name: str) -> str:
     return "other"
 
 
-def _shallow_boundary(repo_dir: Path, commit: str) -> bool:
-    """True when ``commit`` is a recorded shallow boundary of this clone."""
-    path = _git_path(repo_dir, "shallow")
-    if path is None:
-        return False
-    try:
-        boundaries = {
-            line.strip()
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
-        }
-    except OSError:
-        return False
-    return commit in boundaries
-
-
 def _origin_can_serve(repo_dir: Path, commit: str) -> bool:
     """Ask ``origin`` whether it can serve ``commit`` without writing anything.
 
@@ -99,24 +86,40 @@ def _origin_can_serve(repo_dir: Path, commit: str) -> bool:
     「commit 是否在 origin」被误判为否，整个 400MB `.git` 被钉进目标包。
 
     `git fetch --dry-run --depth=1` 只向 upload-pack 询问 want 是否存在：
-    GitHub 对不可达对象回 "not our ref"（rc=128），可服务时 rc=0，且不写
-    refs/objects/shallow（`--filter=tree:0` 让支持 partial clone 的服务器
-    只发 commit 对象；不支持的服务器会告警后忽略，dry-run 也不会落盘）。
-    恢复端本来就是按 SHA `fetch --depth=1` 取当前提交，所以这里证明的
-    正是恢复所需的能力。
+    GitHub 对不可达对象回 "not our ref"（rc=128），可服务时 rc=0
+    （`--filter=tree:0` 让支持 partial clone 的服务器只发 commit 对象；
+    不支持的服务器会告警后忽略）。
+
+    R3259：这个探测现在会频繁触发，所以必须彻底隔离副作用。对具名 remote
+    跑 `fetch --depth=1 --filter=tree:0` 即使 `--dry-run` 也会把
+    `remote.origin.promisor` / `partialclonefilter` 写进目标 `.git/config`，
+    并在目标 `.git/shallow` 留下探测的 commit；直接按 URL 传参也仍会写
+    target 的 shallow。因此在临时 bare 仓库里按 origin URL + SHA 探测，
+    目标仓库的 config/shallow/refs/objects 一个字节都不动。探测失败、无
+    remote 或任何异常都保守返回 False（留在 bundle/全量路径）。
     """
+    url = git_text(repo_dir, "remote", "get-url", "origin", timeout=15)
+    if not url:
+        return False
     try:
-        proc = git(
-            repo_dir,
-            "fetch",
-            "--dry-run",
-            "--depth=1",
-            "--filter=tree:0",
-            "origin",
-            commit,
-            timeout=20,
-        )
-    except SnapshotError as exc:
+        with tempfile.TemporaryDirectory(prefix="snapshot-origin-probe-") as tmp:
+            probe_dir = Path(tmp)
+            init = git(probe_dir, "init", "--bare", "--quiet", timeout=20)
+            if init.returncode != 0:
+                warn(f"cannot init origin probe repo: {_text(init)[-300:]}")
+                return False
+            proc = git(
+                probe_dir,
+                "fetch",
+                "--dry-run",
+                "--depth=1",
+                "--filter=tree:0",
+                "--no-tags",
+                url,
+                commit,
+                timeout=20,
+            )
+    except (OSError, SnapshotError) as exc:
         # An unreachable origin must keep the conservative full archive, not
         # abort the whole pre-pack index.
         warn(f"cannot probe origin for {commit[:12]}: {exc}")
@@ -133,6 +136,13 @@ def commit_on_remote(repo_dir: Path, commit: str) -> bool:
     back to a synthetic local commit, silently replacing the real history.
     Only origin's remote-tracking refs prove restore can fetch it (or, for a
     disconnected shallow root, a direct upload-pack probe; R3234).
+
+    R3259：slim 恢复只重建当前分支的 remote-tracking ref，额外分支的
+    ``refs/remotes/origin/*`` 不会回来，所以本地包含判断失败并不等于
+    commit 不在 origin。此时直接向 upload-pack 探测（``--dry-run`` 不写
+    refs/objects）；可服务就按 origin 处理，避免把可重新取回的历史每轮
+    打进 pack（proxyip 245MB / 16.8s 的根因）。探测失败/无远端仍返回
+    False，保守地留在 bundle/全量路径。
     """
     if not commit or not _is_sha(commit):
         return False
@@ -144,11 +154,7 @@ def commit_on_remote(repo_dir: Path, commit: str) -> bool:
         if line.strip()
     ):
         return True
-    # R3234: a shallow clone can hold several disconnected roots, so local
-    # containment is not proof of absence.  Only a boundary commit needs the
-    # network probe; an ordinary unreachable commit is a real force-push and
-    # still belongs in the full archive.
-    return _shallow_boundary(repo_dir, commit) and _origin_can_serve(repo_dir, commit)
+    return _origin_can_serve(repo_dir, commit)
 
 
 def _stash_entries(repo_dir: Path) -> list[dict[str, str]]:
@@ -400,12 +406,100 @@ def _create_local_ref_pack(
     }
 
 
+def _artifact_matches(bundle_dir: Path, rel: Any, want: Any) -> bool:
+    """True when ``rel`` names a target-bundles artifact with the recorded sha."""
+    if not isinstance(rel, str) or not isinstance(want, str) or not want:
+        return False
+    parts = Path(rel).parts
+    if not parts or parts[0] != BUNDLE_DIRNAME or Path(rel).name in ("", ".", ".."):
+        return False
+    path = bundle_dir / Path(rel).name
+    if not path.is_file():
+        return False
+    try:
+        return sha256_file(path) == want
+    except OSError:
+        return False
+
+
+def _reuse_local_ref_plan(
+    bundle_dir: Path,
+    prior: dict[str, Any] | None,
+    current_source: str,
+    commit: str,
+    refs: list[dict[str, str]],
+    stashes: list[dict[str, str]],
+) -> dict[str, Any] | None:
+    """Reuse the previous local-ref pack when the plan and bytes are unchanged.
+
+    R3259：workflow 不再在快照前串行跑 save-workspace。恢复出的 index 只有
+    上一代那么旧，但 mtime 必然超过 600s 的 fast-path 窗口，所以每个 run-end
+    都会走 index_targets。若 refs 没变，重建 245MB 的 proxyip pack 纯属浪费；
+    这里按完整 ref/stash 计划 + 产物 sha256 判定可复用。
+
+    恢复端不会重建额外分支的 ``refs/remotes/origin/*``，因此不能比较包含
+    remote refs 的 ``refs_digest``（restore 后必然不同）。``refs`` 里的
+    ``source`` 已由 ``commit_on_remote`` 的 origin 探测给出，等价覆盖远端
+    漂移；当前分支为 bundle 时再显式要求 commit 不变，因为该 commit 必须
+    已在 pack 里。
+    """
+    if not isinstance(prior, dict):
+        return None
+    if str(prior.get("current_source") or "") != current_source:
+        return None
+    if current_source == "bundle" and str(prior.get("commit") or "") != commit:
+        return None
+    if prior.get("refs") != refs or prior.get("stashes") != stashes:
+        return None
+    pack = str(prior.get("pack") or "")
+    idx = str(prior.get("pack_idx") or "")
+    bundle = str(prior.get("bundle") or "")
+    try:
+        pack_bytes = int(prior.get("pack_bytes") or 0)
+        idx_bytes = int(prior.get("pack_idx_bytes") or 0)
+        bundle_bytes = int(prior.get("bundle_bytes") or 0)
+    except (TypeError, ValueError):
+        return None
+    prereqs = prior.get("bundle_prereqs")
+    shallow = prior.get("bundle_shallow")
+    if not isinstance(prereqs, list) or not isinstance(shallow, list):
+        return None
+    if pack or idx:
+        if not (
+            _artifact_matches(bundle_dir, pack, prior.get("pack_sha256"))
+            and _artifact_matches(bundle_dir, idx, prior.get("pack_idx_sha256"))
+        ):
+            return None
+        reused: dict[str, Any] = {
+            "pack": pack,
+            "pack_sha256": str(prior.get("pack_sha256") or ""),
+            "pack_bytes": pack_bytes,
+            "pack_idx": idx,
+            "pack_idx_sha256": str(prior.get("pack_idx_sha256") or ""),
+            "pack_idx_bytes": idx_bytes,
+        }
+    elif bundle:
+        if not _artifact_matches(bundle_dir, bundle, prior.get("bundle_sha256")):
+            return None
+        reused = {
+            "bundle": bundle,
+            "bundle_sha256": str(prior.get("bundle_sha256") or ""),
+            "bundle_bytes": bundle_bytes,
+        }
+    else:
+        return None
+    reused["bundle_prereqs"] = [str(item) for item in prereqs]
+    reused["bundle_shallow"] = [str(item) for item in shallow]
+    return reused
+
+
 def plan_refs(
     repo_dir: Path,
     bundle_dir: Path,
     label: str,
     *,
     allow_bundled_current: bool = False,
+    prior: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Plan how a slim restore can rebuild this repository's refs.
 
@@ -415,6 +509,10 @@ def plan_refs(
     its *current* branch (``.probe/pcb-data`` is one ahead of ``origin``);
     the top-level current branch must remain origin-reachable because restore
     uses it for the working checkout.
+
+    ``prior`` is the previous index entry for this repository.  When its ref
+    plan and local-ref artifacts still match, the pack is reused instead of
+    rebuilding it (R3259).
     """
     try:
         state = ref_state(repo_dir)
@@ -464,6 +562,7 @@ def plan_refs(
     # Keep the first occurrence; duplicate revs are harmless but make the
     # bundle header noisy and the boundary scan slower.
     bundle_revs = list(dict.fromkeys(bundle_revs))
+    digest = state_digest(state)
     bundle: dict[str, Any] = {
         "pack": "",
         "pack_sha256": "",
@@ -481,27 +580,38 @@ def plan_refs(
         "bundle_shallow": [],
     }
     if bundle_revs:
-        created = _create_local_ref_pack(repo_dir, bundle_dir, label, bundle_revs)
-        if created is None:
-            return None
-        prereqs = _boundary(repo_dir, bundle_revs)
-        if prereqs is None:
-            warn(f"cannot compute prerequisites for {repo_dir.name} local-ref pack")
-            return None
-        shallow = _shallow_commits(repo_dir, bundle_revs)
-        if shallow is None:
-            warn(f"cannot compute shallow boundaries for {repo_dir.name} local-ref pack")
-            return None
-        created["bundle_prereqs"] = prereqs
-        created["bundle_shallow"] = shallow
-        bundle.update(created)
+        reused = _reuse_local_ref_plan(
+            bundle_dir, prior, current_source, commit, refs, stashes
+        )
+        if reused is not None:
+            log(
+                f"reuse local-ref pack {label}: "
+                f"{reused.get('pack') or reused.get('bundle')} "
+                f"({reused.get('pack_bytes') or reused.get('bundle_bytes')}B)"
+            )
+            bundle.update(reused)
+        else:
+            created = _create_local_ref_pack(repo_dir, bundle_dir, label, bundle_revs)
+            if created is None:
+                return None
+            prereqs = _boundary(repo_dir, bundle_revs)
+            if prereqs is None:
+                warn(f"cannot compute prerequisites for {repo_dir.name} local-ref pack")
+                return None
+            shallow = _shallow_commits(repo_dir, bundle_revs)
+            if shallow is None:
+                warn(f"cannot compute shallow boundaries for {repo_dir.name} local-ref pack")
+                return None
+            created["bundle_prereqs"] = prereqs
+            created["bundle_shallow"] = shallow
+            bundle.update(created)
 
     return {
         "commit": commit,
         "current_source": current_source,
         "refs": refs,
         "stashes": stashes,
-        "refs_digest": state_digest(state),
+        "refs_digest": digest,
         **bundle,
     }
 

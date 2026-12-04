@@ -462,11 +462,14 @@ B，两者之间的提交从未取回，`git branch -r --contains <旧提交>` �
 不到任何 `origin/*`，旧判据因此认为「origin 没有」，把整个 `.git` 钉进
 目标包。2026-12-03 的 proxyip 就是这种状态：`main` 停在 `41c512a`，
 `origin/main` 已到 `70c40400`，本地浅历史止于 `ce7522d`，于是 400MB
-`.git` 让上一代 targets 达到 503.7MiB。现在只有边界提交才追加一次
-`git fetch --dry-run --depth=1 --filter=tree:0 origin <sha>`：GitHub 对
-不可达对象回 `not our ref`，可服务时 rc=0，且 refs/objects/shallow 都不
-落盘。恢复端本来就是按 SHA `fetch --depth=1` 取当前提交，所以探测证明的
-正是恢复所需能力；普通 force-push 掉的对象仍然回退全量。测试
+`.git` 让上一代 targets 达到 503.7MiB。现在本地看不到 `origin/*` 的提交会
+追加一次 `git fetch --dry-run --depth=1 --filter=tree:0 <origin-url> <sha>`：
+GitHub 对不可达对象回 `not our ref`，可服务时 rc=0。探测在临时 bare 仓库里
+执行（R3259），因为对具名 remote 跑带 `--depth`/`--filter` 的 fetch 即使加
+`--dry-run` 也会把 promisor 配置写进目标 `.git/config`、把探测 commit 写进
+目标 `.git/shallow`；换到临时仓库后目标仓库一个字节都不会被改动。恢复端
+本来就是按 SHA `fetch --depth=1` 取当前提交，所以探测证明的正是恢复所需
+能力；普通 force-push 掉的对象仍然回退全量。测试
 `test_shallow_head_behind_split_boundary_stays_slim` 构造两棵不连通子图，
 断言索引为 `dirtar-slim` 且恢复出的 HEAD/工作树与源一致。2026-12-03 用线上
 工作树做只读打包对照：同一批四个目标，proxyip 判 slim 后 targets 从
@@ -588,6 +591,40 @@ upload-settle 的关键路径上。新 worker 先等 `targets_future.result()`�
 阻塞等待 records 上传事件来锁定重叠，`RecordsFailureTest` 锁定失败降级；
 外层 finally 也会先收 records worker 再关上传池，避免失败路径在
 `build.cleanup()` 时仍有线程读 staging 树。
+
+R3259 去掉 run-end 快照前的串行 `save-workspace-snapshots.sh` 预索引。该步骤
+每轮都要重建 targets 索引：正常约 5s，proxyip 的本地 ref pack 需要重建时实测
+16.8s（R3256 轮 pre-save 合计 19.3s），而且完全在 `cmd_snapshot` 计时之外。
+现在快照的 targets worker 直接跑 `index_targets`（恢复出的 index 是上一代的，
+mtime 通常超过 600s 的 fast-path 窗口，因此保留 R3239 的 dirtar→slim 整表
+重判），并在 `current_source`、完整 ref/stash 计划、bundled 当前 commit 和
+pack/idx 的 sha256 都没变时复用上一代 `target-bundles/` 里的 pack，不再重新
+`pack-objects`；ref 变化、pack 损坏或远端 ref 漂移时仍整表重建。
+
+复用判据刻意不比较包含 remote-tracking refs 的 `refs_digest`：slim 恢复只
+重建当前分支的 `refs/remotes/origin/*`，额外分支的 remote ref 不会回来，
+digest 在恢复后必然不同，旧实现会因此每轮重建 pack。远端可达性改由
+`commit_on_remote` 负责——本地 `branch -r --contains` 失败时直接用
+`git fetch --dry-run --depth=1 --filter=tree:0 <origin-url> <sha>` 向
+upload-pack 探测；探测在一次性 bare 仓库里执行，不会在目标仓库写入
+promisor 配置或 shallow 标记。可服务就按 origin 处理，不再把可重新取回的
+历史打进 pack（proxyip 245MB / 16.8s 的真正根因），探测失败或无远端仍
+保守地留在 bundle/全量路径。当前分支本身是 bundle 时额外要求 commit
+不变，因为该 commit 必须已在 pack 里。
+
+索引、targets tar 和 records tar 都藏在 $HOME 捕获下面，records 仍排在
+targets future 之后。workflow 里原来的 “Save workspace snapshots” 步骤和
+`start_snapshot` 里的预保存分支一并删除。
+`test_unchanged_local_refs_reuse_restored_pack` 锁定复用（index mtime 拨旧、
+工作树变更、剪掉额外 remote-tracking ref 模拟真实恢复），
+`test_origin_probe_keeps_pruned_remote_branch_out_of_pack` 锁定 origin 探测
+及“探测不修改目标仓库 config/shallow”；
+`test_origin_probe_without_remote_does_not_create_one` 锁定无 origin 时不得
+创建空 remote，
+`test_bundled_current_commit_change_forces_new_pack` 锁定 bundled 当前分支
+的新 commit 不得复用旧包，`test_damaged_restored_pack_forces_rebuild`
+锁定坏包重建，`test_local_ref_change_forces_targets_repack` 补上“ref 变化
+不得复用”的 pack 名断言。
 
 索引阶段不再用 `git stash create/store` 把脏工作树复制进 `refs/stash`
 （R3227）。tar 已经带工作树和 `.git/index`，恢复从不读取 stash；这些内部

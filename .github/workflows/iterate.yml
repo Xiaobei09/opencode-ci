@@ -503,19 +503,19 @@ jobs:
             # not the '1'/'0' CI_RECOVERY normalization. The old `!= "1"` test
             # was always true, so a recovery round still launched the background
             # snapshot and pushed the temporary env it is supposed to discard.
+            # R3259: no serial save-workspace pre-pass.  The snapshot's targets
+            # worker re-indexes under the $HOME capture and reuses the restored
+            # target-bundles pack when refs are unchanged; a pack rebuild also
+            # happens there, so it can no longer delay the whole round.
             if [ "${R2651_RESTORE_OUTCOME:-}" = "success" ] && [ "${R2651_RECOVERY:-}" != "true" ]; then
-              if bash -e "$GITHUB_WORKSPACE/.github/scripts/save-workspace-snapshots.sh"; then
-                rm -f "$RUNNER_TEMP/snapshot-env.rc"
-                (
-                  export POST_OPENCODE_T0="$post_t0"
-                  bash -e "$GITHUB_WORKSPACE/.github/scripts/snapshot-environment.sh"
-                  echo $? > "$RUNNER_TEMP/snapshot-env.rc"
-                ) >"$RUNNER_TEMP/snapshot-env.log" 2>&1 &
-                echo $! > "$RUNNER_TEMP/snapshot-env.pid"
-                echo "run-end snapshot started in parallel with the relay/notify steps (pid $(cat "$RUNNER_TEMP/snapshot-env.pid"))"
-              else
-                echo "::warning::save-workspace-snapshots failed; the snapshot step will run synchronously"
-              fi
+              rm -f "$RUNNER_TEMP/snapshot-env.rc"
+              (
+                export POST_OPENCODE_T0="$post_t0"
+                bash -e "$GITHUB_WORKSPACE/.github/scripts/snapshot-environment.sh"
+                echo $? > "$RUNNER_TEMP/snapshot-env.rc"
+              ) >"$RUNNER_TEMP/snapshot-env.log" 2>&1 &
+              echo $! > "$RUNNER_TEMP/snapshot-env.pid"
+              echo "run-end snapshot started in parallel with the relay/notify steps (pid $(cat "$RUNNER_TEMP/snapshot-env.pid"))"
             fi
           }
           repo="${R2651_REPO:-}"
@@ -1539,19 +1539,6 @@ jobs:
           if [ "${R2651_QUOTA_EVIDENCE:-}" = "true" ]; then notify_class="quota"; fi
           printf '%s' "$text" | TG_NOTIFY_CLASS="$notify_class" bash "$GITHUB_WORKSPACE/.github/scripts/tg-notify.sh" loop-stop || true
 
-      - name: Save workspace snapshots
-        # R2513: smoke must NOT write the env release (it runs in a separate
-        # concurrency group, so a save could race and overwrite production).
-        # R2755: clean recovery is intentionally ephemeral — never save it.
-        if: always() && github.event.inputs.smoke != 'true' && github.event.inputs.recovery != 'true' && steps.lock.outputs.acquired == 'true' && steps.restore_ws.outcome == 'success'
-        run: |
-          # R2742: already saved right before the parallel snapshot launch;
-          # only run here when that fast path did not happen.
-          if [ -f "$RUNNER_TEMP/snapshot-env.pid" ]; then
-            echo "workspace snapshot index already saved before the parallel snapshot launch"
-          else
-            bash -e "$GITHUB_WORKSPACE/.github/scripts/save-workspace-snapshots.sh"
-          fi
       - name: Snapshot environment to sessions repository
         # R2755: clean recovery must not persist the temporary session/env.
         if: always() && github.event.inputs.smoke != 'true' && github.event.inputs.recovery != 'true' && steps.lock.outputs.acquired == 'true' && steps.restore_ws.outcome == 'success'
