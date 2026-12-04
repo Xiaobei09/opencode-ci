@@ -190,6 +190,13 @@ jobs:
         # process env, so the export placement in run-opencode.sh is the gate.
         run: bash .github/scripts/tg-file-tool-env.test.sh
 
+      - name: Self-test default workspace
+        # R3330: every host launch must point OpenCode at the targets root, not
+        # the public CI checkout. Runs the decision block for real (override /
+        # TARGETS_DIR / hard default / missing-dir fail closed) and locks the
+        # positional-argument wiring; no cd, no network.
+        run: bash .github/scripts/default-workspace.test.sh
+
       - name: Self-test unbound session startup gate
         # R2939: an unbound Bot must not derive --session or resume-once targets
         # from its historical front/pinned. Offline static gate; no network.

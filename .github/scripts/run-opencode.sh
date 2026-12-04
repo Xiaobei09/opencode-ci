@@ -65,6 +65,20 @@ export EGRESS_STATE_DIR="$EGRESS_DIR"
 export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 mkdir -p "$EGRESS_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# R3330：运营者要求默认工作区统一放到 targets 根（不再区分桥自修/多项目）。
+# 新会话、恢复会话、rollover/CI 恢复创建的新会话都跟随宿主的 location。
+# 只把目录作为 opencode 的位置参数传入，**不要 cd**：本脚本大量依赖
+# $GITHUB_WORKSPACE/.github/scripts/...，进程 cwd 必须留在 CI 仓。
+# 桥代码仍走 $SESSIONS_DIR/opencode/config 绝对路径，不受启动目录影响。
+# >>> default workspace (test: default-workspace.test.sh) >>>
+WORK_DIR="${DEFAULT_WORKSPACE:-${TARGETS_DIR:-/home/runner/work/targets}}"
+if [ ! -d "$WORK_DIR" ]; then
+  # fail closed：宁可本轮不启动，也不能悄悄回落到公开的 CI 仓（默认 cwd 决定
+  # 模型删除/改写文件时的爆炸半径）。正常的 Prepare target workspace 已先建目录。
+  echo "::error::default workspace missing: $WORK_DIR (refusing to fall back to the public CI checkout)"
+  exit 1
+fi
+# <<< default workspace (test: default-workspace.test.sh) <<<
 PROXY_PID=""
 WATCH_PID=""
 HOT_RELOAD_PID=""
@@ -685,7 +699,7 @@ else
   else
     say "opencode attempt: remaining=${RUN_REMAIN}s (deadline=$RUN_OPENCODE_DEADLINE)"
     TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
-      opencode "${ARGS[@]}" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+      opencode "${ARGS[@]}" "$WORK_DIR" --print-logs </dev/null >>"$RUN_LOG" 2>&1
     RC=$?
   fi
 fi
