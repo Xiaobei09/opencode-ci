@@ -82,6 +82,11 @@ cleanup_egress() {
     wait "$HOT_RELOAD_PID" 2>/dev/null
   fi
   if [ -n "$WATCH_PID" ]; then
+    # R3324: the watcher's watchdog subshells (no-progress/no-output/path
+    # recheck) are its children. Killing only the parent would orphan them; an
+    # orphan can later write a stop marker against a *different* attempt. Reap
+    # the tree exactly like the hot-switch path above.
+    pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
     kill "$WATCH_PID" 2>/dev/null
     wait "$WATCH_PID" 2>/dev/null
   fi

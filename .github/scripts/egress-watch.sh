@@ -101,6 +101,18 @@ NO_PROGRESS_POLL_SECONDS="${NO_PROGRESS_POLL_SECONDS:-60}"
 NO_PROGRESS_CHECK="${SCRIPT_DIR}/no-progress-check.sh"
 OPENCODE_DB="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"
 NO_PROGRESS_PID=""
+# R3324: the no-progress probe above is DB-only. It cannot fire when the DB is
+# missing/locked or when the host froze outside an active turn — exactly the
+# cases where only the absolute `timeout` (hours) ended the round. This second
+# probe watches the files the host writes continuously (event-loop heartbeat
+# + run/proxy logs) and stops when *none* of them has grown for the threshold.
+# It is fail-open on missing/unreadable files and is first evaluated only after
+# a full threshold has elapsed since this watcher started.
+NO_OUTPUT_STOP_SECONDS="${NO_OUTPUT_STOP_SECONDS:-900}"
+NO_OUTPUT_POLL_SECONDS="${NO_OUTPUT_POLL_SECONDS:-60}"
+NO_OUTPUT_CHECK="${SCRIPT_DIR}/no-output-check.sh"
+NO_OUTPUT_PID=""
+WATCH_STARTED_AT=$(egress_now 2>/dev/null || date +%s)
 
 fail_streak=0
 last_fail_at=0
@@ -230,11 +242,12 @@ stop_run() {
   exit 0
 }
 
-# R3088: same stop sequence, but called from the no-progress watchdog
-# subshell. It must not `exit 0` (that would only end the subshell); the main
-# tail loop stays alive until run-opencode.sh reaps this watcher after OpenCode
-# exits. The stop marker is written first so the host can drain its outbound
-# queue; a second watcher that already stopped the round is a no-op.
+# R3088/R3324: same stop sequence, but called from a watchdog subshell
+# (no-progress, no-output, path-recheck). It must not `exit 0` (that would only
+# end the subshell); the main tail loop stays alive until run-opencode.sh reaps
+# this watcher after OpenCode exits. The stop marker is written first so the
+# host can drain its outbound queue; a second watcher that already stopped the
+# round is a no-op.
 stop_run_no_progress() {
   local why="$1"
   [ -f "$STOP_FILE" ] && return 0
@@ -247,11 +260,15 @@ stop_run_no_progress() {
 }
 
 cleanup_no_progress() {
-  if [ -n "${NO_PROGRESS_PID:-}" ]; then
-    kill "$NO_PROGRESS_PID" 2>/dev/null || true
-    wait "$NO_PROGRESS_PID" 2>/dev/null || true
-    NO_PROGRESS_PID=""
-  fi
+  local pid
+  for pid in "${NO_PROGRESS_PID:-}" "${NO_OUTPUT_PID:-}" "${PATH_RECHECK_PID:-}"; do
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  NO_PROGRESS_PID=""
+  NO_OUTPUT_PID=""
+  PATH_RECHECK_PID=""
 }
 trap cleanup_no_progress EXIT
 
@@ -496,6 +513,27 @@ current_egress_ip() {
     | sed -n 's/^ip=//p' | head -1
 }
 
+# R3324: the during-run drift check used to live inside `while IFS= read -r line`.
+# With no new log lines (frozen host, silent provider, hot restart gap) that
+# body never executes, so a rotated/silent-direct egress was never re-verified —
+# the check could only prove itself while the same event loop that feeds the tail
+# was alive. It now runs on its own timer in a background subshell. The decision
+# logic is unchanged; only the trigger moved.
+recheck_egress_path() {
+  local cur
+  cur=$(current_egress_ip 2>/dev/null || true)
+  if [ -n "$cur" ] && [ -n "$selected_direct_ip" ] && [ "$cur" = "$selected_direct_ip" ]; then
+    log "CRITICAL: provider egress during run equals the runner direct IP ($cur); the selected $selected_kind upstream was bypassed"
+    stop_run_no_progress "provider traffic bypassed the selected $selected_kind upstream during the run (provider_egress=$cur equals direct_ip); refusing silent direct"
+  elif [ -n "$cur" ] && [ -n "$selected_egress" ] && [ "$cur" != "$selected_egress" ]; then
+    log "CRITICAL: provider egress changed during run (selected=$selected_egress current=$cur); stopping and blacklisting the candidate"
+    blacklist_selected "egress-rotation-during-run" 21600 || true
+    stop_run_no_progress "selected $selected_kind upstream egress rotated during the run (selected=$selected_egress current=$cur); ending this round so the next run selects a fresh egress"
+  else
+    log "egress path recheck ok (kind=$selected_kind egress=${cur:-unreachable})"
+  fi
+}
+
 # R2582 (operator rollback): direct is a supported production egress again.
 # Do NOT stop the run just because upstream=direct. R2620: fresh runner IPs
 # still hit the same free-quota wall, so do not assume a new IP means a new
@@ -672,8 +710,9 @@ handle_quota() {
 # after the first provider turn. Re-check through the same local proxy every
 # EGRESS_WATCH_RECHECK_SECONDS (default 300s); a changed/leaked egress stops the
 # round and blacklists the candidate, so the next run selects a fresh relay.
+# R3324: this is driven by its own timer, not by incoming log lines (see the
+# background loop below), so a silent host cannot hide a rotated egress.
 RECHECK_SECONDS="${EGRESS_WATCH_RECHECK_SECONDS:-300}"
-last_path_check=$(egress_now)
 
 # R2884: a hot restart must not replay the previous attempt's quota lines.
 # The default keeps the historical from-start behavior; the hot supervisor sets
@@ -710,25 +749,59 @@ else
   log "no-progress watchdog: disabled (threshold=${NO_PROGRESS_STOP_SECONDS}, check=$NO_PROGRESS_CHECK)"
 fi
 
+# R3324: the during-run path recheck must not depend on log lines. A frozen or
+# silent host produces none, so the old in-loop check could never run; the probe
+# below is the independent timer that closes that gap. It uses the same stop
+# sequence as the no-progress watchdog (marker + drain + reap host) and exits on
+# its own once the marker exists.
+if [ "${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}" != "1" ] \
+   && { [ "$selected_kind" = "relay" ] || [ "$selected_kind" = "http" ]; } \
+   && [ "${RECHECK_SECONDS:-0}" -gt 0 ] 2>/dev/null; then
+  (
+    while :; do
+      sleep "$RECHECK_SECONDS"
+      [ -f "$STOP_FILE" ] && exit 0
+      recheck_egress_path
+      [ -f "$STOP_FILE" ] && exit 0
+    done
+  ) &
+  PATH_RECHECK_PID=$!
+  log "path recheck watchdog: enabled (every ${RECHECK_SECONDS}s, independent of log lines)"
+else
+  log "path recheck watchdog: disabled (skip_probe=${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}, kind=${selected_kind:-?}, every=${RECHECK_SECONDS:-0}s)"
+fi
+
+# R3324: second, DB-independent silence probe. no-progress-check.sh cannot fire
+# without a readable DB or an active turn; this one stops only when every file
+# the host writes has been silent for a full threshold. Fail-open by design.
+if [ "${NO_OUTPUT_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null && [ -x "$NO_OUTPUT_CHECK" ]; then
+  (
+    while :; do
+      sleep "$NO_OUTPUT_POLL_SECONDS"
+      [ -f "$STOP_FILE" ] && exit 0
+      now=$(egress_now)
+      # Do not judge a file that was already stale before this watcher started:
+      # a hot switch reuses the old tap file and must get a full fresh window.
+      [ $((now - WATCH_STARTED_AT)) -ge "$NO_OUTPUT_STOP_SECONDS" ] || continue
+      verdict=$(timeout 15 bash "$NO_OUTPUT_CHECK" "$NO_OUTPUT_STOP_SECONDS" "$now" "$PLUGIN_LOG" "$PROXY_LOG" "$LOG" 2>/dev/null || true)
+      case "$verdict" in
+        stop\ *)
+          log "no-output watchdog: $verdict"
+          stop_run_no_progress "no host output for ${NO_OUTPUT_STOP_SECONDS}s (${verdict#stop }); ending this round so the next run restarts"
+          exit 0
+          ;;
+        ok\ *) : ;;
+        *) log "no-output watchdog: check failed (${verdict:-empty}); keeping the round" ;;
+      esac
+    done
+  ) &
+  NO_OUTPUT_PID=$!
+  log "no-output watchdog: enabled (threshold=${NO_OUTPUT_STOP_SECONDS}s, poll=${NO_OUTPUT_POLL_SECONDS}s, files=$PLUGIN_LOG,$PROXY_LOG,$LOG)"
+else
+  log "no-output watchdog: disabled (threshold=${NO_OUTPUT_STOP_SECONDS}, check=$NO_OUTPUT_CHECK, plugin_log=$PLUGIN_LOG)"
+fi
+
 while IFS= read -r line; do
-  now=$(egress_now)
-  if [ "${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}" != "1" ] \
-     && { [ "$selected_kind" = "relay" ] || [ "$selected_kind" = "http" ]; } \
-     && [ "${RECHECK_SECONDS:-0}" -gt 0 ] 2>/dev/null \
-     && [ $((now - last_path_check)) -ge "$RECHECK_SECONDS" ]; then
-    last_path_check=$now
-    cur=$(current_egress_ip 2>/dev/null || true)
-    if [ -n "$cur" ] && [ -n "$selected_direct_ip" ] && [ "$cur" = "$selected_direct_ip" ]; then
-      log "CRITICAL: provider egress during run equals the runner direct IP ($cur); the selected $selected_kind upstream was bypassed"
-      stop_run "provider traffic bypassed the selected $selected_kind upstream during the run (provider_egress=$cur equals direct_ip); refusing silent direct"
-    elif [ -n "$cur" ] && [ -n "$selected_egress" ] && [ "$cur" != "$selected_egress" ]; then
-      log "CRITICAL: provider egress changed during run (selected=$selected_egress current=$cur); stopping and blacklisting the candidate"
-      blacklist_selected "egress-rotation-during-run" 21600 || true
-      stop_run "selected $selected_kind upstream egress rotated during the run (selected=$selected_egress current=$cur); ending this round so the next run selects a fresh egress"
-    else
-      log "egress path recheck ok (kind=$selected_kind egress=${cur:-unreachable})"
-    fi
-  fi
   case "$line" in
     *"Edge IP Restricted"*|*"error code: 1034"*|*"Provider request failed with HTTP 403"*)
       handle_provider_auth_block "$line"
