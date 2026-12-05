@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -442,6 +443,45 @@ def cmd_save_workspace(cfg: Config, args) -> int:
         index = index_targets(cfg)
     log(f"target snapshot index: {len(index.get('snapshots') or [])} entries")
     return 0
+
+
+def _detach_prune(cfg: Config) -> bool:
+    """R3261: run retention deletion after the snapshot process can exit.
+
+    The run-end snapshot is on the round's critical path.  Prune used to cost
+    ~2.4s after publish even though it only deletes generations that are no
+    longer retained.  The successor run is dispatched while this step is still
+    running, so a detached prune can finish during relay/notify/teardown; if
+    the runner kills it first, the next round retries (prune is best effort).
+    Only the GitHub runner detaches: local drills and unit tests keep the
+    synchronous, observable path.
+    """
+    if os.environ.get("SNAPSHOT_PRUNE_DETACHED", "1") != "1":
+        return False
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+    log_path = Path(cfg.state_dir) / "prune.log"
+    try:
+        ensure_dir(cfg.state_dir)
+        with open(log_path, "ab") as logfh:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "prune",
+                    "--keep",
+                    str(cfg.keep_generations),
+                ],
+                stdout=logfh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except OSError as exc:  # noqa: BLE001 - fall back to the synchronous prune
+        warn(f"could not start detached prune: {exc}")
+        return False
+    log(f"prune started detached (pid {proc.pid}, log {log_path})")
+    return True
 
 
 def cmd_snapshot(cfg: Config, args) -> int:
@@ -943,7 +983,7 @@ def cmd_snapshot(cfg: Config, args) -> int:
             if len(keep) >= cfg.keep_generations:
                 break
             keep.append(candidate)
-        if not args.no_prune:
+        if not args.no_prune and not _detach_prune(cfg):
             phase_t0 = time.monotonic()
             try:
                 store.prune(keep)

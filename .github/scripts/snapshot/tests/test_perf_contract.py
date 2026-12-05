@@ -21,6 +21,11 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
+# Tests exercise the synchronous prune path on purpose; the runner-only
+# detached prune is covered by DetachedPruneTest with an explicit env patch.
+os.environ["SNAPSHOT_PRUNE_DETACHED"] = "0"
+
+import snapshotctl  # noqa: E402
 from snapshot import envsync, restore  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
 from snapshot.manifest import Part, Section  # noqa: E402
@@ -77,6 +82,44 @@ class PerfContractTest(unittest.TestCase):
 
 
 class StageConcurrencyTest(unittest.TestCase):
+    def test_home_uses_streaming_stage_section(self) -> None:
+        # R3261: the home archive must go through _stage_section (streaming
+        # fetch + part_ready extraction), not download_section followed by a
+        # separate extract.  The DB still downloads on its own worker.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+            order: list[str] = []
+
+            def fake_stage_section(store, section, downloads, dest, label):
+                order.append("home-stage")
+                self.assertEqual(label, "env home")
+                self.assertIs(section, manifest.env)
+                (dest / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+
+            def fake_download(section, dest_dir):
+                self.assertIs(section, manifest.env_db)
+                order.append("db-download")
+                return []
+
+            manifest = mock.Mock(generation="20261202T141542Z-r1-a1-abcdef")
+            manifest.env = Section(label="env", state="complete", format="tar.zst", parts=[])
+            manifest.env_db = Section(label="env_db", state="complete", format="zstd", parts=[])
+            candidate = mock.Mock(manifest=manifest)
+            candidate.store.download_section.side_effect = fake_download
+            cfg = mock.Mock(state_dir=root / "state")
+            cfg.path.return_value = stage
+
+            with mock.patch.object(restore, "_stage_section", side_effect=fake_stage_section) as stage_call, \
+                 mock.patch.object(restore, "_decompress_verify_db", return_value="0" * 64):
+                result = restore._stage_new_env(cfg, candidate)
+
+            self.assertEqual(result, stage)
+            stage_call.assert_called_once()
+            # The two legs start on separate workers; only their presence is
+            # ordered by contract, not which thread reaches its mock first.
+            self.assertEqual(sorted(order), ["db-download", "home-stage"])
+
     def test_home_extract_and_db_decompress_overlap(self) -> None:
         # R3224: the 1.2GB database writeback otherwise blocks the install
         # rename after the home tar has already been unpacked.  Both legs must
@@ -118,10 +161,10 @@ class StageConcurrencyTest(unittest.TestCase):
             self.assertEqual(sorted(seen), ["decompress", "extract"])
             self.assertTrue((stage / "opencode.db.sha256").is_file())
 
-    def test_db_download_starts_while_home_extract_runs(self) -> None:
-        # R3243: env_db used to be downloaded before extraction started, which
-        # added its network time to the restore critical path.  The DB download
-        # must now overlap the (much longer) home tar extraction.
+    def test_db_download_starts_without_waiting_for_home_stream(self) -> None:
+        # R3261: the home archive is now streamed (fetch + tar overlap), and
+        # the DB download must still start immediately instead of queueing
+        # behind the whole home fetch.  Both legs share the network from t=0.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             stage = root / "stage"
@@ -140,15 +183,12 @@ class StageConcurrencyTest(unittest.TestCase):
                 out.write_bytes(b"db")
 
             def fake_download(section, dest_dir):
-                if section.label == "env":
-                    order.append("env-download")
-                else:
-                    self.assertEqual(section.label, "env_db")
-                    self.assertTrue(
-                        extract_started.wait(5),
-                        "env_db download must start after home extraction begins",
-                    )
-                    order.append("db-download")
+                self.assertEqual(section.label, "env_db")
+                self.assertTrue(
+                    extract_started.wait(5),
+                    "env_db download must start while home extraction is possible",
+                )
+                order.append("db-download")
                 return []
 
             manifest = mock.Mock(generation="20261202T141542Z-r1-a1-abcdef")
@@ -168,9 +208,10 @@ class StageConcurrencyTest(unittest.TestCase):
                 result = restore._stage_new_env(cfg, candidate)
 
             self.assertEqual(result, stage)
+            self.assertNotIn("env-download", order)
             self.assertEqual(
                 order,
-                ["env-download", "extract", "db-download", "decompress"],
+                ["extract", "db-download", "decompress"],
             )
 
     def test_db_verify_overlaps_home_extract(self) -> None:
@@ -800,6 +841,47 @@ class RecordsFailureTest(unittest.TestCase):
         self.assertIsNotNone(store.published.env)
         self.assertIsNotNone(store.published.targets)
         self.assertIsNone(store.published.records)
+
+
+class DetachedPruneTest(unittest.TestCase):
+    def _cfg(self, root: Path) -> mock.Mock:
+        return mock.Mock(state_dir=root / "state", keep_generations=2)
+
+    def test_detaches_only_on_the_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._cfg(Path(td))
+            with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+                 mock.patch.object(snapshotctl.subprocess, "Popen") as popen:
+                self.assertFalse(snapshotctl._detach_prune(cfg))
+            popen.assert_not_called()
+
+    def test_detached_prune_recomputes_the_same_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._cfg(Path(td))
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "SNAPSHOT_PRUNE_DETACHED": "1"},
+            ), mock.patch.object(snapshotctl.subprocess, "Popen") as popen:
+                popen.return_value = mock.Mock(pid=4321)
+                self.assertTrue(snapshotctl._detach_prune(cfg))
+
+            argv = popen.call_args.args[0]
+            self.assertEqual(argv[1:3], [str(Path(snapshotctl.__file__).resolve()), "prune"])
+            self.assertEqual(argv[3:5], ["--keep", "2"])
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            self.assertTrue(popen.call_args.kwargs["close_fds"])
+            self.assertTrue((Path(td) / "state" / "prune.log").is_file())
+
+    def test_spawn_failure_falls_back_to_synchronous_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._cfg(Path(td))
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "SNAPSHOT_PRUNE_DETACHED": "1"},
+            ), mock.patch.object(
+                snapshotctl.subprocess, "Popen", side_effect=OSError("no fork")
+            ):
+                self.assertFalse(snapshotctl._detach_prune(cfg))
 
 
 if __name__ == "__main__":

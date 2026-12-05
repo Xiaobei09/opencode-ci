@@ -329,7 +329,20 @@ def capture_env_from_home(
             timeout=max(120, cfg.restore_env_deadline),
             label="env home ($HOME)",
         )
-        home = _section_from_archive(build, "env", archive, codec.name, codec.suffix, cfg=cfg)
+        # R3261: restore streams the home archive into tar while later pages
+        # are still downloading.  A 256MiB first page kept the extractor idle
+        # for the whole download; 64MiB pages let it start after the first
+        # range set and hide the remaining transfer under the ~3GB extraction.
+        # Only the page layout changes, never the archive bytes.
+        home = _section_from_archive(
+            build,
+            "env",
+            archive,
+            codec.name,
+            codec.suffix,
+            cfg=cfg,
+            split_size=min(cfg.split_size, ENV_SPLIT_SIZE),
+        )
         if on_home_packed is not None:
             on_home_packed(home)
         db = db_future.result()
@@ -365,11 +378,15 @@ def capture_records(cfg: Config, build: Build) -> Section | None:
 # that cannot hide under an earlier capture phase; a single 104-133MiB object
 # took 6s of the 32s run-end snapshot.  Page the target archive more finely so
 # `publish()` can upload the pages on several connections in parallel.  The
-# env/env_db pages keep the configured (larger) split: their uploads start
-# while capture is still running, and a single page keeps the restore's
-# sequential per-asset fetch short.  The operator's SPLIT_SIZE still wins when
-# it is smaller than this cap.
+# operator's SPLIT_SIZE still wins when it is smaller than this cap.
 TARGET_SPLIT_SIZE = 64 << 20
+
+# R3261: restore only starts extracting the home archive after the first page
+# is complete.  64MiB pages (still >= fetch-asset's 32MiB parallel threshold)
+# cut that head-of-line wait from ~10s to ~2-3s; env_db keeps the configured
+# split because it is downloaded and decompressed as a whole.  This changes
+# page layout only, not the archive contents.
+ENV_SPLIT_SIZE = 64 << 20
 
 
 def capture_targets(cfg: Config, index: dict[str, Any], build: Build) -> Section | None:

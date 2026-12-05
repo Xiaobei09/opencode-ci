@@ -89,11 +89,13 @@ def _legacy_epoch(meta: LegacyMeta) -> int:
 
 def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
     started = time.monotonic()
-    out: list[EnvCandidate] = []
-    seen: set[tuple[str, str]] = set()
-    # One store per tag, shared by the v3 and legacy probes below.  Each new
-    # ReleaseStore lists the release and all assets (~4 `gh` round trips per
-    # tag); building two per tag made the same listing twice.
+    # R3261: the primary and fallback tags were probed sequentially, and the
+    # legacy probe downloads a meta.json per tag even when a v3 manifest is
+    # present.  Each tag owns an independent store, so probe both in parallel;
+    # the merge below keeps the old ordering (all v3 candidates in tag order,
+    # then legacy candidates) and the exact same candidate set.  Expected gain
+    # is ~1s on both restore legs without dropping any fallback.
+    tags = (cfg.tag, cfg.fallback_tag)
     stores: dict[str, ReleaseStore] = {}
 
     def store_for(tag: str) -> ReleaseStore:
@@ -101,24 +103,18 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
             stores[tag] = _new_store(cfg, tag)
         return stores[tag]
 
-    # The primary tag is authoritative, but a v3 generation may also have been
-    # copied/mirrored to the insurance tag by an operator.  Reading both costs
-    # one extra manifest listing and makes a broken primary release recoverable
-    # without a code change.
-    for tag in (cfg.tag, cfg.fallback_tag):
+    def probe_tag(tag: str) -> tuple[list[EnvCandidate], EnvCandidate | None]:
+        store = store_for(tag)
+        new: list[EnvCandidate] = []
+        legacy: EnvCandidate | None = None
         try:
-            store = store_for(tag)
             for manifest in store.valid_manifests(limit=6):
                 if not manifest.env or not manifest.env_db:
                     continue
                 if manifest.env.state == "branch" or manifest.env_db.state == "branch":
                     continue
                 epoch = _parse_iso(manifest.env_packed_at())
-                key = ("new", f"{tag}/{manifest.generation}")
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(
+                new.append(
                     EnvCandidate(
                         kind="new",
                         label=f"{tag}/{manifest.generation}",
@@ -129,30 +125,42 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
                 )
         except Exception as exc:  # noqa: BLE001 - legacy fallback still matters
             warn(f"could not list v3 env manifests on {tag}: {exc}")
-    for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = store_for(tag)
             meta = store.legacy_meta()
-            if not meta:
-                continue
-            if not store.legacy_asset_names("stage-env.tar.gz" if meta.asset.startswith("stage-") else "env.tar.gz") \
-               and not store.legacy_asset_names("home.tar.gz"):
-                continue
-            key = ("legacy", f"{tag}/{meta.asset}")
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(
-                EnvCandidate(
+            if meta and (
+                store.legacy_asset_names(
+                    "stage-env.tar.gz" if meta.asset.startswith("stage-") else "env.tar.gz"
+                )
+                or store.legacy_asset_names("home.tar.gz")
+            ):
+                legacy = EnvCandidate(
                     kind="legacy",
                     label=f"{tag}/{meta.asset}",
                     epoch=_legacy_epoch(meta),
                     meta=meta,
                     store=store,
                 )
-            )
         except Exception as exc:  # noqa: BLE001
             warn(f"could not inspect legacy env tag {tag}: {exc}")
+        return new, legacy
+
+    with ThreadPoolExecutor(max_workers=len(tags), thread_name_prefix="env-candidates") as pool:
+        probed = list(pool.map(probe_tag, tags))
+    out: list[EnvCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for new, _legacy in probed:
+        for candidate in new:
+            key = ("new", candidate.label)
+            if key not in seen:
+                seen.add(key)
+                out.append(candidate)
+    for _new, legacy in probed:
+        if legacy is None:
+            continue
+        key = ("legacy", legacy.label)
+        if key not in seen:
+            seen.add(key)
+            out.append(legacy)
     # Sort by content age; on a tie the primary tag stays first because it was
     # appended first and Python's sort is stable.
     out.sort(key=lambda c: c.epoch, reverse=True)
@@ -162,10 +170,9 @@ def collect_env_candidates(cfg: Config) -> list[EnvCandidate]:
 
 def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
     started = time.monotonic()
-    out: list[TargetCandidate] = []
-    seen: set[tuple[str, str]] = set()
-    # Same reuse as collect_env_candidates: one release/asset listing per tag
-    # instead of one for v3 and another for legacy.
+    # R3261: same per-tag parallelism as collect_env_candidates; candidates and
+    # ordering are unchanged.
+    tags = (cfg.tag, cfg.fallback_tag)
     stores: dict[str, ReleaseStore] = {}
 
     def store_for(tag: str) -> ReleaseStore:
@@ -173,18 +180,16 @@ def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
             stores[tag] = _new_store(cfg, tag)
         return stores[tag]
 
-    for tag in (cfg.tag, cfg.fallback_tag):
+    def probe_tag(tag: str) -> tuple[list[TargetCandidate], TargetCandidate | None]:
+        store = store_for(tag)
+        new: list[TargetCandidate] = []
+        legacy: TargetCandidate | None = None
         try:
-            store = store_for(tag)
             for manifest in store.valid_manifests(limit=6):
                 if not (manifest.targets or manifest.records):
                     continue
                 epoch = _parse_iso(manifest.created_at)
-                key = ("new", f"{tag}/{manifest.generation}")
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(
+                new.append(
                     TargetCandidate(
                         kind="new",
                         label=f"{tag}/{manifest.generation}",
@@ -195,30 +200,39 @@ def collect_target_candidates(cfg: Config) -> list[TargetCandidate]:
                 )
         except Exception as exc:  # noqa: BLE001
             warn(f"could not list v3 target manifests on {tag}: {exc}")
-    for tag in (cfg.tag, cfg.fallback_tag):
         try:
-            store = store_for(tag)
             meta = store.legacy_meta()
-            if not meta:
-                continue
-            prefix = "stage-targets.tar.gz" if meta.asset.startswith("stage-") else "targets.tar.gz"
-            if not store.legacy_asset_names(prefix):
-                continue
-            key = ("legacy", f"{tag}/{meta.asset}")
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(
-                TargetCandidate(
-                    kind="legacy",
-                    label=f"{tag}/{meta.asset}",
-                    epoch=_legacy_epoch(meta),
-                    meta=meta,
-                    store=store,
-                )
-            )
+            if meta:
+                prefix = "stage-targets.tar.gz" if meta.asset.startswith("stage-") else "targets.tar.gz"
+                if store.legacy_asset_names(prefix):
+                    legacy = TargetCandidate(
+                        kind="legacy",
+                        label=f"{tag}/{meta.asset}",
+                        epoch=_legacy_epoch(meta),
+                        meta=meta,
+                        store=store,
+                    )
         except Exception as exc:  # noqa: BLE001
             warn(f"could not inspect legacy target tag {tag}: {exc}")
+        return new, legacy
+
+    with ThreadPoolExecutor(max_workers=len(tags), thread_name_prefix="target-candidates") as pool:
+        probed = list(pool.map(probe_tag, tags))
+    out: list[TargetCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for new, _legacy in probed:
+        for candidate in new:
+            key = ("new", candidate.label)
+            if key not in seen:
+                seen.add(key)
+                out.append(candidate)
+    for _new, legacy in probed:
+        if legacy is None:
+            continue
+        key = ("legacy", legacy.label)
+        if key not in seen:
+            seen.add(key)
+            out.append(legacy)
     out.sort(key=lambda c: c.epoch, reverse=True)
     log(f"target candidates: {len(out)} in {time.monotonic() - started:.1f}s")
     return out
@@ -317,45 +331,47 @@ def _stage_new_env(cfg: Config, candidate: EnvCandidate) -> Path:
         )
         ensure_dir(cfg.state_dir)
         require_space(cfg.state_dir, total * 2 + (256 << 20), "env restore staging")
-        home_parts = candidate.store.download_section(manifest.env, stage / "download")
         home = ensure_dir(stage / "home")
-        t0 = time.monotonic()
         db_file = stage / "opencode.db"
         expected_bytes = int(manifest.env_db.extra.get("db_bytes") or 0)
         expected_sha = str(manifest.env_db.extra.get("db_sha256") or "")
-        # The home archive and the database are independent.  Running the DB
-        # decompression beside the tar extraction starts the 1.2GB writeback
-        # earlier; the later install rename otherwise blocks on that writeback
-        # for seconds.  Both legs are bounded subprocesses and a failure in
-        # either is re-raised before anything reaches $HOME.
+        t0 = time.monotonic()
+
+        # R3261: the home archive used to be fully downloaded (and verified)
+        # before extraction started.  The 34.2s production "env staged" line
+        # did not even include that download because its timer started after
+        # ``download_section`` returned.  Stream it through the same
+        # start_fetch/part_ready path as targets and records (R3225): the
+        # first 64MiB page is checked and fed to tar while later pages are
+        # still on the wire.  The DB is independent, so its download starts
+        # at t=0 too and its decompress/quick_check runs beside the tar.
         #
-        # R3243: the DB download (~173-221MiB) used to finish before the home
-        # extraction started.  Start unpacking the home archive first and fetch
-        # the DB while it runs; the DB download then hides under the much longer
-        # tar extraction instead of adding to the restore critical path.
-        #
-        # R3244: the size/SHA-256/quick_check verification is part of the DB
-        # worker for the same reason; the 1.3GB read now overlaps the tar
-        # extraction instead of extending the serial tail after both join.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            home_future = pool.submit(
-                extract_tar,
-                home_parts,
-                home,
-                manifest.env.format,
-                label="env home extract",
-            )
+        # A streaming failure keeps the old fail-closed retry: _stage_section
+        # kills the fetcher, discards the partial tree, downloads the section
+        # plainly and extracts it again.  Nothing reaches $HOME until both
+        # legs (and the existing structural check below) pass.
+        def stage_db() -> str:
             db_parts = candidate.store.download_section(
                 manifest.env_db, stage / "download-db"
             )
-            db_future = pool.submit(
-                _decompress_verify_db,
+            return _decompress_verify_db(
                 db_parts,
                 db_file,
                 manifest.env_db.format,
                 expected_bytes=expected_bytes,
                 expected_sha=expected_sha,
             )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            home_future = pool.submit(
+                _stage_section,
+                candidate.store,
+                manifest.env,
+                stage / "download",
+                home,
+                "env home",
+            )
+            db_future = pool.submit(stage_db)
             home_future.result()
             db_sha = db_future.result()
         (stage / "opencode.db.sha256").write_text(db_sha + "\n", encoding="ascii")
@@ -833,6 +849,72 @@ def _slim_fallback_commit(repo: Path, message: str) -> None:
     )
 
 
+def _rebuild_nested_slim(
+    cfg: Config,
+    target: Path,
+    name: str,
+    nested: dict[str, Any],
+    bundle_root: Path,
+) -> None:
+    """Rebuild one nested slim repository (the loop body of R3023)."""
+    nd = str(nested.get("dir") or "")
+    sub = target / nd
+    nested_t0 = time.monotonic()
+    remote = str(nested.get("repo") or "")
+    branch = str(nested.get("branch") or "")
+    commit = str(nested.get("commit") or "")
+    nested_source = str(nested.get("current_source") or "")
+    extended = _slim_has_refs(nested)
+    git(sub, "init", "-q", timeout=30)
+    if remote:
+        git(sub, "remote", "add", "origin", remote, timeout=15)
+    if nested_source == "bundle":
+        # R3233: same as the top-level bundle path.  `.probe/pcb-data` is
+        # one commit ahead of origin; the origin fetch can only fail, and a
+        # shallow clone rebuild never needed its objects.  The bundle fetch
+        # in restore_refs() provides the branch tip and prereqs.
+        if not (nested.get("pack") or nested.get("bundle")):
+            raise SnapshotError(
+                f"nested slim target {name}/{nd}: bundled current branch has no local-ref artifact"
+            )
+    else:
+        ok = False
+        if commit:
+            proc = fetch_blobless(sub, "-q", "--depth=1", "origin", commit, timeout=60)
+            ok = proc.returncode == 0
+        if not ok and branch:
+            proc = fetch_blobless(sub, "-q", "--depth=1", "origin", branch, timeout=60)
+            if proc.returncode == 0 and commit:
+                ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+        if ok and commit:
+            _slim_attach(sub, commit, branch, origin_tracking=True)
+        elif extended:
+            raise SnapshotError(
+                f"nested slim target {name}/{nd}: cannot fetch current commit "
+                "from origin and the entry has no local-ref bundle for it"
+            )
+        else:
+            _slim_fallback_commit(sub, "slim restore fallback: nested remote fetch failed")
+            warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
+    if extended:
+        restore_refs(
+            sub,
+            nested,
+            bundle_root,
+            current_branch=branch,
+            current_source=nested_source,
+        )
+        if nested_source == "bundle":
+            if not commit or not (
+                git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+            ):
+                raise SnapshotError(
+                    f"nested slim target {name}/{nd}: bundled current commit is missing: {commit[:12]}"
+                )
+            _slim_attach(sub, commit, branch, origin_tracking=False)
+    log(f"target rebuild {name}/{nd}: {time.monotonic() - nested_t0:.1f}s")
+
+
 def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
     name = str(entry["dir"])
     target = cfg.targets_dir / name
@@ -840,124 +922,96 @@ def _rebuild_slim(cfg: Config, entry: dict[str, Any]) -> None:
     if not target.is_dir():
         raise SnapshotError(f"slim target {name} missing after extraction")
     bundle_root = cfg.sessions_dir / "workspace-snapshots"
-    if not (target / ".git").exists():
-        remote = str(entry.get("repo") or "")
-        branch = str(entry.get("branch") or "")
-        commit = str(entry.get("commit") or "")
-        current_source = str(entry.get("current_source") or "")
-        extended = _slim_has_refs(entry)
-        git(target, "init", "-q", timeout=30)
-        if remote:
-            git(target, "remote", "add", "origin", remote, timeout=15)
-        if current_source == "bundle":
-            # R3233: the recorded bundle is the only authority for this branch
-            # (it may not exist on origin at all).  Fetching the commit from
-            # origin first wasted 20.4s for proxyip/.probe/pcb-data on
-            # 2026-12-02 before GitHub answered "not our ref"; restore_refs()
-            # below fetches the bundle and verifies the commit fail-closed.
-            if not (entry.get("pack") or entry.get("bundle")):
-                raise SnapshotError(
-                    f"slim target {name}: bundled current branch has no local-ref artifact"
-                )
-        else:
-            ok = False
-            if commit:
-                proc = fetch_blobless(target, "-q", "--depth=1", "origin", commit, timeout=60)
-                ok = proc.returncode == 0
-            if not ok and branch:
-                proc = fetch_blobless(target, "-q", "--depth=1", "origin", branch, timeout=60)
-                if proc.returncode == 0 and commit:
-                    proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
-                    ok = proc2.returncode == 0
-            if ok and commit:
-                _slim_attach(target, commit, branch, origin_tracking=True)
-            elif extended:
-                raise SnapshotError(
-                    f"slim target {name}: cannot fetch current commit from origin "
-                    "and the entry has no local-ref bundle for it"
-                )
-            else:
-                # Never leave a workspace without .git (the next save would drop
-                # it from the index).  Keep the worktree as a local commit.
-                _slim_fallback_commit(target, "snapshot restore fallback: remote fetch failed")
-                warn(f"slim target {name}: remote fetch failed; kept a local commit")
-        if extended:
-            restore_refs(
-                target,
-                entry,
-                bundle_root,
-                current_branch=branch,
-                current_source=current_source,
-            )
+
+    # R3261: each nested repository used to be rebuilt serially after the
+    # top-level fetch, even though their .git directories are independent.
+    # proxyip spent 1.6s + 2.4s there while its top-level fetch ran alone.
+    # Start the nested workers first so their origin/bundle fetches overlap the
+    # top-level one; the per-target worker pool above still bounds total
+    # concurrency.  Failures are joined below and re-raised unchanged.
+    nested_jobs = [
+        nested
+        for nested in entry.get("nested") or []
+        if isinstance(nested, dict)
+        and str(nested.get("dir") or "")
+        and (target / str(nested["dir"])).is_dir()
+        and not (target / str(nested["dir"]) / ".git").exists()
+    ]
+    nested_pool: ThreadPoolExecutor | None = None
+    nested_futures = []
+    if nested_jobs:
+        nested_pool = ThreadPoolExecutor(
+            max_workers=min(2, len(nested_jobs)),
+            thread_name_prefix="target-nested",
+        )
+        nested_futures = [
+            nested_pool.submit(_rebuild_nested_slim, cfg, target, name, nested, bundle_root)
+            for nested in nested_jobs
+        ]
+
+    try:
+        if not (target / ".git").exists():
+            remote = str(entry.get("repo") or "")
+            branch = str(entry.get("branch") or "")
+            commit = str(entry.get("commit") or "")
+            current_source = str(entry.get("current_source") or "")
+            extended = _slim_has_refs(entry)
+            git(target, "init", "-q", timeout=30)
+            if remote:
+                git(target, "remote", "add", "origin", remote, timeout=15)
             if current_source == "bundle":
-                if not commit or not (
-                    git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
-                ):
+                # R3233: the recorded bundle is the only authority for this branch
+                # (it may not exist on origin at all).  Fetching the commit from
+                # origin first wasted 20.4s for proxyip/.probe/pcb-data on
+                # 2026-12-02 before GitHub answered "not our ref"; restore_refs()
+                # below fetches the bundle and verifies the commit fail-closed.
+                if not (entry.get("pack") or entry.get("bundle")):
                     raise SnapshotError(
-                        f"slim target {name}: bundled current commit is missing: {commit[:12]}"
+                        f"slim target {name}: bundled current branch has no local-ref artifact"
                     )
-                _slim_attach(target, commit, branch, origin_tracking=False)
-    for nested in entry.get("nested") or []:
-        nd = str(nested.get("dir") or "")
-        if not nd:
-            continue
-        sub = target / nd
-        if not sub.is_dir() or (sub / ".git").exists():
-            continue
-        nested_t0 = time.monotonic()
-        remote = str(nested.get("repo") or "")
-        branch = str(nested.get("branch") or "")
-        commit = str(nested.get("commit") or "")
-        nested_source = str(nested.get("current_source") or "")
-        extended = _slim_has_refs(nested)
-        git(sub, "init", "-q", timeout=30)
-        if remote:
-            git(sub, "remote", "add", "origin", remote, timeout=15)
-        if nested_source == "bundle":
-            # R3233: same as the top-level bundle path.  `.probe/pcb-data` is
-            # one commit ahead of origin; the origin fetch can only fail, and a
-            # shallow clone rebuild never needed its objects.  The bundle fetch
-            # in restore_refs() provides the branch tip and prereqs.
-            if not (nested.get("pack") or nested.get("bundle")):
-                raise SnapshotError(
-                    f"nested slim target {name}/{nd}: bundled current branch has no local-ref artifact"
-                )
-        else:
-            ok = False
-            if commit:
-                proc = fetch_blobless(sub, "-q", "--depth=1", "origin", commit, timeout=60)
-                ok = proc.returncode == 0
-            if not ok and branch:
-                proc = fetch_blobless(sub, "-q", "--depth=1", "origin", branch, timeout=60)
-                if proc.returncode == 0 and commit:
-                    ok = git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
-            if ok and commit:
-                _slim_attach(sub, commit, branch, origin_tracking=True)
-            elif extended:
-                raise SnapshotError(
-                    f"nested slim target {name}/{nd}: cannot fetch current commit "
-                    "from origin and the entry has no local-ref bundle for it"
-                )
             else:
-                _slim_fallback_commit(sub, "slim restore fallback: nested remote fetch failed")
-                warn(f"nested slim target {name}/{nd}: remote fetch failed; kept a local commit")
-        if extended:
-            restore_refs(
-                sub,
-                nested,
-                bundle_root,
-                current_branch=branch,
-                current_source=nested_source,
-            )
-            if nested_source == "bundle":
-                if not commit or not (
-                    git(sub, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
-                ):
+                ok = False
+                if commit:
+                    proc = fetch_blobless(target, "-q", "--depth=1", "origin", commit, timeout=60)
+                    ok = proc.returncode == 0
+                if not ok and branch:
+                    proc = fetch_blobless(target, "-q", "--depth=1", "origin", branch, timeout=60)
+                    if proc.returncode == 0 and commit:
+                        proc2 = git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15)
+                        ok = proc2.returncode == 0
+                if ok and commit:
+                    _slim_attach(target, commit, branch, origin_tracking=True)
+                elif extended:
                     raise SnapshotError(
-                        f"nested slim target {name}/{nd}: bundled current commit is missing: {commit[:12]}"
+                        f"slim target {name}: cannot fetch current commit from origin "
+                        "and the entry has no local-ref bundle for it"
                     )
-                _slim_attach(sub, commit, branch, origin_tracking=False)
-        log(f"target rebuild {name}/{nd}: {time.monotonic() - nested_t0:.1f}s")
+                else:
+                    # Never leave a workspace without .git (the next save would drop
+                    # it from the index).  Keep the worktree as a local commit.
+                    _slim_fallback_commit(target, "snapshot restore fallback: remote fetch failed")
+                    warn(f"slim target {name}: remote fetch failed; kept a local commit")
+            if extended:
+                restore_refs(
+                    target,
+                    entry,
+                    bundle_root,
+                    current_branch=branch,
+                    current_source=current_source,
+                )
+                if current_source == "bundle":
+                    if not commit or not (
+                        git(target, "cat-file", "-e", f"{commit}^{{commit}}", timeout=15).returncode == 0
+                    ):
+                        raise SnapshotError(
+                            f"slim target {name}: bundled current commit is missing: {commit[:12]}"
+                        )
+                    _slim_attach(target, commit, branch, origin_tracking=False)
+        for future in nested_futures:
+            future.result()
+    finally:
+        if nested_pool is not None:
+            nested_pool.shutdown(wait=True)
     log(f"target rebuild {name}: {time.monotonic() - started:.1f}s")
 
 

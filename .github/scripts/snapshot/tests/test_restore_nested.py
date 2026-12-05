@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -268,6 +270,55 @@ class BundleOnlyRebuildTest(unittest.TestCase):
         with mock.patch.object(restore, "git", new=guarded):
             with self.assertRaisesRegex(restore.SnapshotError, "bundle is missing"):
                 restore._rebuild_slim(cfg, entry)
+
+
+class NestedRebuildConcurrencyTest(unittest.TestCase):
+    def test_nested_rebuilds_start_before_top_level_fetch_returns(self) -> None:
+        # R3261: nested repos used to rebuild strictly after the top-level
+        # fetch.  Their .git dirs are independent, so the nested workers must
+        # already be running while the top-level fetch is still blocked.
+        tmp = Path(tempfile.mkdtemp(prefix="nested-concurrent-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        targets = tmp / "targets"
+        (targets / "top" / "n1").mkdir(parents=True)
+        (targets / "top" / "n2").mkdir(parents=True)
+        cfg = Config.from_env(targets_dir=str(targets), sessions_dir=str(tmp / "sessions"))
+
+        started: list[str] = []
+        lock = threading.Lock()
+        both_started = threading.Event()
+        top_waiting = threading.Event()
+
+        def fake_nested(cfg, target, name, nested, bundle_root):
+            with lock:
+                started.append(str(nested["dir"]))
+                if len(started) == 2:
+                    both_started.set()
+            self.assertTrue(top_waiting.wait(5), "top-level fetch never started")
+            time.sleep(0.02)
+
+        def fake_fetch(repo, *args, **kwargs):
+            top_waiting.set()
+            self.assertTrue(
+                both_started.wait(5),
+                "nested rebuilds must start before the top-level fetch returns",
+            )
+            return mock.Mock(returncode=0)
+
+        entry = {
+            "dir": "top",
+            "repo": "https://example.invalid/top.git",
+            "branch": "main",
+            "commit": "a" * 40,
+            "nested": [{"dir": "n1"}, {"dir": "n2"}],
+        }
+        with mock.patch.object(restore, "_rebuild_nested_slim", side_effect=fake_nested), \
+             mock.patch.object(restore, "fetch_blobless", side_effect=fake_fetch), \
+             mock.patch.object(restore, "git", return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(restore, "_slim_attach"):
+            restore._rebuild_slim(cfg, entry)
+
+        self.assertEqual(sorted(started), ["n1", "n2"])
 
 
 if __name__ == "__main__":

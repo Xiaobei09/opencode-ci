@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,9 +142,59 @@ class ManifestBulkTest(unittest.TestCase):
 
             with mock.patch.object(restore, "_new_store", side_effect=new_store):
                 collect(cfg)
-            self.assertEqual([s.tag for s in created], ["env", "env-safe"])
+            self.assertEqual(sorted(s.tag for s in created), ["env", "env-safe"])
             self.assertEqual([s.v3 for s in created], [1, 1])
             self.assertEqual([s.legacy for s in created], [1, 1])
+
+
+class CandidateTagParallelismTest(unittest.TestCase):
+    def test_collectors_probe_both_tags_concurrently(self) -> None:
+        # R3261: primary and fallback tag probes are independent stores; both
+        # must be in flight together instead of paying two sequential gh
+        # listing+download rounds on each restore leg.
+        tags = ("env", "env-safe")
+        events = {tag: threading.Event() for tag in tags}
+
+        class FakeStore:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.other_ok = False
+
+            def valid_manifests(self, limit: int = 4):
+                events[self.tag].set()
+                other = "env-safe" if self.tag == "env" else "env"
+                self.other_ok = events[other].wait(3)
+                return []
+
+            def legacy_meta(self):
+                return None
+
+            def legacy_asset_names(self, prefix: str):
+                return []
+
+        cfg = mock.Mock(tag="env", fallback_tag="env-safe")
+        for collect in (
+            restore.collect_env_candidates,
+            restore.collect_target_candidates,
+        ):
+            created: list[FakeStore] = []
+            for event in events.values():
+                event.clear()
+
+            def new_store(_cfg, tag=None, *, _created=created):
+                fake = FakeStore(tag)
+                _created.append(fake)
+                return fake
+
+            with mock.patch.object(restore, "_new_store", side_effect=new_store):
+                self.assertEqual(collect(cfg), [])
+
+            self.assertEqual(sorted(s.tag for s in created), ["env", "env-safe"])
+            self.assertTrue(
+                all(s.other_ok for s in created),
+                "tag probes ran sequentially; each store saw the other only "
+                "after its own listing finished",
+            )
 
 
 if __name__ == "__main__":

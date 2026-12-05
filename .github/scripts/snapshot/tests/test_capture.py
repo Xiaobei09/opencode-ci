@@ -260,6 +260,59 @@ class TargetSplitTest(unittest.TestCase):
         self.assertLess(capture.TARGET_SPLIT_SIZE, 256 << 20)
 
 
+class EnvHomeSplitTest(unittest.TestCase):
+    """R3261：env home 用小页，让恢复端首块落盘后就开始解包。"""
+
+    def _capture(self, *, global_split: int) -> int:
+        tmp = Path(tempfile.mkdtemp(prefix="env-split-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        build = Build(
+            generation="r3261",
+            root=tmp / "build",
+            assets=tmp / "build/assets",
+            tmp=tmp / "build/tmp",
+        )
+        build.assets.mkdir(parents=True)
+        build.tmp.mkdir(parents=True)
+        cfg = Mock(
+            split_size=global_split,
+            home=tmp / "home",
+            restore_env_deadline=120,
+        )
+        from snapshot.manifest import Section
+
+        home = Section(label="env", state="packed", format="tar.zst")
+        db = Section(label="env_db", state="packed", format="zstd")
+        seen: dict[str, object] = {}
+
+        def fake_section(_build, label, _archive, _codec, _suffix, *, cfg=None, split_size=None):
+            seen["label"] = label
+            seen["split_size"] = split_size
+            return home
+
+        with (
+            patch.object(capture, "best_tar_codec", return_value=Codec("tar.zst", "", "zst")),
+            patch.object(capture, "tar_create"),
+            patch.object(capture, "_backup_live_db", return_value=tmp / "opencode.db"),
+            patch.object(capture, "_compress_db", return_value=db),
+            patch.object(capture, "_section_from_archive", side_effect=fake_section),
+        ):
+            got_home, got_db = capture.capture_env_from_home(cfg, build)
+
+        self.assertIs(got_home, home)
+        self.assertIs(got_db, db)
+        self.assertEqual(seen["label"], "env")
+        return int(seen["split_size"])
+
+    def test_default_env_cap_is_smaller_than_default_split(self) -> None:
+        self.assertEqual(capture.ENV_SPLIT_SIZE, 64 << 20)
+        self.assertLess(capture.ENV_SPLIT_SIZE, 256 << 20)
+        self.assertEqual(self._capture(global_split=256 << 20), capture.ENV_SPLIT_SIZE)
+
+    def test_operator_smaller_global_split_still_wins_for_env(self) -> None:
+        self.assertEqual(self._capture(global_split=1 << 20), 1 << 20)
+
+
 class EnvPreuploadHookTest(unittest.TestCase):
     """R3236/R3249：home 包一落盘就触发后台上传；DB 压缩已与 tar 并行。"""
 
