@@ -739,17 +739,17 @@ notify_hot_switch_start() {
 
 notify_hot_switch_egress() {
   local old_up="$1" new_up="$2" reason="$3"
-  local kind up eip direct line text
+  local kind eip direct line text
   kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
-  up=$(jq -r '.upstream // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   direct=$(jq -r '.direct_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
-  line="🌐 ${kind}"
-  [ -n "$up" ] && [ "$up" != "$kind" ] && line="$line (${up})"
-  line="$line · 出口 ${eip}"
+  # R3474（运营者：「注意顺序」）：完成卡在前、出口卡在后；出口卡去掉 `relay (…)`
+  # 前缀——新旧出口已经在完成卡里，重复一遍反而让第一行更长。
+  line="🌐 出口 ${eip}"
   [ "$kind" != "direct" ] && line="$line · 直连 ${direct}"
-  text=$(printf '%s\n%s' "$line" \
-    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}")
+  text=$(printf '%s\n%s' \
+    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}" \
+    "$line")
   hot_switch_notify "$text"
 }
 
