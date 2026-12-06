@@ -703,38 +703,54 @@ else
     RC=$?
   fi
 fi
-# ── R2895: hot-switch completion card ───────────────────────────────────
+# ── R2895/R3470: hot-switch start/completion cards ──────────────────────
 # A hot switch rotates the upstream in place, so the round-end card never runs.
-# Send the same 🌐 egress line the relay path shows, followed by the in-run
-# completion title. Best-effort: the switch must proceed even when Telegram is
-# unavailable or every Bot switch is off (tg-notify exits 0 for intentional
-# skips). The old→new upstream is kept because the new 🌐 line only shows the
-# selected one.
+# The completion card still carries the same 🌐 egress line the relay path
+# shows, followed by the compact completion title. Best-effort: the switch must
+# proceed even when Telegram is unavailable or every Bot switch is off
+# (tg-notify exits 0 for intentional skips). The old→new upstream is kept
+# because the new 🌐 line only shows the selected one.
+hot_switch_why() {
+  case "$1" in
+    quota) printf '%s' "配额 429" ;;
+    manual) printf '%s' "手动换出口" ;;
+    *) printf '%s' "${1:-热切换}" ;;
+  esac
+}
+
+hot_switch_notify() {
+  local text="$1" bin
+  bin="$SCRIPT_DIR/tg-notify.sh"
+  [ -f "$bin" ] || bin="$GITHUB_WORKSPACE/.github/scripts/tg-notify.sh"
+  if [ ! -f "$bin" ]; then
+    say "hot switch: tg-notify.sh not found; card skipped"
+    return 0
+  fi
+  printf '%s' "$text" | TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1 | sed 's/^/  /' || true
+}
+
+# R3470: the operator asked to replace the old ♻️ summary card with one compact
+# line. A manual switch is announced by the bridge the moment /proxy next is
+# accepted; a quota switch is announced here, immediately before rotation.
+notify_hot_switch_start() {
+  local old_up="$1" reason="$2"
+  hot_switch_notify "🔄 热切换开始 · $(hot_switch_why "$reason") · ${old_up:-?}"
+}
+
 notify_hot_switch_egress() {
   local old_up="$1" new_up="$2" reason="$3"
-  local kind up eip direct why line bin text
+  local kind up eip direct line text
   kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   up=$(jq -r '.upstream // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   direct=$(jq -r '.direct_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
-  case "$reason" in
-    quota) why="配额 429" ;;
-    manual) why="手动换出口" ;;
-    *) why="${reason:-热切换}" ;;
-  esac
   line="🌐 ${kind}"
   [ -n "$up" ] && [ "$up" != "$kind" ] && line="$line (${up})"
   line="$line · 出口 ${eip}"
   [ "$kind" != "direct" ] && line="$line · 直连 ${direct}"
   text=$(printf '%s\n%s' "$line" \
-    "🔄 热切换完成（未重启 CI） · ${why} · ${old_up:-?} → ${new_up:-?} · run ${GITHUB_RUN_ID:-?}")
-  bin="$SCRIPT_DIR/tg-notify.sh"
-  [ -f "$bin" ] || bin="$GITHUB_WORKSPACE/.github/scripts/tg-notify.sh"
-  if [ ! -f "$bin" ]; then
-    say "hot switch: tg-notify.sh not found; egress card skipped"
-    return 0
-  fi
-  printf '%s' "$text" | TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1 | sed 's/^/  /' || true
+    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}")
+  hot_switch_notify "$text"
 }
 
 # ── R2884: hot egress switch ─────────────────────────────────────────────
@@ -804,6 +820,11 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
     fi
   fi
   OLD_UP=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?')
+  # R3470: manual start is sent by the bridge when /proxy next is accepted; for
+  # a quota switch this is the last moment before the egress actually changes.
+  if [ "$hot_switch_reason" = "quota" ]; then
+    notify_hot_switch_start "$OLD_UP" "$hot_switch_reason"
+  fi
   ROTATE_SH="$SCRIPT_DIR/egress-rotate.sh"
   [ -f "$ROTATE_SH" ] || ROTATE_SH="$GITHUB_WORKSPACE/.github/scripts/egress-rotate.sh"
   ROTATE_RC=1
