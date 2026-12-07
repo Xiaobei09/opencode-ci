@@ -60,6 +60,10 @@ awk '/^# >>> hot switch cards/{f=1} f{print} f&&/^# <<< hot switch cards/{exit}'
   "$RUNSH" > "$TD/cards.sh"
 ck "R3477: run-opencode 带可提取的热切换卡片块" \
   "$([ -s "$TD/cards.sh" ] && grep -q 'notify_hot_switch_egress' "$TD/cards.sh" && echo yes)"
+# R3491: the manual branch (outside the extracted block) must seed the elapsed
+# anchor from the bridge's request timestamp before rotation removes the file.
+ck "R3491: 手动切换轮换前用 request.at 作起点" \
+  "$(grep -q 'hot_switch_request_at "\$EGRESS_DIR/hot-switch.request"' "$RUNSH" && echo yes)"
 
 SCRIPT_DIR="$TD/bin"
 GITHUB_WORKSPACE="$TD/ws"
