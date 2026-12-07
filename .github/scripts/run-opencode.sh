@@ -725,6 +725,48 @@ hot_switch_why() {
   esac
 }
 
+# R3491 (operator: "增加耗时显示"): the completion card reports how long the
+# start card stayed pending, i.e. trigger -> new egress ready. For a manual
+# switch the start card is sent by the bridge when it writes hot-switch.request,
+# so its `at` (ms) is the anchor; a quota start card is sent right here and uses
+# `now`. Format matches mark-previous-round-gap: <60s, XmYYs, XhYYm.
+HS_STARTED_AT=""
+hot_switch_elapsed_text() {
+  local start="${1:-}" now="${2:-${HS_ELAPSED_NOW:-$(date +%s)}}" elapsed
+  case "$start" in ''|*[!0-9]*) return 0 ;; esac
+  case "$now" in ''|*[!0-9]*) return 0 ;; esac
+  elapsed=$((now - start))
+  [ "$elapsed" -ge 0 ] || return 0
+  if [ "$elapsed" -lt 60 ]; then
+    printf '%ss' "$elapsed"
+  elif [ "$elapsed" -lt 3600 ]; then
+    printf '%dm%02ds' $((elapsed / 60)) $((elapsed % 60))
+  else
+    printf '%dh%02dm' $((elapsed / 3600)) $(((elapsed % 3600) / 60))
+  fi
+}
+
+hot_switch_elapsed_suffix() {
+  local text
+  text=$(hot_switch_elapsed_text "$HS_STARTED_AT")
+  [ -n "$text" ] && printf ' · 耗时 %s' "$text"
+  return 0
+}
+
+# The bridge writes `{"at": Date.now()}` when it sends the manual start card.
+hot_switch_request_at() {
+  local request="$1" at
+  [ -f "$request" ] || return 0
+  at=$(jq -r '.at // empty' "$request" 2>/dev/null | tr -cd '0-9')
+  if [ -n "$at" ]; then
+    at=$((at / 1000))
+    case "$at" in ''|*[!0-9]*) ;; *) printf '%s' "$at"; return 0 ;; esac
+  fi
+  at=$(stat -c %Y "$request" 2>/dev/null | tr -cd '0-9')
+  [ -n "$at" ] && printf '%s' "$at"
+  return 0
+}
+
 hot_switch_card_bin() {
   local bin
   bin="$SCRIPT_DIR/tg-notify.sh"
@@ -772,6 +814,9 @@ notify_hot_switch_start() {
   local old_up="$1" reason="$2"
   HS_START_BOT=""
   HS_START_MSG=""
+  # R3491: seed the switch start when the caller has no trigger time (quota
+  # path). A manual switch seeds it from the bridge's request timestamp.
+  [ -n "$HS_STARTED_AT" ] || HS_STARTED_AT=$(date +%s)
   # Only a successful send yields a durable (Bot, message_id) pair. A failed
   # send prints warnings that must never be mistaken for an edit target.
   if hot_switch_card_send "🔄 热切换开始 · $(hot_switch_why "$reason") · ${old_up:-?}"; then
@@ -786,7 +831,7 @@ notify_hot_switch_start() {
 
 notify_hot_switch_egress() {
   local old_up="$1" new_up="$2" reason="$3" rc
-  local kind eip direct line text
+  local kind eip direct line text elapsed
   kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   direct=$(jq -r '.direct_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
@@ -794,8 +839,10 @@ notify_hot_switch_egress() {
   # 前缀——新旧出口已经在完成卡里，重复一遍反而让第一行更长。
   line="🌐 出口 ${eip}"
   [ "$kind" != "direct" ] && line="$line · 直连 ${direct}"
+  # R3491：把触发到新出口就绪的耗时追加在完成标题末尾。
+  elapsed=$(hot_switch_elapsed_suffix)
   text=$(printf '%s\n%s' \
-    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}" \
+    "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}${elapsed}" \
     "$line")
   if [ -n "$HS_START_BOT" ] && [ -n "$HS_START_MSG" ]; then
     hot_switch_card_edit "$text" "$HS_START_BOT" "$HS_START_MSG"
@@ -881,6 +928,12 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
     fi
   fi
   OLD_UP=$(cat "$EGRESS_DIR/upstream" 2>/dev/null || echo '?')
+  # R3491: a manual switch's start card was sent by the bridge when it wrote
+  # this request; use that timestamp so the completion shows the card's age.
+  # The quota start card is sent below, so notify_hot_switch_start seeds now.
+  if [ -z "$HS_STARTED_AT" ] && [ "$hot_switch_reason" = "manual" ]; then
+    HS_STARTED_AT=$(hot_switch_request_at "$EGRESS_DIR/hot-switch.request")
+  fi
   # R3470: manual start is sent by the bridge when /proxy next is accepted; for
   # a quota switch this is the last moment before the egress actually changes.
   if [ "$hot_switch_reason" = "quota" ]; then

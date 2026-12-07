@@ -72,6 +72,8 @@ say() { printf '%s\n' "$*"; }
 clear_cards() {
   rm -rf "$TD/send" "$TD/edit" "$TD/send.n" "$TD/edit.n" "$TD/class.txt"
   mkdir -p "$TD/send" "$TD/edit"
+  HS_STARTED_AT=""
+  HS_ELAPSED_NOW=""
 }
 send_count() { find "$TD/send" -name '*.txt' 2>/dev/null | wc -l | tr -d ' '; }
 edit_count() { find "$TD/edit" -name '*.txt' 2>/dev/null | wc -l | tr -d ' '; }
@@ -80,6 +82,32 @@ edit_count() { find "$TD/edit" -name '*.txt' 2>/dev/null | wc -l | tr -d ' '; }
 ck "R3477: 配额原因文案不变" "$([ "$(hot_switch_why quota)" = '配额 429' ] && echo yes)"
 ck "R3477: 手动原因文案不变" "$([ "$(hot_switch_why manual)" = '手动换出口' ] && echo yes)"
 
+# R3491: 耗时格式与上一轮结束卡同口径；未知/时钟倒挂不输出。
+ck "R3491: 耗时 0s / 59s / 1m00s / 1h00m" \
+  "$([ "$(hot_switch_elapsed_text 1000 1000)" = '0s' ] \
+     && [ "$(hot_switch_elapsed_text 1000 1059)" = '59s' ] \
+     && [ "$(hot_switch_elapsed_text 1000 1060)" = '1m00s' ] \
+     && [ "$(hot_switch_elapsed_text 1000 4600)" = '1h00m' ] && echo yes)"
+ck "R3491: 耗时 3599s -> 59m59s" \
+  "$([ "$(hot_switch_elapsed_text 1000 4599)" = '59m59s' ] && echo yes)"
+ck "R3491: 未知/倒挂起始时间不输出耗时" \
+  "$([ -z "$(hot_switch_elapsed_text "" 1000)" ] \
+     && [ -z "$(hot_switch_elapsed_text abc 1000)" ] \
+     && [ -z "$(hot_switch_elapsed_text 1000 999)" ] && echo yes)"
+
+# R3491: 手动切换的起点取 request.at（桥写入的毫秒），没有 at 时退回文件 mtime；
+# 文件不存在则返回空（完成卡省略耗时）。
+req="$TD/req.json"
+printf '%s' '{"at":1500000}' > "$req"
+ck "R3491: 优先用 request.at（毫秒转秒）" \
+  "$([ "$(hot_switch_request_at "$req")" = 1500 ] && echo yes)"
+printf '%s' '{}' > "$req"; touch -d @1501 "$req"
+ck "R3491: request 无 at 时退回文件 mtime" \
+  "$([ "$(hot_switch_request_at "$req")" = 1501 ] && echo yes)"
+rm -f "$req"
+ck "R3491: request 不存在时返回空（完成卡省略耗时）" \
+  "$([ -z "$(hot_switch_request_at "$req")" ] && echo yes)"
+
 # Happy path: start send records Bot + message_id, completion edits that card.
 clear_cards
 notify_hot_switch_start "relay:old:443" quota
@@ -87,14 +115,19 @@ ck "R3477: 开始卡仍是一行" \
   "$([ "$(cat "$TD/send/1.txt")" = '🔄 热切换开始 · 配额 429 · relay:old:443' ] && echo yes)"
 ck "R3477: 从发送回执记下 Bot 与 message_id" \
   "$([ "$HS_START_BOT" = bot6 ] && [ "$HS_START_MSG" = 4242 ] && echo yes)"
+ck "R3491: 开始卡未显式带触发时间时以当前时刻兜底" \
+  "$([ -n "$HS_STARTED_AT" ] && echo yes)"
 ck "R3477: 开始卡走 egress 路由" "$([ "$(cat "$TD/class.txt")" = egress ] && echo yes)"
+# R3491: 完成卡追加「耗时」，格式与上一轮结束卡一致（<60s / XmYYs / XhYYm）。
+HS_STARTED_AT=1000
+HS_ELAPSED_NOW=1093
 notify_hot_switch_egress "relay:old:443" "relay:new:443" quota
 ck "R3477: 完成时原地编辑同一张卡（不再发第二张）" \
   "$([ "$(send_count)" = 1 ] && [ "$(edit_count)" = 1 ] && echo yes)"
 ck "R3477: 编辑目标就是开始卡的 Bot/message_id" \
   "$([ "$(cat "$TD/edit/1.args")" = 'bot6|4242' ] && echo yes)"
-ck "R3477: 编辑正文为完成行 + 出口行" \
-  "$([ "$(cat "$TD/edit/1.txt")" = $'🔄 热切换完成 · 配额 429 · relay:old:443 → relay:new:443\n🌐 出口 1.2.3.4 · 直连 5.6.7.8' ] && echo yes)"
+ck "R3491: 编辑正文为完成行（含耗时）+ 出口行" \
+  "$([ "$(cat "$TD/edit/1.txt")" = $'🔄 热切换完成 · 配额 429 · relay:old:443 → relay:new:443 · 耗时 1m33s\n🌐 出口 1.2.3.4 · 直连 5.6.7.8' ] && echo yes)"
 
 # Edit target gone (deleted / Bot switched off): send a fresh completion card.
 clear_cards
@@ -102,6 +135,14 @@ FAKE_EDIT_RC=2 notify_hot_switch_egress "relay:old:443" "relay:new:443" quota
 ck "R3477: 原卡不可编辑时回落到新完成卡" \
   "$([ "$(edit_count)" = 1 ] && [ "$(send_count)" = 1 ] \
      && [ "$(cat "$TD/send/1.txt")" = $'🔄 热切换完成 · 配额 429 · relay:old:443 → relay:new:443\n🌐 出口 1.2.3.4 · 直连 5.6.7.8' ] && echo yes)"
+
+# R3491: fallback send still carries the elapsed suffix.
+clear_cards
+HS_STARTED_AT=1000
+HS_ELAPSED_NOW=1005
+FAKE_EDIT_RC=2 notify_hot_switch_egress "relay:old:443" "relay:new:443" quota
+ck "R3491: 回落新完成卡也带耗时" \
+  "$([ "$(cat "$TD/send/1.txt")" = $'🔄 热切换完成 · 配额 429 · relay:old:443 → relay:new:443 · 耗时 5s\n🌐 出口 1.2.3.4 · 直连 5.6.7.8' ] && echo yes)"
 
 # Transient edit failure: retried by tg-notify; never duplicate the notice.
 clear_cards
