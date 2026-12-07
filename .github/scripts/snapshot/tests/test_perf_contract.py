@@ -21,10 +21,6 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-# Tests exercise the synchronous prune path on purpose; the runner-only
-# detached prune is covered by DetachedPruneTest with an explicit env patch.
-os.environ["SNAPSHOT_PRUNE_DETACHED"] = "0"
-
 import snapshotctl  # noqa: E402
 from snapshot import envsync, restore  # noqa: E402
 from snapshot.envsync import BranchInfo  # noqa: E402
@@ -843,45 +839,52 @@ class RecordsFailureTest(unittest.TestCase):
         self.assertIsNone(store.published.records)
 
 
-class DetachedPruneTest(unittest.TestCase):
-    def _cfg(self, root: Path) -> mock.Mock:
-        return mock.Mock(state_dir=root / "state", keep_generations=2)
+class EarlyPruneTest(unittest.TestCase):
+    def test_prune_runs_in_a_joinable_background_thread(self) -> None:
+        import threading
 
-    def test_detaches_only_on_the_runner(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = self._cfg(Path(td))
-            with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
-                 mock.patch.object(snapshotctl.subprocess, "Popen") as popen:
-                self.assertFalse(snapshotctl._detach_prune(cfg))
-            popen.assert_not_called()
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[list[object]] = []
 
-    def test_detached_prune_recomputes_the_same_retention(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = self._cfg(Path(td))
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_ACTIONS": "true", "SNAPSHOT_PRUNE_DETACHED": "1"},
-            ), mock.patch.object(snapshotctl.subprocess, "Popen") as popen:
-                popen.return_value = mock.Mock(pid=4321)
-                self.assertTrue(snapshotctl._detach_prune(cfg))
+        class FakeStore:
+            def __init__(self, _cfg) -> None:
+                pass
 
-            argv = popen.call_args.args[0]
-            self.assertEqual(argv[1:3], [str(Path(snapshotctl.__file__).resolve()), "prune"])
-            self.assertEqual(argv[3:5], ["--keep", "2"])
-            self.assertTrue(popen.call_args.kwargs["start_new_session"])
-            self.assertTrue(popen.call_args.kwargs["close_fds"])
-            self.assertTrue((Path(td) / "state" / "prune.log").is_file())
+            def prune(self, keep) -> None:
+                calls.append(list(keep))
+                started.set()
+                release.wait(5)
 
-    def test_spawn_failure_falls_back_to_synchronous_prune(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = self._cfg(Path(td))
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_ACTIONS": "true", "SNAPSHOT_PRUNE_DETACHED": "1"},
-            ), mock.patch.object(
-                snapshotctl.subprocess, "Popen", side_effect=OSError("no fork")
-            ):
-                self.assertFalse(snapshotctl._detach_prune(cfg))
+        cfg = mock.Mock(keep_generations=2)
+        keep = [mock.Mock(generation="old-1")]
+        with mock.patch.object(snapshotctl, "ReleaseStore", FakeStore):
+            thread = snapshotctl._start_prune(cfg, keep)
+            self.assertIsNotNone(thread)
+            self.assertTrue(started.wait(5), "prune did not start")
+            self.assertTrue(thread.is_alive(), "prune must not block the caller")
+            release.set()
+            thread.join(5)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, [keep])
+
+    def test_empty_keep_skips_prune(self) -> None:
+        self.assertIsNone(snapshotctl._start_prune(mock.Mock(), []))
+
+    def test_prune_failure_is_best_effort(self) -> None:
+        class FakeStore:
+            def __init__(self, _cfg) -> None:
+                pass
+
+            def prune(self, _keep) -> None:
+                raise RuntimeError("api down")
+
+        with mock.patch.object(snapshotctl, "ReleaseStore", FakeStore):
+            thread = snapshotctl._start_prune(mock.Mock(), [mock.Mock()])
+            self.assertIsNotNone(thread)
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

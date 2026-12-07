@@ -21,8 +21,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -445,43 +445,31 @@ def cmd_save_workspace(cfg: Config, args) -> int:
     return 0
 
 
-def _detach_prune(cfg: Config) -> bool:
-    """R3261: run retention deletion after the snapshot process can exit.
+def _start_prune(cfg: Config, keep: list[Manifest]) -> threading.Thread | None:
+    """R3261: delete old generations while capture runs, then join.
 
-    The run-end snapshot is on the round's critical path.  Prune used to cost
-    ~2.4s after publish even though it only deletes generations that are no
-    longer retained.  The successor run is dispatched while this step is still
-    running, so a detached prune can finish during relay/notify/teardown; if
-    the runner kills it first, the next round retries (prune is best effort).
-    Only the GitHub runner detaches: local drills and unit tests keep the
-    synchronous, observable path.
+    The first implementation detached a `snapshotctl prune` child after
+    publish, but the GitHub runner tears down the job's descendants as soon as
+    the snapshot step ends, so the child was killed before its first delete
+    and generations accumulated.  Keep the work in-process: start it before
+    capture (the old generations are independent of the new one), let it
+    overlap capture/upload, and join it before the step exits.  `keep` is the
+    newest generations as of the start; the generation published by this run
+    is protected by the prune grace period and is retained by the next run.
+    Failures stay best effort and never fail the snapshot.
     """
-    if os.environ.get("SNAPSHOT_PRUNE_DETACHED", "1") != "1":
-        return False
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return False
-    log_path = Path(cfg.state_dir) / "prune.log"
-    try:
-        ensure_dir(cfg.state_dir)
-        with open(log_path, "ab") as logfh:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve()),
-                    "prune",
-                    "--keep",
-                    str(cfg.keep_generations),
-                ],
-                stdout=logfh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
-    except OSError as exc:  # noqa: BLE001 - fall back to the synchronous prune
-        warn(f"could not start detached prune: {exc}")
-        return False
-    log(f"prune started detached (pid {proc.pid}, log {log_path})")
-    return True
+    if not keep:
+        return None
+
+    def run() -> None:
+        try:
+            ReleaseStore(cfg).prune(keep)
+        except Exception as exc:  # noqa: BLE001 - pruning is best effort
+            warn(f"prune failed: {exc}")
+
+    thread = threading.Thread(target=run, name="snapshot-prune", daemon=True)
+    thread.start()
+    return thread
 
 
 def cmd_snapshot(cfg: Config, args) -> int:
@@ -602,6 +590,14 @@ def cmd_snapshot(cfg: Config, args) -> int:
     # whenever the previous generation was records/targets-only.
     previous_env_complete = bool(previous and previous.env and previous.env_db)
     previous_targets_complete = bool(previous and previous.targets)
+
+    # R3261: prune the generations beyond retention now; it only touches assets
+    # older than the grace period, so the objects this run is about to upload
+    # cannot be selected.  The join at the end keeps the step alive until the
+    # deletion really finishes (a detached child was killed at step teardown).
+    prune_thread = None
+    if not args.no_prune:
+        prune_thread = _start_prune(cfg, previous_manifests[: cfg.keep_generations])
 
     generation = make_generation(cfg)
     build = Build.create(cfg, generation)
@@ -976,19 +972,9 @@ def cmd_snapshot(cfg: Config, args) -> int:
             return 1
 
         phase("publish", phase_t0)
-        keep = [manifest]
-        for candidate in previous_manifests:
-            if candidate.generation == manifest.generation:
-                continue
-            if len(keep) >= cfg.keep_generations:
-                break
-            keep.append(candidate)
-        if not args.no_prune and not _detach_prune(cfg):
+        if prune_thread is not None:
             phase_t0 = time.monotonic()
-            try:
-                store.prune(keep)
-            except Exception as exc:  # noqa: BLE001 - pruning is best effort
-                warn(f"prune failed: {exc}")
+            prune_thread.join()
             phase("prune", phase_t0)
 
         log(
