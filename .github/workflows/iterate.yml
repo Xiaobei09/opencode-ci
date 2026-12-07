@@ -165,6 +165,12 @@ jobs:
         # Offline matrix with a fake gh + fake tg-notify (no network).
         run: bash .github/scripts/mark-previous-round-gap.test.sh
 
+      - name: Self-test hot switch cards
+        # R3477: the quota start card is edited into the completion card; a
+        # transient edit failure must not send a duplicate, and an uneditable
+        # card falls back to a fresh completion card. Offline fake tg-notify.
+        run: bash .github/scripts/hot-switch-cards.test.sh
+
       - name: Self-test restore freshness guard
         # R2773: the stale-release refusal protects the env-sync branch from
         # being overwritten by a days-old release restore. Offline matrix with a

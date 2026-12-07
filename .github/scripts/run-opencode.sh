@@ -703,13 +703,20 @@ else
     RC=$?
   fi
 fi
-# ── R2895/R3470: hot-switch start/completion cards ──────────────────────
+# ── R2895/R3470/R3477: hot-switch start/completion cards ─────────────────
 # A hot switch rotates the upstream in place, so the round-end card never runs.
 # The completion card still carries the same 🌐 egress line the relay path
 # shows, followed by the compact completion title. Best-effort: the switch must
 # proceed even when Telegram is unavailable or every Bot switch is off
 # (tg-notify exits 0 for intentional skips). The old→new upstream is kept
 # because the new 🌐 line only shows the selected one.
+#
+# R3477 (operator: "这个应该是编辑上一个为下一个"): the quota start card is
+# edited in place into the completion card instead of sending a second global
+# notice. The start send returns the Bot/message id; if the edit is impossible
+# (message deleted / Bot switched off) we fall back to a fresh completion card.
+# A transient edit failure must NOT send a duplicate.
+# >>> hot switch cards (test: hot-switch-cards.test.sh) >>>
 hot_switch_why() {
   case "$1" in
     quota) printf '%s' "配额 429" ;;
@@ -718,27 +725,67 @@ hot_switch_why() {
   esac
 }
 
-hot_switch_notify() {
-  local text="$1" bin
+hot_switch_card_bin() {
+  local bin
   bin="$SCRIPT_DIR/tg-notify.sh"
   [ -f "$bin" ] || bin="$GITHUB_WORKSPACE/.github/scripts/tg-notify.sh"
-  if [ ! -f "$bin" ]; then
-    say "hot switch: tg-notify.sh not found; card skipped"
-    return 0
-  fi
-  printf '%s' "$text" | TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1 | sed 's/^/  /' || true
+  [ -f "$bin" ] || return 1
+  printf '%s' "$bin"
 }
+
+HS_LAST_OUT=""
+hot_switch_card_send() {
+  local text="$1" bin out rc
+  bin=$(hot_switch_card_bin) || {
+    say "hot switch: tg-notify.sh not found; card skipped"
+    HS_LAST_OUT=""
+    return 0
+  }
+  out=$(printf '%s' "$text" | TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1)
+  rc=$?
+  printf '%s\n' "$out" | sed 's/^/  /'
+  HS_LAST_OUT="$out"
+  return "$rc"
+}
+
+hot_switch_card_edit() {
+  local text="$1" bot="$2" msg="$3" bin out rc
+  bin=$(hot_switch_card_bin) || {
+    say "hot switch: tg-notify.sh not found; start card not edited"
+    return 1
+  }
+  out=$(printf '%s' "$text" \
+    | TG_NOTIFY_MODE=edit TG_NOTIFY_EDIT_BOT="$bot" TG_NOTIFY_EDIT_MSG="$msg" \
+      TG_NOTIFY_CLASS=egress bash "$bin" egress 2>&1)
+  rc=$?
+  printf '%s\n' "$out" | sed 's/^/  /'
+  return "$rc"
+}
+
+HS_START_BOT=""
+HS_START_MSG=""
 
 # R3470: the operator asked to replace the old ♻️ summary card with one compact
 # line. A manual switch is announced by the bridge the moment /proxy next is
 # accepted; a quota switch is announced here, immediately before rotation.
 notify_hot_switch_start() {
   local old_up="$1" reason="$2"
-  hot_switch_notify "🔄 热切换开始 · $(hot_switch_why "$reason") · ${old_up:-?}"
+  HS_START_BOT=""
+  HS_START_MSG=""
+  # Only a successful send yields a durable (Bot, message_id) pair. A failed
+  # send prints warnings that must never be mistaken for an edit target.
+  if hot_switch_card_send "🔄 热切换开始 · $(hot_switch_why "$reason") · ${old_up:-?}"; then
+    HS_START_BOT=$(printf '%s\n' "$HS_LAST_OUT" | sed -nE 's/.*via=([A-Za-z0-9_-]+).*/\1/p' | tail -1)
+    HS_START_MSG=$(printf '%s\n' "$HS_LAST_OUT" | sed -nE 's/.*message_id=([0-9]+).*/\1/p' | tail -1)
+    [ -n "$HS_START_BOT" ] && [ -n "$HS_START_MSG" ] \
+      && say "hot switch: start card target msg=$HS_START_MSG via=$HS_START_BOT"
+  fi
+  # Cosmetic only: a failed or unavailable card must not fail the round.
+  return 0
 }
 
 notify_hot_switch_egress() {
-  local old_up="$1" new_up="$2" reason="$3"
+  local old_up="$1" new_up="$2" reason="$3" rc
   local kind eip direct line text
   kind=$(jq -r '.kind // "direct"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
   eip=$(jq -r '.egress_ip // "?"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null)
@@ -750,8 +797,22 @@ notify_hot_switch_egress() {
   text=$(printf '%s\n%s' \
     "🔄 热切换完成 · $(hot_switch_why "$reason") · ${old_up:-?} → ${new_up:-?}" \
     "$line")
-  hot_switch_notify "$text"
+  if [ -n "$HS_START_BOT" ] && [ -n "$HS_START_MSG" ]; then
+    hot_switch_card_edit "$text" "$HS_START_BOT" "$HS_START_MSG"
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      say "hot switch: start card edited into completion (msg=$HS_START_MSG via=$HS_START_BOT)"
+      return 0
+    fi
+    if [ "$rc" != 2 ]; then
+      say "hot switch: start card edit failed transiently (rc=$rc); no duplicate completion card sent"
+      return 0
+    fi
+    say "hot switch: start card is gone/uneditable; sending a fresh completion card"
+  fi
+  hot_switch_card_send "$text" || true
 }
+# <<< hot switch cards (test: hot-switch-cards.test.sh) <<<
 
 # ── R2884: hot egress switch ─────────────────────────────────────────────
 # Triggered by (a) a verified quota stop from egress-watch.sh / the zero-message
