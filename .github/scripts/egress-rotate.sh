@@ -12,7 +12,7 @@
 # probe: a path-only 200 only proves the tunnel is up, not that the candidate
 # can serve an inference turn.
 #
-# Usage: egress-rotate.sh [--reason quota|manual|transport|http]
+# Usage: egress-rotate.sh [--reason quota|manual|transport|http|provider-auth-403-edge-ip]
 #
 # The candidate list is produced by select-proxy.sh:
 #   <direct|relay|http>\t<target>\t<source>
@@ -37,6 +37,9 @@ case "$REASON" in
   quota)     TTL=1800 ;;
   transport) TTL=1800 ;;  # 30m for dead relays
   manual)    TTL=600 ;;   # operator asked to move; only failed candidates cool down
+  # R3488: same 6h horizon as egress-watch's provider-auth blacklist; the reason
+  # also matches egress_bl_reason_is_exit_scoped via *provider-auth*.
+  provider-auth-403-edge-ip) TTL=21600 ;;
   *)         TTL=3600  ;;
 esac
 

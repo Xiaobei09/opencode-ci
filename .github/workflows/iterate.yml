@@ -171,6 +171,12 @@ jobs:
         # card falls back to a fresh completion card. Offline fake tg-notify.
         run: bash .github/scripts/hot-switch-cards.test.sh
 
+      - name: Self-test hot switch reason
+        # R3488: provider.auth 403 / Cloudflare Edge IP Restricted must arm an
+        # in-run hot switch instead of always waiting for the next CI run; a
+        # bare "403" must still relay. Offline matrix, no network.
+        run: bash .github/scripts/hot-switch-reason.test.sh
+
       - name: Self-test restore freshness guard
         # R2773: the stale-release refusal protects the env-sync branch from
         # being overwritten by a days-old release restore. Offline matrix with a

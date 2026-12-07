@@ -495,7 +495,11 @@ handle_provider_auth_block() {
       fi
       ;;
   esac
-  stop_run "provider auth 403 / Cloudflare Edge IP Restricted on the selected egress (upstream=$CUR_UP); ending this round so the next run selects a fresh egress"
+  # R3488: this is now a hot-switch reason too (run-opencode.sh rotates the
+  # upstream and restarts only OpenCode). The stop text keeps the recognizable
+  # "provider auth 403" shape; relay remains the fallback when the switch is
+  # disabled, has no usable candidate, or exhausts its budget.
+  stop_run "provider auth 403 / Cloudflare Edge IP Restricted on the selected egress (upstream=$CUR_UP); stopping OpenCode so the supervisor can hot-switch the egress (relay fallback if unavailable)"
 }
 
 # current_egress_ip: ask the same proxy the OpenCode process uses. The probe

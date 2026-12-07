@@ -65,6 +65,8 @@ export EGRESS_STATE_DIR="$EGRESS_DIR"
 export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 mkdir -p "$EGRESS_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=hot-switch-reason.sh
+. "$SCRIPT_DIR/hot-switch-reason.sh"
 # R3330：运营者要求默认工作区统一放到 targets 根（不再区分桥自修/多项目）。
 # 新会话、恢复会话、rollover/CI 恢复创建的新会话都跟随宿主的 location。
 # 只把目录作为 opencode 的位置参数传入，**不要 cd**：本脚本大量依赖
@@ -721,6 +723,7 @@ hot_switch_why() {
   case "$1" in
     quota) printf '%s' "配额 429" ;;
     manual) printf '%s' "手动换出口" ;;
+    provider-auth-403-edge-ip) printf '%s' "出口 403 封锁" ;;
     *) printf '%s' "${1:-热切换}" ;;
   esac
 }
@@ -863,21 +866,16 @@ notify_hot_switch_egress() {
 
 # ── R2884: hot egress switch ─────────────────────────────────────────────
 # Triggered by (a) a verified quota stop from egress-watch.sh / the zero-message
-# gateway preflight, or (b) a manual /proxy next request written by the bridge.
-# Rotate the local proxy's upstream, then re-exec this same step. The proxy,
-# workspace and session DB survive; only the OpenCode process restarts. Any
-# failure or budget exhaustion falls through to the existing round-end/relay
-# path, so the mode can only replace restarts, never remove the fallback.
-hot_switch_reason=""
-if [ -f "$EGRESS_DIR/hot-switch.request" ]; then
-  hot_switch_reason="manual"
-elif [ -f "$EGRESS_DIR/stop" ] \
-     && grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$EGRESS_DIR/stop"; then
-  hot_switch_reason="quota"
-elif [ -f "$RUNNER_TEMP/round-end.json" ] \
-     && grep -qiE 'quota|free[- ]limit|FreeUsageLimitError|provider\.free-limit' "$RUNNER_TEMP/round-end.json"; then
-  hot_switch_reason="quota"
-fi
+# gateway preflight, (b) a manual /proxy next request written by the bridge, or
+# (c) R3488 provider.auth 403 / Cloudflare Edge IP Restricted (same switch, no
+# session rollover). Rotate the local proxy's upstream, then re-exec this step.
+# The proxy, workspace and session DB survive; only the OpenCode process
+# restarts. Any failure or budget exhaustion falls through to the existing
+# round-end/relay path, so the mode can only replace restarts, never remove the
+# fallback.
+# R3488: the decision itself is a pure helper (hot-switch-reason.sh) so the
+# 403 case is dynamically tested instead of being a grep buried in this script.
+hot_switch_reason=$(hot_switch_reason_for "$EGRESS_DIR" "$RUNNER_TEMP")
 # R2902（运营者：「选择热重载时仍然会出现重启ci」）：预算只限制**连续没有健康
 # 回合**的热切换。旧实现把整轮 CI 的所有切换都累加：即使每次新出口都正常跑了
 # 很久，第 4 次额度 429 仍会回落 CI 重启。这里必须放在 OpenCode 退出之后、
@@ -936,9 +934,11 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
   fi
   # R3470: manual start is sent by the bridge when /proxy next is accepted; for
   # a quota switch this is the last moment before the egress actually changes.
-  if [ "$hot_switch_reason" = "quota" ]; then
-    notify_hot_switch_start "$OLD_UP" "$hot_switch_reason"
-  fi
+  # R3488: provider-auth 403 has no bridge-side start card (it is not a quota
+  # rollover), so the supervisor sends its own start/complete pair.
+  case "$hot_switch_reason" in
+    quota|provider-auth-403-edge-ip) notify_hot_switch_start "$OLD_UP" "$hot_switch_reason" ;;
+  esac
   ROTATE_SH="$SCRIPT_DIR/egress-rotate.sh"
   [ -f "$ROTATE_SH" ] || ROTATE_SH="$GITHUB_WORKSPACE/.github/scripts/egress-rotate.sh"
   ROTATE_RC=1
