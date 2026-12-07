@@ -160,6 +160,11 @@ jobs:
         # Offline matrix with a fake gh + fake tg-notify (no network).
         run: bash .github/scripts/mark-previous-round.test.sh
 
+      - name: Self-test previous round gap mark
+        # R3476: the successor appends close -> open duration to the marked card.
+        # Offline matrix with a fake gh + fake tg-notify (no network).
+        run: bash .github/scripts/mark-previous-round-gap.test.sh
+
       - name: Self-test restore freshness guard
         # R2773: the stale-release refusal protects the env-sync branch from
         # being overwritten by a days-old release restore. Offline matrix with a
@@ -377,6 +382,21 @@ jobs:
           # auto/off preference.
           CI_QUOTA_TAIL_RECOVER: ${{ vars.CI_QUOTA_TAIL_RECOVER || '1' }}
         run: bash -e "$GITHUB_WORKSPACE/.github/scripts/select-egress-step.sh"
+      - name: Mark previous round gap
+        # R3476（运营者：「增加用时显示（从上一轮opencode关闭到本轮opencode打开）」）：
+        # 上一轮结束卡已在开轮时改为「上一轮结束」，这里在 OpenCode 真正启动前
+        # 把「上一轮关闭 → 本轮打开」的间隔追加到出口行（原地编辑，不再发新卡）。
+        # 只做展示，失败只告警；条件与 Run OpenCode 对齐，保证确实会开引擎。
+        if: always() && github.event.inputs.smoke != 'true' && github.event.inputs.relay == 'true' && steps.lock.outputs.acquired == 'true' && steps.restore_ws.outcome == 'success' && steps.select_egress.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_PUSH_CHAT: ${{ secrets.TG_PUSH_CHAT }}
+        run: |
+          set +e
+          round_open_t0=$(date +%s)
+          ROUND_OPEN_T0="$round_open_t0" \
+            bash "$GITHUB_WORKSPACE/.github/scripts/mark-previous-round-gap.sh"
       - name: Run OpenCode
         id: run_opencode
         # R2580（D2）：环境/工作区还原失败时绝不启动 OpenCode。否则桥的
@@ -1229,7 +1249,8 @@ jobs:
             card_text_b64=$(printf '%s' "$text" | base64 | tr -d '\n')
             last_card=$(jq -cn --arg bot "$sent_bot" --arg msg "$sent_msg" \
               --arg run "${GITHUB_RUN_ID:-}" --arg text "$card_text_b64" \
-              '{bot:$bot,msg:$msg,run:$run,text:$text}')
+              --arg closed "${POST_OPENCODE_T0:-}" \
+              '{bot:$bot,msg:$msg,run:$run,text:$text,closed:($closed | tonumber? // 0)}')
             gh variable set CI_LAST_ROUND_CARD --body "$last_card" --repo "$repo" >/dev/null 2>&1 \
               || echo "::warning::could not persist CI_LAST_ROUND_CARD for the relayed successor"
           fi

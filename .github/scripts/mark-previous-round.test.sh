@@ -69,7 +69,7 @@ make_card() {
   local body="$1" b64
   b64=$(printf '%s' "$body" | base64 | tr -d '\n')
   jq -cn --arg bot bot6 --arg msg 4242 --arg run 111 --arg text "$b64" \
-    '{bot:$bot,msg:$msg,run:$run,text:$text}' > "$TD/card.json"
+    '{bot:$bot,msg:$msg,run:$run,text:$text,closed:1000}' > "$TD/card.json"
 }
 orig_body=$'🔄 CI 本轮结束 · 接力中\n原因：opencode 正常结束\nrun 111\n🌐 direct · 出口 1.2.3.4'
 make_card "$orig_body"
@@ -103,6 +103,8 @@ ck "R2861: 写回标记文本与 relayed_by" \
   "$(jq -e '.relayed_by == "222"' "$TD/CI_LAST_ROUND_CARD.out" >/dev/null \
      && [ "$(jq -r '.text' "$TD/CI_LAST_ROUND_CARD.out" | base64 -d | head -1)" = '🌐 direct · 出口 1.2.3.4' ] \
      && echo yes)"
+ck "R3476: 改写保留上一轮关闭时刻（供用时显示）" \
+  "$(jq -e '.closed == 1000' "$TD/CI_LAST_ROUND_CARD.out" >/dev/null && echo yes)"
 
 # Idempotent: the successor fails before sending its own card, so the next
 # relay sees the already-marked card and must not prepend a second relay line.

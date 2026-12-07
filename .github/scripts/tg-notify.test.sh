@@ -387,6 +387,19 @@ ck "R2861: 离线用例覆盖改写/幂等/删除/缺卡" \
      && grep -q '已标记的卡不再重复编辑' "$HERE/mark-previous-round.test.sh" \
      && grep -q '原卡不可编辑' "$HERE/mark-previous-round.test.sh" \
      && grep -q '没有上一轮卡' "$HERE/mark-previous-round.test.sh" && echo yes)"
+gap="$HERE/mark-previous-round-gap.sh"
+ck "R3476: 开引擎前追加上一轮关闭到本轮打开的用时" \
+  "$(grep -q 'name: Mark previous round gap' "$wf" \
+     && grep -q 'mark-previous-round-gap.sh' "$wf" \
+     && grep -q 'ROUND_OPEN_T0=' "$wf" && echo yes)"
+ck "R3476: 轮末持久化上一轮 OpenCode 关闭时刻" \
+  "$(grep -q 'arg closed' "$wf" \
+     && grep -qF 'closed:($closed | tonumber? // 0)' "$wf" && echo yes)"
+ck "R3476: 用时格式/幂等/缺字段均有离线用例" \
+  "$([ -x "$gap" ] && [ -x "$HERE/mark-previous-round-gap.test.sh" ] \
+     && grep -q '1m33s' "$HERE/mark-previous-round-gap.test.sh" \
+     && grep -q '已标记 gap 的卡不再重复编辑' "$HERE/mark-previous-round-gap.test.sh" \
+     && grep -q '旧卡没有关闭时刻时静默跳过' "$HERE/mark-previous-round-gap.test.sh" && echo yes)"
 
 echo "tg-notify: $([ "$fail" = 0 ] && echo PASS || echo FAIL) ($checks checks)"
 exit "$fail"
