@@ -20,6 +20,25 @@
 # 输出落 $STEP_GAP_OUT（默认 $RUNNER_TEMP/step-gap），索引行由
 # run-opencode.sh 的收尾 section 打印。
 #
+# R3521 复算（把「根因」钉到唯一代码路径）：
+#   * 空档不在生成里：每条 assistant 行 created→firstToken 恒为 ~2.2s，
+#     output/reasoning 都只有几十~几千 token，所以 400s 全花在「下一步开始之前」。
+#   * 簇按宿主版本分界：302s 簇（n=39）止于 12-04（2.4.3/2.4.4），402s 簇（n=65）
+#     始于 12-05（2.4.5，session_v2.version 的上线日）；602s=2×300+2 说明是可叠加的
+#     多次固定等待。形状 = 「固定等待 T + ~2s 重试」，T 由 300s 变 400s。
+#   * 空档内 session_message / session_inbox / job 全无新行，time_compacting 为空，
+#     输入 token 无断崖 → 不是压缩、入队或后台任务。
+#   * egress 代理按 (target,upstream) 配对（3129 对，0 未配对）：空档期最长 provider
+#     隧道只有 215–231s，没有一条活到 300/400s；某 402s 空档中途 ~175s 完全没有
+#     provider socket。→ 不是「开着 socket 等上游首字节」。
+#   * 空档结束时刻跨会话错开（01:34:02/01:36:55/01:37:31…），没有全局解锁事件。
+#   * 代码里唯一能睡几百秒的路径是 SessionRunnerRetry.wait（Effect.sleep），延时只
+#     可能来自 ModelRetry.retryAfter（仅 RateLimit/ProviderInternal，上限 15min）。
+#     失败尝试没有 stream event 就不建 assistant 行，RetryScheduled 也无处落库，
+#     所以 DB 里 241 条 retry 记录最大只有 21.7s 却有 400s 空档。
+#   因此本脚本额外切出「空档开始 ±窗口」的代理行与 tcpinfo 累计字节：空档开始时
+#   有短请求随后静默，即可确认是上游 429/5xx 的 retry-after 等待。
+#
 # 只用 python3（runner 自带），不依赖 sqlite3 CLI。
 set -uo pipefail
 
@@ -189,6 +208,19 @@ PY
     else
       echo 'ss unavailable'
     fi
+    printf '\n[sockets tcpinfo]\n'
+    if command -v ss >/dev/null 2>&1; then
+      local pids_i
+      pids_i=$(host_pids | paste -sd, -)
+      if [ -n "$pids_i" ]; then
+        # bytes_acked/bytes_received 是累计值：两次采样对比即可判断空档里到底有没有字节在动。
+        ss -tnpi 2>/dev/null | grep -E "pid=(${pids_i//,/\|})," | head -16 | cut -c1-300 || echo 'no sockets from host pids'
+      else
+        echo 'no host pids'
+      fi
+    else
+      echo 'ss unavailable'
+    fi
     printf '\n[host children]\n'
     for pid in $(host_pids); do
       ps -o pid,ppid,stat,etime,wchan:28,args --ppid "$pid" 2>/dev/null | head -12
@@ -211,8 +243,28 @@ PY
     else
       echo 'no run log'
     fi
-    printf '\n[egress proxy log tail]\n'
+    # R3521: tail -25 只覆盖「最近」，而空档是 400s 级别，抓到的往往是空档中段。
+    # 关键的问题是「空档开始时到底发没发请求」，所以按时间戳切出空档开始的那个窗口：
+    # 有行 → 空档开始时确实发过请求（随后静默 = 上游 retry-after/停流）；没有行 → 本地等待。
+    printf '\n[proxy window around gap start]\n'
     _px="${STEP_GAP_PROXY_LOG:-${EGRESS_STATE_DIR:-}/proxy.log}"
+    local _gs _lo _hi _hits
+    _gs=$((epoch - ${idle%%.*}))
+    _lo=$(date -u -d "@$((_gs - 10))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+    _hi=$(date -u -d "@$((_gs + 40))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || true)
+    if [ -s "$_px" ] && [ -n "$_lo" ] && [ -n "$_hi" ]; then
+      _hits=$(awk -v lo="$_lo" -v hi="$_hi" 'NF > 1 { ts = $2; sub(/Z$/, "", ts); if (ts >= lo && ts <= hi) print }' "$_px" 2>/dev/null | head -40)
+      if [ -n "$_hits" ]; then
+        printf 'gap_start=%s window=%s..%s\n' "$(date -u -d "@$_gs" +%Y-%m-%dT%H:%M:%SZ)" "$_lo" "$_hi"
+        printf '%s\n' "$_hits" | cut -c1-300
+      else
+        printf 'gap_start=%s window=%s..%s: no proxy traffic near gap start\n' \
+          "$(date -u -d "@$_gs" +%Y-%m-%dT%H:%M:%SZ)" "$_lo" "$_hi"
+      fi
+    else
+      echo 'no proxy log'
+    fi
+    printf '\n[egress proxy log tail]\n'
     if [ -s "$_px" ]; then
       tail -25 "$_px" 2>/dev/null | cut -c1-300
     else

@@ -99,6 +99,30 @@ ck "采集文件带 egress 代理日志（判断空档开始是否发过请求�
   "$( [ -n "$CAP3" ] && grep -q 'target=opencode.ai' "$CAP3" && echo yes || echo no )"
 ck "采集文件带 finish/tokens 时序（不是消息正文）" \
   "$( [ -n "$CAP" ] && grep -q 'finish=tool-calls' "$CAP" && grep -q 'tokens_out=20' "$CAP" && echo yes || echo no )"
+# R3521：空档开始时到底发没发请求 —— 只看 tail 会漏掉（空档 400s，tail 只剩中段），
+# 必须按 gap_start 切窗口。窗口内保留，窗口外不得混入。
+printf 'connect 2026-12-08T03:16:45Z target=opencode.ai:443 upstream=relay:x:443\nclose 2026-12-08T03:16:46Z target=opencode.ai:443 upstream=relay:x:443 sent=2080 recv=317\nconnect 2026-12-08T03:25:45Z target=opencode.ai:443 upstream=relay:x:443\n' > "$TD/proxy-win.log"
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out4" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_PROXY_LOG="$TD/proxy-win.log" \
+  bash "$PROBE" > /dev/null 2>&1
+CAP4=$(ls "$TD"/out4/gap-ses_gap-* 2>/dev/null | head -1)
+ck "采集切出空档开始窗口的代理行（证明开始时发过请求）" \
+  "$( [ -n "$CAP4" ] && grep -q '\[proxy window around gap start\]' "$CAP4" && grep -q 'recv=317' "$CAP4" && echo yes || echo no )"
+ck "窗口外（空档后段）的代理行不混入窗口节" \
+  "$( [ -n "$CAP4" ] && awk '/\[proxy window around gap start\]/{f=1} /\[egress proxy log tail\]/{f=0} f' "$CAP4" | grep -q '03:25:45' && echo no || echo yes )"
+ck "采集带 tcpinfo 累计字节节（两次采样可判有无字节流动）" \
+  "$( [ -n "$CAP4" ] && grep -q '\[sockets tcpinfo\]' "$CAP4" && echo yes || echo no )"
+# 空档开始窗口内完全没有代理流量时，要明确写出来（= 本地等待，不是上游）
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out5" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_PROXY_LOG="$TD/proxy-win.log" \
+  bash "$PROBE" > /dev/null 2>&1
+sed -i 's/03:16:4/03:11:4/g' "$TD/proxy-win.log"
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out6" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_PROXY_LOG="$TD/proxy-win.log" \
+  bash "$PROBE" > /dev/null 2>&1
+CAP6=$(ls "$TD"/out6/gap-ses_gap-* 2>/dev/null | head -1)
+ck "窗口内无流量时明确标记 no proxy traffic（= 本地等待）" \
+  "$( [ -n "$CAP6" ] && grep -q 'no proxy traffic near gap start' "$CAP6" && echo yes || echo no )"
 LEAK=$(cat "$OUT"/gap-* 2>/dev/null | grep -c 'SECRET_BODY' || true)
 ck "采集文件不写消息正文（public 日志）" "$( [ "${LEAK:-0}" = 0 ] && echo yes || echo no )"
 
