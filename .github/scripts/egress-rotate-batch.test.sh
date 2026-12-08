@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# R3558（运营者：「做并发 3 个；如果不止一个可用，剩余的就放到下一轮优先列表，
+# 下一轮优先检查这个」）：热切换按批并发预检，批内第一个可用者胜出，其余可用
+# 候选进入下一轮优先表。这里用 mock 预检做端到端验证（不联网、不花额度）：
+#   · 3 个候选并行探测（wall time 明显小于串行）；
+#   · 胜出者 = 优先级顺序里的第一个 200；
+#   · 同批其余 200 写入下一轮优先表，胜出者不在表里；
+#   · 下一轮优先表在前的候选先被检查并胜出。
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+fail=0
+ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
+
+TD=$(mktemp -d)
+trap 'rm -rf "$TD"' EXIT
+mkdir -p "$TD/scripts" "$TD/home"
+
+# 真实 lib + rotate；mock 预检与探测服务。
+cp "$HERE/egress-lib.sh" "$TD/scripts/egress-lib.sh"
+cp "$HERE/egress-rotate.sh" "$TD/scripts/egress-rotate.sh"
+# trace 不走网络：固定返回一个稳定出口。
+cat >> "$TD/scripts/egress-lib.sh" <<'EOS'
+
+# R3558 test stubs
+egress_trace_stable() { printf '%s\n' "${MOCK_STABLE_IP:-203.0.113.9}"; return 0; }
+egress_trace_direct() { printf '%s\n' "198.51.100.7"; }
+EOS
+
+cat > "$TD/scripts/egress-probe-server.sh" <<'EOS'
+#!/usr/bin/env bash
+case "${1:-start}" in
+  start) mkdir -p "$EGRESS_PROBE_DIR"; printf '%s\n' "$$" > "$EGRESS_PROBE_DIR/server.pid"; echo "[mock] ready $EGRESS_PROBE_DIR"; exit 0 ;;
+  ready) exit 0 ;;
+  stop) exit 0 ;;
+esac
+EOS
+
+cat > "$TD/scripts/egress-preflight-zengate.sh" <<'EOS'
+#!/usr/bin/env bash
+kind="$1"; target="$2"
+printf 'START\t%s\t%s\tslot=%s\n' "$(date +%s%N)" "$target" "${EGRESS_PROBE_DIR##*/}" >> "${MOCK_LOG:-/dev/null}"
+sleep "${MOCK_SLEEP:-0}"
+line=$(awk -F'\t' -v t="$target" '$1==t{print; exit}' "${MOCK_RESULTS:-/dev/null}")
+code=$(printf '%s' "$line" | cut -f2); why=$(printf '%s' "$line" | cut -f3); eg=$(printf '%s' "$line" | cut -f4)
+if [ -n "${EGRESS_PREFLIGHT_META:-}" ]; then
+  {
+    printf 'mode=zengate\n'
+    printf 'code=%s\n' "${code:-000}"
+    printf 'egress=%s\n' "${eg}"
+  } > "$EGRESS_PREFLIGHT_META"
+fi
+printf '%s\t%s\n' "${code:-000}" "${why:-transport}"
+EOS
+
+STATE="$TD/state.json"
+CAT="$TD/egress/candidates.tsv"
+mkdir -p "$TD/egress"
+printf 'relay\t10.0.0.9:443\tprev\n' > "$CAT.tmp"
+# 上一代出口（不在候选里），3 个新候选。
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$STATE"
+printf 'relay\t10.0.0.1:443\tproxy-list\nrelay\t10.0.0.2:443\tproxy-list\nrelay\t10.0.0.3:443\tproxy-list\n' > "$CAT"
+
+printf '10.0.0.1:443\t200\tok\t203.0.113.11\n10.0.0.2:443\t200\tok\t203.0.113.12\n10.0.0.3:443\t200\tok\t203.0.113.13\n' > "$TD/results1"
+
+run_rotate() {
+  HOME="$TD/home" \
+  EGRESS_STATE_DIR="$TD/egress" \
+  EGRESS_STATE_FILE="$STATE" \
+  EGRESS_CANDIDATES_FILE="$CAT" \
+  EGRESS_BLACKLIST="$TD/home/egress-blacklist.json" \
+  EGRESS_PROBE_MODEL=mock \
+  EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+  EGRESS_ROTATE_PARALLEL="${1:-3}" \
+  MOCK_RESULTS="${2:-$TD/results1}" \
+  MOCK_SLEEP="${3:-1.0}" \
+  MOCK_LOG="$TD/probe.log" \
+  bash "$TD/scripts/egress-rotate.sh" --reason manual
+}
+
+t0=$(date +%s%N)
+run_rotate 3 "$TD/results1" 1.0 > "$TD/out1.log" 2>&1
+rc1=$?
+t1=$(date +%s%N)
+ms=$(( (t1 - t0) / 1000000 ))
+
+ck "R3558: 轮换成功（rc=0）" "$([ "$rc1" -eq 0 ] && echo 0 || echo 1)"
+# 串行 3×1.0s≈3000ms；并发应显著更短（留足 CI 抖动）。
+[ "$ms" -lt 2500 ]
+ck "R3558: 3 个候选并发探测（${ms}ms < 2500ms）" $?
+[ "$(jq -r '.upstream' "$STATE")" = "relay:10.0.0.1:443" ]
+ck "R3558: 胜出者为候选顺序里的第一个 200" $?
+PRIO="$TD/egress/rotate-priority.txt"
+grep -Fxq 'relay:10.0.0.2:443' "$PRIO" && grep -Fxq 'relay:10.0.0.3:443' "$PRIO"
+ck "R3558: 同批其余可用候选写入下一轮优先表" $?
+if grep -Fxq 'relay:10.0.0.1:443' "$PRIO"; then
+  ck "R3558: 胜出者不在优先表" 1
+else
+  ck "R3558: 胜出者不在优先表" 0
+fi
+[ "$(grep -c '^START' "$TD/probe.log")" -ge 3 ]
+ck "R3558: 三个候选都真的探测过" $?
+
+# 第二轮：候选顺序把 a 打头，但优先表 b,c 在前；a 又是当前出口被跳过，
+# 所以应先在 b 上命中，而不是按 candidates.tsv 的物理顺序。
+printf 'relay\t10.0.0.1:443\tproxy-list\nrelay\t10.0.0.2:443\tproxy-list\nrelay\t10.0.0.3:443\tproxy-list\n' > "$CAT"
+printf '10.0.0.1:443\t200\tok\t203.0.113.11\n10.0.0.2:443\t200\tok\t203.0.113.12\n10.0.0.3:443\t200\tok\t203.0.113.13\n' > "$TD/results2"
+run_rotate 3 "$TD/results2" 0.1 > "$TD/out2.log" 2>&1
+rc2=$?
+[ "$rc2" -eq 0 ] && [ "$(jq -r '.upstream' "$STATE")" = "relay:10.0.0.2:443" ]
+ck "R3558: 下一轮优先表在前的候选先被检查并胜出" $?
+
+echo
+if [ "$fail" -eq 0 ]; then echo "egress-rotate-batch: PASS"; else echo "egress-rotate-batch: FAIL ($fail)"; fi
+exit "$fail"

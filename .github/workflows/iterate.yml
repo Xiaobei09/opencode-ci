@@ -202,6 +202,12 @@ jobs:
         # can change. Offline fixture; no network, no provider message.
         run: bash .github/scripts/egress-source.test.sh
 
+      - name: Self-test hot-switch batch rotation
+        # R3558: hot switching probes candidates in parallel (default 3) and
+        # queues the other usable ones for the next rotation. Offline: mock
+        # preflight, mock probe server; no network, no provider message.
+        run: bash .github/scripts/egress-rotate-batch.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

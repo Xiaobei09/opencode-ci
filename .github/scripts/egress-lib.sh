@@ -537,6 +537,105 @@ unstable_block_add() {
   printf '%s\n' "$1" >> "$UNSTABLE_BLOCKED_FILE"
 }
 
+# ---- hot-switch batch probing + next-rotation priority (R3558) -----------
+# 运营者：「做并发 3 个；如果不止一个可用，剩余的就放到下一轮优先列表，下一轮
+# 优先检查这个」。热切换用 zengate 真实 200，而 zengate 探测代理只有一个
+# upstream/epoch，并发会串号——所以并发靠 3 个独立 slot（各自 PROBE_DIR+端口）。
+# 一批里第一个可用候选被选中，其余可用候选写进下一轮优先表；下一轮先检查它们。
+EGRESS_ROTATE_PARALLEL="${EGRESS_ROTATE_PARALLEL:-3}"
+case "$EGRESS_ROTATE_PARALLEL" in ''|*[!0-9]*) EGRESS_ROTATE_PARALLEL=3 ;; esac
+[ "$EGRESS_ROTATE_PARALLEL" -ge 1 ] 2>/dev/null || EGRESS_ROTATE_PARALLEL=1
+[ "$EGRESS_ROTATE_PARALLEL" -le 8 ] 2>/dev/null || EGRESS_ROTATE_PARALLEL=8
+
+ROTATE_PRIORITY_FILE="${ROTATE_PRIORITY_FILE:-$EGRESS_STATE_DIR/rotate-priority.txt}"
+EGRESS_ROTATE_PRIORITY_MAX="${EGRESS_ROTATE_PRIORITY_MAX:-20}"
+case "$EGRESS_ROTATE_PRIORITY_MAX" in ''|*[!0-9]*) EGRESS_ROTATE_PRIORITY_MAX=20 ;; esac
+
+egress_priority_init() {
+  mkdir -p "$EGRESS_STATE_DIR" 2>/dev/null || true
+  [ -f "$ROTATE_PRIORITY_FILE" ] || : > "$ROTATE_PRIORITY_FILE" 2>/dev/null || true
+}
+
+# egress_prioritize_candidates <candidates-file> <priority-file> <direct-ip>
+# 输出重排后的候选行：优先表里仍存在的候选（按优先表顺序、去重）在前，其余保持
+# 原顺序。优先表一行一个 key（`relay:host:port` / `http:...` / `direct:<ip>`）。
+egress_prioritize_candidates() {
+  local cand="$1" prio="$2" direct_ip="${3:-unknown}"
+  [ -f "$cand" ] || return 0
+  local -A line_of=()
+  local -a order=()
+  local kind target source key
+  while IFS=$'\t' read -r kind target source; do
+    [ -n "${kind:-}" ] || continue
+    case "$kind" in
+      direct) key="direct:$direct_ip" ;;
+      relay)  key="relay:$target" ;;
+      http)   key="http:$target" ;;
+      *) continue ;;
+    esac
+    [ -n "${line_of[$key]:-}" ] && continue
+    line_of[$key]=$(printf '%s\t%s\t%s' "$kind" "$target" "$source")
+    order+=("$key")
+  done < "$cand"
+  local -A emitted=()
+  if [ -f "$prio" ]; then
+    while IFS= read -r key; do
+      [ -n "$key" ] || continue
+      [ -n "${emitted[$key]:-}" ] && continue
+      [ -n "${line_of[$key]:-}" ] || continue
+      printf '%s\n' "${line_of[$key]}"
+      emitted[$key]=1
+    done < "$prio"
+  fi
+  for key in "${order[@]}"; do
+    [ -n "${emitted[$key]:-}" ] && continue
+    printf '%s\n' "${line_of[$key]}"
+    emitted[$key]=1
+  done
+}
+
+# egress_priority_write <priority-file> <key...>
+# 新一批可用候选在前，旧优先表去重补后，最多 EGRESS_ROTATE_PRIORITY_MAX 条。
+# 原子写；写失败返回 1（只丢「下一轮优先」能力，不影响本次选择）。
+egress_priority_write() {
+  local out="$1"; shift
+  local tmp cap
+  mkdir -p "$(dirname "$out")" 2>/dev/null || true
+  tmp=$(mktemp "${out}.XXXXXX") || return 1
+  local -A seen=()
+  local k n=0
+  {
+    for k in "$@"; do
+      [ -n "$k" ] || continue
+      [ -n "${seen[$k]:-}" ] && continue
+      seen[$k]=1; printf '%s\n' "$k"; n=$((n + 1))
+      [ "$n" -ge "$EGRESS_ROTATE_PRIORITY_MAX" ] && break
+    done
+    if [ "$n" -lt "$EGRESS_ROTATE_PRIORITY_MAX" ] && [ -f "$out" ]; then
+      while IFS= read -r k; do
+        [ -n "$k" ] || continue
+        [ -n "${seen[$k]:-}" ] && continue
+        seen[$k]=1; printf '%s\n' "$k"; n=$((n + 1))
+        [ "$n" -ge "$EGRESS_ROTATE_PRIORITY_MAX" ] && break
+      done < "$out"
+    fi
+  } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  cap=$(head -n "$EGRESS_ROTATE_PRIORITY_MAX" "$tmp" 2>/dev/null || true)
+  printf '%s\n' "$cap" > "$tmp" 2>/dev/null || true
+  mv "$tmp" "$out" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  chmod 600 "$out" 2>/dev/null || true
+}
+
+# egress_priority_drop <priority-file> <key>
+egress_priority_drop() {
+  local out="$1" key="$2" tmp
+  [ -f "$out" ] || return 0
+  grep -Fxq "$key" "$out" 2>/dev/null || return 0
+  tmp=$(mktemp "${out}.XXXXXX") || return 0
+  grep -vxF "$key" "$out" > "$tmp" 2>/dev/null || true
+  mv "$tmp" "$out" 2>/dev/null || rm -f "$tmp"
+}
+
 # ---- successful-egress usage history -------------------------------------
 # The failure blacklist is not enough to guarantee a fresh quota bucket: a
 # relay can pass a tiny preflight, then the real (large-context) session sends

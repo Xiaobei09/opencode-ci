@@ -39,10 +39,19 @@ grep -qF "EGRESS_RELAY_SAMPLE_MODE: \${{ vars.EGRESS_RELAY_SAMPLE_MODE || 'full-
 ck "R3163: workflow 默认全池均匀抽样，可被仓库变量覆盖" $?
 grep -qF "EGRESS_RELAY_SAMPLE_SIZE: \${{ vars.EGRESS_RELAY_SAMPLE_SIZE || '220' }}" "$WF"
 ck "R3163: workflow 抽样数量默认 220，可被仓库变量覆盖" $?
-grep -qF 'done < "$EGRESS_CANDIDATES_FILE"' "$ROT"
+grep -qF 'done < <(egress_prioritize_candidates "$EGRESS_CANDIDATES_FILE"' "$ROT"
 ck "egress-rotate: 热切换消费同一份 candidates.tsv" $?
 grep -qF 'egress-source.test.sh' "$WF"
 ck "workflow: 本门禁已接入 self-test" $?
+grep -qF 'egress-rotate-batch.test.sh' "$WF"
+ck "R3558: 并发轮换自测已接入 self-test" $?
+grep -qF 'EGRESS_ROTATE_PARALLEL="${EGRESS_ROTATE_PARALLEL:-3}"' "$LIB"
+ck "R3558: 热切换并发默认 3 且可覆盖" $?
+grep -qF 'egress_priority_write "$ROTATE_PRIORITY_FILE" "${usable_keys[@]}"' "$ROT"
+ck "R3558: 同批其余可用候选写入下一轮优先表" $?
+ac=$(grep -c 'egress_priority_drop "$ROTATE_PRIORITY_FILE" "$key"' "$ROT" || true)
+[ "$ac" -ge 1 ]
+ck "R3558: 胜出者从下一轮优先表移除" $?
 
 # R2949: the state file must record the engine that actually ran, not the
 # requested mode. zengate start failures set PROBE_ENGINE=curl before selection;
