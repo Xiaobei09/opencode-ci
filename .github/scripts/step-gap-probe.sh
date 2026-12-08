@@ -4,7 +4,12 @@
 #
 # 背景：会话在「上一步已结束」和「下一步的 assistant 行出现」之间会出现
 # 401.5–402.4s 的空档，空档里**没有 socket、也没有任何 assistant 行**，INFO
-# 日志完全看不见，所以只能在空档发生时抓现场。本脚本周期性读只读 DB：
+# 日志完全看不见，所以只能在空档发生时抓现场。历史 DB 复算（73 例无用户消息、
+# 上一步 finish=tool-calls 且工具已全部 completed）显示空档中位数 401.8s、
+# 57/73 落在 401.5–402.5s：这是「上游 retry-after≈400s + 本地 ~2s」的形状，
+# 与 `runner/retry.ts` 的 freshAssistant 重试路径吻合（失败尝试不建 assistant
+# 行，等待结束后才建新行）。探针采集代理日志/线程 wchan/宿主日志，就是为了
+# 把「有没有发过请求、在等定时器还是锁」钉死。本脚本周期性读只读 DB：
 #
 #   * 最后一条消息是 assistant 且 `finish=tool-calls`（本应继续下一步），
 #     但 `time.completed` 已经过去 N 秒 → 采集（reason=step-gap）；
@@ -205,6 +210,19 @@ PY
       tail -20 "$RUN_LOG" 2>/dev/null | cut -c1-300
     else
       echo 'no run log'
+    fi
+    printf '\n[egress proxy log tail]\n'
+    _px="${STEP_GAP_PROXY_LOG:-${EGRESS_STATE_DIR:-}/proxy.log}"
+    if [ -s "$_px" ]; then
+      tail -25 "$_px" 2>/dev/null | cut -c1-300
+    else
+      echo 'no proxy log'
+    fi
+    printf '\n[host log tail (global)]\n'
+    if [ -s "$HOST_LOG" ]; then
+      tail -25 "$HOST_LOG" 2>/dev/null | cut -c1-400
+    else
+      echo 'no host log'
     fi
     printf '\n[kv keys]\n'
     STEP_GAP_DB="$DB" python3 - <<'PY'

@@ -90,6 +90,13 @@ ck "被新消息接走的会话不采集" "$(grep -q 'ses_recovered' "$OUT/index
 CAP=$(ls "$OUT"/gap-ses_gap-* 2>/dev/null | head -1)
 ck "采集文件包含进程/线程/连接/DB 证据" \
   "$( [ -n "$CAP" ] && grep -q '\[threads' "$CAP" && grep -q '\[sockets\]' "$CAP" && grep -q '\[db last messages\]' "$CAP" && echo yes || echo no )"
+# 代理日志是「空档开始时有失败请求/无请求」的唯一历史证据
+printf 'epoch 1 target=opencode.ai status=200\n' > "$TD/proxy.log"
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out3" STEP_GAP_NOW=$((NOW + 500)) STEP_GAP_ONCE=1 \
+  STEP_GAP_PROXY_LOG="$TD/proxy.log" bash "$PROBE" > /dev/null 2>&1
+CAP3=$(ls "$TD"/out3/gap-ses_gap-* 2>/dev/null | head -1)
+ck "采集文件带 egress 代理日志（判断空档开始是否发过请求）" \
+  "$( [ -n "$CAP3" ] && grep -q 'target=opencode.ai' "$CAP3" && echo yes || echo no )"
 ck "采集文件带 finish/tokens 时序（不是消息正文）" \
   "$( [ -n "$CAP" ] && grep -q 'finish=tool-calls' "$CAP" && grep -q 'tokens_out=20' "$CAP" && echo yes || echo no )"
 LEAK=$(cat "$OUT"/gap-* 2>/dev/null | grep -c 'SECRET_BODY' || true)
