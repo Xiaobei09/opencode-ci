@@ -84,6 +84,9 @@ fi
 PROXY_PID=""
 WATCH_PID=""
 HOT_RELOAD_PID=""
+STEP_GAP_PID=""
+STEP_GAP_DIR="$RUNNER_TEMP/step-gap"
+STEP_GAP_PIDFILE="$EGRESS_DIR/step-gap.pid"
 # R2884: the repo->live hot-reload watcher is independent of the OpenCode
 # process; adopt it across a hot restart instead of starting a second one.
 if [ -n "${EGRESS_HOT_RELOAD_PID:-}" ] && kill -0 "$EGRESS_HOT_RELOAD_PID" 2>/dev/null; then
@@ -96,6 +99,12 @@ cleanup_egress() {
   if [ -n "${HOT_RELOAD_PID:-}" ]; then
     kill "$HOT_RELOAD_PID" 2>/dev/null
     wait "$HOT_RELOAD_PID" 2>/dev/null
+  fi
+  # R3520: the gap sampler only observes the host; stop it with the round.
+  if [ -n "${STEP_GAP_PID:-}" ]; then
+    kill "$STEP_GAP_PID" 2>/dev/null
+    wait "$STEP_GAP_PID" 2>/dev/null
+    rm -f "$STEP_GAP_PIDFILE" 2>/dev/null
   fi
   if [ -n "$WATCH_PID" ]; then
     # R3324: the watcher's watchdog subshells (no-progress/no-output/path
@@ -156,6 +165,36 @@ start_proxy() {
     sleep 0.25
   done
   return 1
+}
+# R3520（运营者：「以后宿主总是开 debug，进一步抓出根本原因」）：步间空档的
+# 活体探针。空档里没有 socket、没有 assistant 行，INFO 日志什么都看不见，所以
+# 探针在空档发生时抓现场（线程 wchan / 连接 / DB 时序）。它只读 DB，不碰宿主。
+# 热切换 exec 会保留同一个 bash pid，探针跨热切换存活；新实例按 pidfile 认领，
+# 避免起第二个采集器。
+start_step_gap_probe() {
+  if [ "${STEP_GAP_PROBE:-1}" = "0" ]; then
+    echo "step gap probe disabled (STEP_GAP_PROBE=0)"
+    return 0
+  fi
+  mkdir -p "$STEP_GAP_DIR" 2>/dev/null
+  if [ -s "$STEP_GAP_PIDFILE" ]; then
+    _sg=$(tr -cd '0-9' < "$STEP_GAP_PIDFILE" 2>/dev/null | head -c 9)
+    if [ -n "$_sg" ] && kill -0 "$_sg" 2>/dev/null \
+       && grep -qa 'step-gap-probe' "/proc/$_sg/cmdline" 2>/dev/null; then
+      STEP_GAP_PID="$_sg"
+      echo "step gap probe adopted: pid=$STEP_GAP_PID out=$STEP_GAP_DIR"
+      return 0
+    fi
+  fi
+  STEP_GAP_DB="${STEP_GAP_DB:-$HOME/.local/share/opencode/opencode.db}" \
+  STEP_GAP_OUT="$STEP_GAP_DIR" \
+  STEP_GAP_RUN_LOG="$RUN_LOG" \
+  STEP_GAP_THRESHOLD="${STEP_GAP_THRESHOLD:-90}" \
+  STEP_GAP_NO_START_THRESHOLD="${STEP_GAP_NO_START_THRESHOLD:-180}" \
+    bash "$SCRIPT_DIR/step-gap-probe.sh" >> "$STEP_GAP_DIR/probe.log" 2>&1 &
+  STEP_GAP_PID=$!
+  printf '%s\n' "$STEP_GAP_PID" > "$STEP_GAP_PIDFILE" 2>/dev/null
+  echo "step gap probe started: pid=$STEP_GAP_PID out=$STEP_GAP_DIR threshold=${STEP_GAP_THRESHOLD:-90}s"
 }
 # R2884: on a hot restart the proxy (and its hot-swappable upstream) must
 # survive. Adopt the pid passed by the previous instance instead of starting a
@@ -691,6 +730,14 @@ else
   # （只认 1/true/yes/on），这里只在宿主启动时显式打开，热重载不会重读进程
   # 环境 → 下一轮启动生效，不中断当前会话。回退：显式设 TG_FILE_TOOL_ENABLED=0。
   export TG_FILE_TOOL_ENABLED="${TG_FILE_TOOL_ENABLED:-1}"
+  # R3520（运营者：「以后宿主总是开 debug」）：debug 是默认级别，不再只在人工
+  # 复现时临时打开。宿主自己的日志文件在 50MB 处就地裁剪（logging.ts），
+  # --print-logs 只进 RUN_LOG，公开 CI 日志只打印过滤后的诊断行。
+  # 回退：显式设 OPENCODE_LOG_LEVEL=info。
+  OPENCODE_LOG_LEVEL="${OPENCODE_LOG_LEVEL:-debug}"
+  export OPENCODE_LOG_LEVEL
+  say "log level: $OPENCODE_LOG_LEVEL (override with OPENCODE_LOG_LEVEL)"
+  start_step_gap_probe
   export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
   # R2940：无论是否显式 BUDGET，都只跑绝对截止时间内剩下的秒数。热切换 exec
   # 后不会重置；剩余时间用尽时按预算到期的正常轮次收尾，不硬杀 job。
@@ -701,7 +748,7 @@ else
   else
     say "opencode attempt: remaining=${RUN_REMAIN}s (deadline=$RUN_OPENCODE_DEADLINE)"
     TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
-      opencode "${ARGS[@]}" "$WORK_DIR" --print-logs </dev/null >>"$RUN_LOG" 2>&1
+      opencode "${ARGS[@]}" "$WORK_DIR" --print-logs --log-level "$OPENCODE_LOG_LEVEL" </dev/null >>"$RUN_LOG" 2>&1
     RC=$?
   fi
 fi
@@ -1081,6 +1128,21 @@ if [ "${HOT_200_BASE:-0}" -gt 0 ] 2>/dev/null; then
 fi
 section "opencode result"
 echo "exit=$RC lines=$(wc -l < "$RUN_LOG" 2>/dev/null || echo 0)"
+# R3520（运营者：「进一步抓出根本原因」）：401.5–402.4s 的步间空档只有现场证据
+# 能区分「等定时器 / 等锁 / 等工具」。探针命中时把索引和第一份采集打出来。
+section "step gap probes"
+if [ -s "$STEP_GAP_DIR/index.log" ]; then
+  echo "captures=$(grep -c . "$STEP_GAP_DIR/index.log" 2>/dev/null || echo 0) log_level=${OPENCODE_LOG_LEVEL:-?}"
+  echo "index (last 12):"
+  tail -12 "$STEP_GAP_DIR/index.log" | redact | clip | sed 's/^/  /'
+  first=$(ls "$STEP_GAP_DIR"/gap-*.txt 2>/dev/null | head -1)
+  if [ -n "$first" ]; then
+    echo "first capture ($(basename "$first"), last 90 lines):"
+    tail -90 "$first" | redact | clip | sed 's/^/  /'
+  fi
+else
+  echo "no step gap captured this attempt (log_level=${OPENCODE_LOG_LEVEL:-?}; probe=${STEP_GAP_PROBE:-1})"
+fi
 # R2655（运营者："放宽egress_only条件到本轮200数量小于10"）：auto-continue 把
 # 本轮真实健康 assistant 消息数（≈ 成功上游调用/200，上限 10）写到
 # round-200-count。文件不存在时**不要**输出 round_200_count：旧插件/未安装

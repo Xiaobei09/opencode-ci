@@ -224,6 +224,12 @@ jobs:
         # the absolute deadline but still permits hot switching. Offline; no network.
         run: bash .github/scripts/runtime-deadline.test.sh
 
+      - name: Self-test step gap probe
+        # R3520: the 401.5–402.4s step gap has no socket and no assistant row, so
+        # only a live probe can tell a timer wait from a lock/tool wait. Offline
+        # synthetic DB; also gates the always-on debug launch wiring.
+        run: bash .github/scripts/step-gap-probe.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail

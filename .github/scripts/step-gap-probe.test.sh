@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# R3520: offline matrix for step-gap-probe.sh.
+#
+# The probe is the live instrument for the 401.5–402.4s step gap: it must fire
+# exactly when a completed step promised a continuation and none arrives, and be
+# quiet for in-flight requests, fresh steps, finished turns and treated-start
+# delays. A synthetic opencode DB keeps it fast and network-free.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PROBE="$HERE/step-gap-probe.sh"
+TD="$(mktemp -d)"
+trap 'rm -rf "$TD"' EXIT
+fail=0
+total=0
+ck() {
+  total=$((total + 1))
+  if [ "$2" = yes ]; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi
+}
+
+DB="$TD/opencode.db"
+NOW=1796700000
+python3 - "$DB" "$NOW" <<'PY'
+import json, sqlite3, sys
+db, now = sys.argv[1], int(sys.argv[2])
+con = sqlite3.connect(db)
+con.execute("create table session_message(id text primary key, session_id text not null, type text not null, seq int not null, time_created int not null, time_updated int not null, data text not null)")
+con.execute("create table session_part(message_id text not null, session_id text not null, ordinal int not null, type text not null, call_id text, time_created int not null, time_updated int not null, data text not null, primary key(message_id, ordinal))")
+con.execute("create table kv(key text primary key, value text, time_created int, time_updated int)")
+con.execute("insert into kv values('automation:leader','{\"owner\":\"x\"}',0,0)")
+
+def add(sid, seq, typ, age_s, data=None):
+    ms = now * 1000 - age_s * 1000
+    con.execute(
+        "insert into session_message values(?,?,?,?,?,?,?)",
+        (f"{sid}-{seq}", sid, typ, seq, ms, ms, json.dumps(data or {})),
+    )
+
+def tool(sid, seq, ordinal, status, age_s):
+    ms = now * 1000 - age_s * 1000
+    con.execute(
+        "insert into session_part values(?,?,?,?,?,?,?,?)",
+        (f"{sid}-{seq}", sid, ordinal, "tool", f"call_{sid}_{ordinal}", ms, ms,
+         json.dumps({"type": "tool", "id": f"call_{sid}_{ordinal}", "name": "shell",
+                     "state": {"status": status, "input": {"command": "SECRET_BODY_TOOL"}},
+                     "time": {"created": ms, "completed": ms}})),
+    )
+
+# A: completed tool-calls step (tool done), 200s without a successor -> capture
+add("ses_gap", 1, "user", 260, {"text": "SECRET_BODY_A"})
+add("ses_gap", 2, "assistant", 200, {"time": {"created": now * 1000 - 205000, "completed": now * 1000 - 200000},
+                                     "finish": "tool-calls", "tokens": {"input": 10, "output": 20}})
+tool("ses_gap", 2, 1, "completed", 202)
+# B: in-flight request (no completed) -> quiet
+add("ses_flight", 1, "assistant", 300, {"time": {"created": now * 1000 - 300000}, "finish": None})
+# B2: step "completed" but its tool part is still running -> quiet (long tool, not a gap)
+add("ses_toolrun", 1, "assistant", 200, {"time": {"created": now * 1000 - 205000, "completed": now * 1000 - 200000},
+                                         "finish": "tool-calls"})
+tool("ses_toolrun", 1, 1, "running", 200)
+# C: step completed 5s ago -> quiet
+add("ses_fresh", 1, "assistant", 5, {"time": {"created": now * 1000 - 9000, "completed": now * 1000 - 5000},
+                                     "finish": "tool-calls"})
+# D: finished turn (stop) -> quiet
+add("ses_stop", 1, "assistant", 500, {"time": {"created": now * 1000 - 520000, "completed": now * 1000 - 500000},
+                                      "finish": "stop"})
+# E: user message 400s with no assistant -> capture (no-start)
+add("ses_user", 7, "user", 400, {"text": "SECRET_BODY_E"})
+# F: stuck tool-calls step older than the active window start but session still
+#    has a fresh message? (kept quiet because the last message is the fresh one)
+add("ses_recovered", 1, "assistant", 400, {"time": {"created": now * 1000 - 410000, "completed": now * 1000 - 400000},
+                                           "finish": "tool-calls"})
+add("ses_recovered", 2, "user", 20, {"text": "继续"})
+con.commit()
+PY
+
+OUT="$TD/out"
+run() {
+  STEP_GAP_DB="$DB" STEP_GAP_OUT="$OUT" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+    STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_RECAPTURE=30 \
+    bash "$PROBE" > "$TD/probe.log" 2>&1
+}
+
+run
+ck "首次扫描：发现 step-gap 空档" "$(grep -q 'ses_gap .* step-gap ' "$OUT/index.log" 2>/dev/null && echo yes || echo no)"
+ck "首次扫描：发现 user 无响应空档" "$(grep -q 'ses_user .* no-start ' "$OUT/index.log" 2>/dev/null && echo yes || echo no)"
+ck "在飞行中的请求不采集" "$(grep -q 'ses_flight' "$OUT/index.log" 2>/dev/null && echo no || echo yes)"
+ck "工具仍在运行的步骤不采集（长命令不是步间空档）" "$(grep -q 'ses_toolrun' "$OUT/index.log" 2>/dev/null && echo no || echo yes)"
+ck "刚完成的步骤不采集" "$(grep -q 'ses_fresh' "$OUT/index.log" 2>/dev/null && echo no || echo yes)"
+ck "已结束的回合（finish=stop）不采集" "$(grep -q 'ses_stop' "$OUT/index.log" 2>/dev/null && echo no || echo yes)"
+ck "被新消息接走的会话不采集" "$(grep -q 'ses_recovered' "$OUT/index.log" 2>/dev/null && echo no || echo yes)"
+CAP=$(ls "$OUT"/gap-ses_gap-* 2>/dev/null | head -1)
+ck "采集文件包含进程/线程/连接/DB 证据" \
+  "$( [ -n "$CAP" ] && grep -q '\[threads' "$CAP" && grep -q '\[sockets\]' "$CAP" && grep -q '\[db last messages\]' "$CAP" && echo yes || echo no )"
+ck "采集文件带 finish/tokens 时序（不是消息正文）" \
+  "$( [ -n "$CAP" ] && grep -q 'finish=tool-calls' "$CAP" && grep -q 'tokens_out=20' "$CAP" && echo yes || echo no )"
+LEAK=$(cat "$OUT"/gap-* 2>/dev/null | grep -c 'SECRET_BODY' || true)
+ck "采集文件不写消息正文（public 日志）" "$( [ "${LEAK:-0}" = 0 ] && echo yes || echo no )"
+
+# 同一状态在 RECAPTURE 窗口内不重复采集
+run
+N=$(grep -c 'ses_gap ' "$OUT/index.log" 2>/dev/null || true)
+ck "同一空档在 RECAPTURE 窗口内不重复采集" "$( [ "${N:-0}" = 1 ] && echo yes || echo no )"
+
+# 超过窗口后允许再抓一次（同一 seq）
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$OUT" STEP_GAP_NOW=$((NOW + 31)) STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_RECAPTURE=30 \
+  bash "$PROBE" > /dev/null 2>&1
+N=$(grep -c 'ses_gap ' "$OUT/index.log" 2>/dev/null || true)
+ck "超过 RECAPTURE 窗口后同一空档再抓一次" "$( [ "${N:-0}" = 2 ] && echo yes || echo no )"
+
+# 每会话采集上限
+for i in $(seq 1 10); do
+  STEP_GAP_DB="$DB" STEP_GAP_OUT="$OUT" STEP_GAP_NOW=$((NOW + 40 + i * 31)) STEP_GAP_ONCE=1 \
+    STEP_GAP_MAX_PER_SESSION=6 STEP_GAP_RECAPTURE=30 \
+    bash "$PROBE" > /dev/null 2>&1
+done
+N=$(grep -c 'ses_gap ' "$OUT/index.log" 2>/dev/null || true)
+ck "每会话采集数量有上限（不会刷爆磁盘）" "$( [ "${N:-0}" = 6 ] && echo yes || echo no )"
+
+# DB 不存在时安静退出
+STEP_GAP_DB="$TD/missing.db" STEP_GAP_OUT="$TD/out2" STEP_GAP_ONCE=1 bash "$PROBE" > /dev/null 2>&1
+rc=$?
+ck "DB 不存在时安静退出（不阻断本轮）" "$( [ "$rc" -eq 0 ] && echo yes || echo no )"
+
+# 宿主启动参数：debug 默认开启且可用 env 覆盖，探针在启动前接线
+RUNSH="$HERE/run-opencode.sh"
+grep -qF 'OPENCODE_LOG_LEVEL="${OPENCODE_LOG_LEVEL:-debug}"' "$RUNSH"
+ck "宿主默认 --log-level debug（可用 OPENCODE_LOG_LEVEL 覆盖）" "$( [ $? -eq 0 ] && echo yes || echo no )"
+grep -qF -- '--log-level "$OPENCODE_LOG_LEVEL"' "$RUNSH"
+ck "log level 真的接到 opencode 启动命令" "$( [ $? -eq 0 ] && echo yes || echo no )"
+grep -qF 'start_step_gap_probe' "$RUNSH"
+ck "run-opencode 启动活体探针" "$( [ $? -eq 0 ] && echo yes || echo no )"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "step-gap-probe.test: PASS ($total checks)"
+else
+  echo "step-gap-probe.test: FAIL ($total checks)"
+  exit 1
+fi
