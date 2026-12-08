@@ -522,5 +522,41 @@ ck "R3141: 1/8 可达的 relay 预检报告 transport（不是 path_ok）" $?
 kill "$TRACE_PID" 2>/dev/null || true
 wait "$TRACE_PID" 2>/dev/null || true
 
+# R3557（运营者：「热切换耗时 2m+」）：出口轮换/出口等于直连/出口命中黑名单或
+# quota 的 relay，只能“先花一次真实 zengate 预检”才知道它的出口 IP；旧实现探测
+# 后只 `continue`，下一轮又为同一 relay 重花一次。跳过表已上收到 egress-lib.sh，
+# 这里动态锁「记住即跳过、幂等、空值不入表、按 run 隔离」，并锁 rotate 三处接线。
+UB="$TD/unstable"
+mkdir -p "$UB"
+HOME="$TD/home" EGRESS_STATE_DIR="$UB" bash -c '
+  . "$1"
+  unstable_blocked "relay:1.2.3.4:443" && exit 11
+  unstable_block_add "relay:1.2.3.4:443"
+  unstable_blocked "relay:1.2.3.4:443" || exit 12
+  unstable_block_add "relay:1.2.3.4:443"
+  [ "$(grep -Fxc "relay:1.2.3.4:443" "$UNSTABLE_BLOCKED_FILE")" = 1 ] || exit 13
+  unstable_block_add ""
+  [ "$(wc -l < "$UNSTABLE_BLOCKED_FILE")" = 1 ] || exit 14
+  exit 0
+' _ "$LIB"
+ck "R3557: 跳过表记住即命中、幂等、空值不入表" $?
+
+HOME="$TD/home" EGRESS_STATE_DIR="$TD/unstable2" bash -c '
+  . "$1"
+  unstable_blocked "relay:1.2.3.4:443"
+' _ "$LIB"
+[ $? -ne 0 ]
+ck "R3557: 新 run（新状态目录）跳过表为空（按 run 隔离）" $?
+
+[ "$(grep -c 'unstable_block_add "\$key"' "$ROT")" -ge 3 ]
+ck "R3557: 探测后拒绝（直连/黑名单/quota）都记入跳过表" $?
+grep -qF 'unstable_blocked() { grep -Fxq "$1" "$UNSTABLE_BLOCKED_FILE"' "$LIB"
+ck "R3557: 跳过表 helper 在 egress-lib.sh（可动态测试）" $?
+if grep -qF 'unstable_blocked() {' "$ROT"; then
+  ck "R3557: rotate 不再自带 helper 定义" 1
+else
+  ck "R3557: rotate 不再自带 helper 定义" 0
+fi
+
 echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

@@ -112,10 +112,8 @@ quota_block_add() { quota_blocked "$1" || printf '%s\n' "$1" >> "$QUOTA_BLOCKED_
 
 # R2551: 出口 IP 会轮换的 relay 对“preflight 200”没有意义（下一次 CONNECT
 # 可能换到另一个已 quota 的 IP）。同一轮里记住它们，后续 rotate 不再重试。
-UNSTABLE_BLOCKED_FILE="$EGRESS_STATE_DIR/unstable-blocked.txt"
+# R3557：跳过表与 helper 上收到 egress-lib.sh（可被动态测试）；这里只确保文件存在。
 touch "$UNSTABLE_BLOCKED_FILE" 2>/dev/null || true
-unstable_blocked() { grep -Fxq "$1" "$UNSTABLE_BLOCKED_FILE" 2>/dev/null; }
-unstable_block_add() { unstable_blocked "$1" || printf '%s\n' "$1" >> "$UNSTABLE_BLOCKED_FILE"; }
 
 # Mark the current egress as unusable for a while. For a relay/http candidate
 # the key is the entry address; the preflight that just failed was the same one.
@@ -253,6 +251,8 @@ while IFS=$'\t' read -r kind target source; do
        && egress_exit_equals_direct "$stable_egress" "$DIRECT_IP"; then
       echo "rotate: candidate $kind $target preflight 200 but egress=$stable_egress equals the runner direct IP; skipping: hot switch would not change the exit (watcher would stop as silent direct)"
       other_fails=$((other_fails + 1))
+      # R3557：本轮后续轮换不再为同一 relay 重花一次真实预检。
+      unstable_block_add "$key"
       continue
     fi
     # R3154: apply the exit-scoped blacklist before committing the switch.
@@ -261,6 +261,9 @@ while IFS=$'\t' read -r kind target source; do
     if [ -n "$stable_egress" ] && egress_bl_has_egress "$stable_egress"; then
       echo "rotate: candidate $kind $target exits via blacklisted egress=$stable_egress; skipping"
       other_fails=$((other_fails + 1))
+      # R3557：出口已被拉黑，但它属于哪个 relay 是刚探测才知道的；记住 relay，
+      # 本轮后续轮换直接跳过，不再重探同一出口。
+      unstable_block_add "$key"
       continue
     fi
     if [ "$REASON" = "quota" ] && [ -n "$stable_egress" ]; then
@@ -268,6 +271,9 @@ while IFS=$'\t' read -r kind target source; do
       if [ -n "$_ek" ] && quota_blocked "$_ek"; then
         echo "rotate: candidate $kind $target exits via quota-limited egress=$_ek; skipping (already tried this run)"
         skipped_quota=$((skipped_quota + 1))
+        # R3557：出口已被本轮 quota 记录，但 relay 入口本身还没记；记住它，
+        # 避免下一轮又为同一出口花一次真实预检。
+        unstable_block_add "$key"
         continue
       fi
     fi

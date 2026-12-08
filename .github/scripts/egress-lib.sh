@@ -522,6 +522,21 @@ egress_bl_del() {
   fi
 }
 
+# ---- run-scoped "do not re-probe" list (R3557) ---------------------------
+# 热切换耗时 2m+ 的主因：出口轮换的 relay、出口等于直连的 relay、出口命中
+# 黑名单/quota 的 relay 只能“先花一次真实预检”才知道出口 IP，而旧实现只
+# `continue`，下一轮又重花一次。这里把它们记进 RUNNER_TEMP 下的跳过表，同一
+# CI run 内后续轮换零成本跳过；新 run（新 RUNNER_TEMP）自然清空，不影响持久
+# 黑名单。
+UNSTABLE_BLOCKED_FILE="$EGRESS_STATE_DIR/unstable-blocked.txt"
+unstable_blocked() { grep -Fxq "$1" "$UNSTABLE_BLOCKED_FILE" 2>/dev/null; }
+unstable_block_add() {
+  [ -n "${1:-}" ] || return 0
+  unstable_blocked "$1" && return 0
+  mkdir -p "$EGRESS_STATE_DIR" 2>/dev/null || true
+  printf '%s\n' "$1" >> "$UNSTABLE_BLOCKED_FILE"
+}
+
 # ---- successful-egress usage history -------------------------------------
 # The failure blacklist is not enough to guarantee a fresh quota bucket: a
 # relay can pass a tiny preflight, then the real (large-context) session sends
