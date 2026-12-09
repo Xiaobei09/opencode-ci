@@ -215,6 +215,12 @@ jobs:
         # Offline: local stub server; no network, no provider message.
         run: bash .github/scripts/egress-auth-probe.test.sh
 
+      - name: Self-test selection-time edge-block rejection
+        # R3563: the path preflight rejects a candidate whose inference path
+        # answers Cloudflare 403 even when its trace is 200 (path-scoped rule).
+        # Offline: local stub server; no network, no provider message.
+        run: bash .github/scripts/egress-preflight-edge.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

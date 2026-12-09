@@ -106,6 +106,32 @@ ck "incident: inference probe sees the same exit as 403" \
 ck "incident: inference 403 -> verdict=blocked (exit switches)" \
   "$([ "$(egress_auth_probe_verdict "$incident")" = "blocked" ] && echo 0 || echo 1)"
 
+# R3563: the same probe is reused at selection time for the candidate's own
+# path (direct / relay / http), so a path-scoped edge block is rejected before
+# a round burns on it.
+export EGRESS_AUTH_PROBE_URL="http://127.0.0.1:$port/blocked"
+direct_code=$(egress_auth_probe_code direct)
+ck "direct kind: 403 from the runner's own egress is visible" \
+  "$([ "$direct_code" = "403" ] && echo 0 || echo 1)"
+ck "direct kind: 403 -> blocked (candidate rejected)" \
+  "$([ "$(egress_edge_probe_verdict "$direct_code")" = "blocked" ] && echo 0 || echo 1)"
+
+http_code=$(egress_auth_probe_code http "127.0.0.1:$port")
+ck "http kind: probe goes through the candidate proxy" \
+  "$([ "$http_code" = "403" ] && echo 0 || echo 1)"
+
+export EGRESS_AUTH_PROBE_URL="http://127.0.0.1:$port/healthy"
+ck "direct kind: healthy zero-message 400 -> ok" \
+  "$([ "$(egress_edge_probe_verdict "$(egress_auth_probe_code direct)")" = "ok" ] && echo 0 || echo 1)"
+ck "http kind: healthy 400 -> ok" \
+  "$([ "$(egress_edge_probe_verdict "$(egress_auth_probe_code http "127.0.0.1:$port")")" = "ok" ] && echo 0 || echo 1)"
+ck "relay kind: uses --connect-to so TLS SNI/Host stays opencode.ai" \
+  "$(grep -qF -- '--connect-to "opencode.ai:443:' "$LIB" && echo 0 || echo 1)"
+ck "selector preflight rejects edge-blocked candidates" \
+  "$(grep -qF '403\tedge_blocked' "$HERE/egress-preflight-path.sh" && echo 0 || echo 1)"
+ck "preflight keeps its own probe timeout budget" \
+  "$(grep -qF 'egress_auth_probe_code "$KIND" "$TARGET" "$TMO"' "$HERE/egress-preflight-path.sh" && echo 0 || echo 1)"
+
 # Request shape: POST with the zero-message body, through the proxy port.
 line=$(grep -F '/healthy' "$REQ_LOG" | tail -1)
 ck "probe uses POST" "$(printf '%s' "$line" | grep -q '^POST ' && echo 0 || echo 1)"

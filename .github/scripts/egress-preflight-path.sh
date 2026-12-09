@@ -49,7 +49,18 @@ case "$KIND" in
       printf '000\tegress_changed\n'
       exit 1
     fi
-    meta "mode=path"; meta "messages=0"; meta "egress=$ip"
+    # R3563: a stable trace only proves reachability. Cloudflare's
+    # `Edge IP Restricted` block is path-scoped (2026-12-09 02:36: the trace
+    # and `/zen/v1/models` were 200 while the inference path was 403), so probe
+    # the inference path with the same zero-message POST the watcher uses. A
+    # 403 rejects the candidate now instead of burning a round and hot-switching.
+    edge=$(egress_auth_probe_code direct "" "$TMO")
+    if [ "$(egress_edge_probe_verdict "$edge")" = "blocked" ]; then
+      meta "mode=path"; meta "messages=0"; meta "egress=$ip"; meta "edge=blocked"
+      printf '403\tedge_blocked\n'
+      exit 1
+    fi
+    meta "mode=path"; meta "messages=0"; meta "egress=$ip"; meta "edge=$edge"
     printf '200\tpath_ok\n'
     ;;
   relay|http)
@@ -80,7 +91,15 @@ case "$KIND" in
       printf '000\ttransport\n'
       exit 1
     fi
-    meta "mode=path"; meta "messages=0"; meta "egress=$stable"
+    # R3563: reject an exit whose inference path answers Cloudflare 403, even
+    # though the trace/`/zen/v1/models` path answered 200 (path-scoped edge rule).
+    edge=$(egress_auth_probe_code "$KIND" "$TARGET" "$TMO")
+    if [ "$(egress_edge_probe_verdict "$edge")" = "blocked" ]; then
+      meta "mode=path"; meta "messages=0"; meta "egress=$stable"; meta "edge=blocked"
+      printf '403\tedge_blocked\n'
+      exit 1
+    fi
+    meta "mode=path"; meta "messages=0"; meta "egress=$stable"; meta "edge=$edge"
     printf '200\tpath_ok\n'
     ;;
   *)

@@ -551,9 +551,11 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
     if [ "$kind" = "direct" ]; then
       DIRECT_FAILED=1
       failed_egress="${DIRECT_IP:-}"
-    elif [ "$why" = "quota" ] || [ "$why" = "body_error" ]; then
-      # Only trace quota failures: a dead relay would burn the trace timeout for
-      # no diagnostic value, and the entry address is enough to blacklist it.
+    elif [ "$why" = "quota" ] || [ "$why" = "body_error" ] || [ "$why" = "edge_blocked" ]; then
+      # Only trace provider-scoped failures: a dead relay would burn the trace
+      # timeout for no diagnostic value, and the entry address is enough to
+      # blacklist it. R3563: an edge_blocked candidate is exit-scoped too, so
+      # record the exit IP and ban it under the same reason the watcher uses.
       failed_egress=$(egress_candidate_ip "$kind" "$target" 2>/dev/null || true)
     else
       failed_egress=""
@@ -561,7 +563,9 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
     # R2562 (operator): blacklist every failed candidate for at least 6h. Direct
     # keys are runner-IP scoped, so they naturally never match a future runner;
     # they are written for diagnostics and to keep one code path.
-    egress_bl_add "$key" "$failed_egress" "$why" "$ttl" || true
+    bl_reason="$why"
+    [ "$why" = "edge_blocked" ] && bl_reason="provider-auth-403-edge-ip"
+    egress_bl_add "$key" "$failed_egress" "$bl_reason" "$ttl" || true
     if [ "$EGRESS_BLACKLIST_ENABLED" = "1" ]; then
       log "candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${ttl}s${ra:+ retry_after=${ra}s}${tokens:+ probe_tokens=$tokens})"
     else

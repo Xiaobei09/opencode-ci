@@ -883,20 +883,56 @@ egress_candidate_ip() {
   esac
 }
 
-# egress_auth_probe_code
-# HTTP status of the auth/edge-block confirmation probe through the same local
-# proxy the host uses (empty on network failure). The URL/method/body are
-# overridable so tests can point it at a local stub.
+# egress_auth_probe_code [kind] [target] [timeout]
+# HTTP status of the auth/edge-block confirmation probe (empty on network
+# failure). Kinds:
+#   local  (default) same local proxy the host uses (watcher confirmation);
+#   direct the runner's own egress;
+#   relay  candidate relay via `--connect-to` (same SNI/Host as real turns);
+#   http   candidate HTTP proxy.
+# The URL/method/body are overridable so tests can point them at a local stub.
 egress_auth_probe_code() {
-  local code
-  code=$(curl -sS -o /dev/null -w '%{http_code}' \
-    --connect-timeout 5 -m "${EGRESS_AUTH_PROBE_TIMEOUT:-10}" \
-    --noproxy '' \
-    -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
-    -X "$EGRESS_AUTH_PROBE_METHOD" \
-    -H 'content-type: application/json' \
-    --data-binary "$EGRESS_AUTH_PROBE_BODY" \
-    "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+  local kind="${1:-local}" target="${2:-}" tmo="${3:-${EGRESS_AUTH_PROBE_TIMEOUT:-10}}" code=""
+  case "$kind" in
+    local)
+      code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 5 -m "$tmo" --noproxy '' \
+        -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
+        -X "$EGRESS_AUTH_PROBE_METHOD" \
+        -H 'content-type: application/json' \
+        --data-binary "$EGRESS_AUTH_PROBE_BODY" \
+        "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+      ;;
+    direct)
+      code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 5 -m "$tmo" --noproxy '*' \
+        -X "$EGRESS_AUTH_PROBE_METHOD" \
+        -H 'content-type: application/json' \
+        --data-binary "$EGRESS_AUTH_PROBE_BODY" \
+        "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+      ;;
+    relay)
+      [ -n "$target" ] || { printf '000'; return 0; }
+      code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 5 -m "$tmo" --noproxy '*' \
+        --connect-to "opencode.ai:443:${target%:*}:${target##*:}" \
+        -X "$EGRESS_AUTH_PROBE_METHOD" \
+        -H 'content-type: application/json' \
+        --data-binary "$EGRESS_AUTH_PROBE_BODY" \
+        "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+      ;;
+    http)
+      [ -n "$target" ] || { printf '000'; return 0; }
+      code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 5 -m "$tmo" --noproxy '' \
+        -x "http://$target" \
+        -X "$EGRESS_AUTH_PROBE_METHOD" \
+        -H 'content-type: application/json' \
+        --data-binary "$EGRESS_AUTH_PROBE_BODY" \
+        "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+      ;;
+    *) printf '000'; return 0 ;;
+  esac
   printf '%s' "$code"
 }
 
@@ -908,5 +944,14 @@ egress_auth_probe_verdict() {
   case "${1:-}" in
     403) printf 'blocked' ;;
     *)   printf 'not-confirmed' ;;
+  esac
+}
+
+# egress_edge_probe_verdict <code>
+# Selection-time wording: a 403 means "this candidate must not be selected".
+egress_edge_probe_verdict() {
+  case "${1:-}" in
+    403) printf 'blocked' ;;
+    *)   printf 'ok' ;;
   esac
 }

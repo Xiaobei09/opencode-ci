@@ -382,12 +382,19 @@ while [ "$idx" -lt "$n_el" ]; do
       failed_egress=""
       if [ "$kind" = "direct" ]; then
         failed_egress="$DIRECT_IP"
-      elif [ "$why" = "quota" ] || [ "$why" = "body_error" ]; then
+      elif [ "$why" = "quota" ] || [ "$why" = "body_error" ] || [ "$why" = "edge_blocked" ]; then
         failed_egress=$(egress_candidate_ip "$kind" "$target" 2>/dev/null || true)
       fi
       # R3084: a quota 429 carries the provider's real reset window. Use the
       # longer of the 30m floor and Retry-After, exactly like select-proxy.sh.
       fail_ttl="$TTL"
+      bl_reason="$why"
+      if [ "$why" = "edge_blocked" ]; then
+        # R3563: same 6h horizon and reason as the watcher's provider-auth ban,
+        # so the exit (not just this entry) is skipped by later rotations.
+        fail_ttl=21600
+        bl_reason="provider-auth-403-edge-ip"
+      fi
       if [ "$why" = "quota" ] && [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null; then
         fail_ttl="$ra"
       fi
@@ -397,7 +404,7 @@ while [ "$idx" -lt "$n_el" ]; do
       else
         other_fails=$((other_fails + 1))
       fi
-      egress_bl_add "$key" "$failed_egress" "$why" "$fail_ttl" || true
+      egress_bl_add "$key" "$failed_egress" "$bl_reason" "$fail_ttl" || true
       if [ "$EGRESS_BLACKLIST_ENABLED" = "1" ]; then
         echo "rotate: candidate $kind $target failed code=$code reason=$why egress=${failed_egress:-?} (blacklist ${fail_ttl}s${ra:+ retry_after=${ra}s})"
       else
