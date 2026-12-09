@@ -328,6 +328,11 @@ jobs:
         # quota-tail recovery or the loop pause; fake HOME, real JSON readers.
         run: bash .github/scripts/rollover-pending.test.sh
 
+      - name: Self-test rollover request writer
+        # R3578: one request per round, first-429-only for a lone session,
+        # earliest-429 for many, seed DOA never chains, deferred TTL honored.
+        run: bash .github/scripts/write-rollover-requests.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
