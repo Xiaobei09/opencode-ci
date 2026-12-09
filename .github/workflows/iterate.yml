@@ -333,6 +333,11 @@ jobs:
         # earliest-429 for many, seed DOA never chains, deferred TTL honored.
         run: bash .github/scripts/write-rollover-requests.test.sh
 
+      - name: Self-test bot activity pause gate
+        # R3579: only a readable DB may prove "all idle"; corrupt/locked reads
+        # must never allow the last-resort loop pause. Real sqlite fixtures.
+        run: bash .github/scripts/bot-sessions-active.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

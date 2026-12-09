@@ -61,6 +61,15 @@ if [ ! -f "$DB" ] || ! command -v sqlite3 >/dev/null 2>&1; then
   echo "bot-sessions: session database unreadable ($DB); assuming a bot may be outputting (no pause)"
   exit 0
 fi
+# R3579: existence is not readability. A corrupt file or a DB held under an
+# exclusive lock makes every query below return an empty row, and empty rows
+# are indistinguishable from "every session naturally ended" — the one state
+# that allows pausing the loop. Prove the file is queryable before judging
+# activity; otherwise treat it exactly like a missing DB (never pause).
+if ! sqlite3 "$DB" 'PRAGMA schema_version;' >/dev/null 2>&1; then
+  echo "bot-sessions: session database is not readable ($DB); assuming a bot may be outputting (no pause)"
+  exit 0
+fi
 
 INVALID_IDS=""
 if [ -f "$INVALID" ]; then
