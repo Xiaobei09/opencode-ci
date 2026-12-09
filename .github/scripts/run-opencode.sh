@@ -857,6 +857,8 @@ hot_switch_why() {
   case "$1" in
     quota) printf '%s' "配额 429" ;;
     manual) printf '%s' "手动换出口" ;;
+    provider-cooldown) printf '%s' "冷却看门狗" ;;
+    provider-transport) printf '%s' "传输错误" ;;
     provider-auth-403-edge-ip) printf '%s' "出口 403 封锁" ;;
     *) printf '%s' "${1:-热切换}" ;;
   esac
@@ -890,7 +892,8 @@ hot_switch_elapsed_suffix() {
   return 0
 }
 
-# The bridge writes `{"at": Date.now()}` when it sends the manual start card.
+# The bridge writes `{"at": Date.now(), "reason": "..."}` when it requests a
+# switch; `at` anchors the elapsed time for manual cards sent by the bridge.
 hot_switch_request_at() {
   local request="$1" at
   [ -f "$request" ] || return 0

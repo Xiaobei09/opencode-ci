@@ -85,6 +85,9 @@ edit_count() { find "$TD/edit" -name '*.txt' 2>/dev/null | wc -l | tr -d ' '; }
 # Why labels stay in one place for both the start and completion card.
 ck "R3477: 配额原因文案不变" "$([ "$(hot_switch_why quota)" = '配额 429' ] && echo yes)"
 ck "R3477: 手动原因文案不变" "$([ "$(hot_switch_why manual)" = '手动换出口' ] && echo yes)"
+ck "R3685: 冷却看门狗文案" "$([ "$(hot_switch_why provider-cooldown)" = '冷却看门狗' ] && echo yes)"
+ck "R3685: 传输错误文案" "$([ "$(hot_switch_why provider-transport)" = '传输错误' ] && echo yes)"
+ck "R3685: 未知原因原样显示" "$([ "$(hot_switch_why future-reason)" = 'future-reason' ] && echo yes)"
 
 # R3491: 耗时格式与上一轮结束卡同口径；未知/时钟倒挂不输出。
 ck "R3491: 耗时 0s / 59s / 1m00s / 1h00m" \

@@ -13,17 +13,36 @@
 # This is the single, testable decision (no writes, no network). Caller:
 # run-opencode.sh. Prints exactly one of:
 #   manual                        explicit /proxy next request
+#   provider-cooldown             bridge 20s cooldown watchdog (R3676/R3683)
+#   provider-transport            provider.transport error (R3682)
 #   quota                         verified quota/free-limit stop
 #   provider-auth-403-edge-ip     provider.auth / HTTP 403 / Cloudflare 1034
 #   ""                            no in-run switch: relay a fresh run
 #
 # Args: <egress-state-dir> <runner-temp-dir>
+
+# R3685（运营者 2026-12-09：「为什么显示为手动换出口」）：桥写 request 时带
+# `{"at":...,"reason":"..."}`。旧实现只要看到 request 文件就硬编码 manual，
+# 于是冷却看门狗（provider-cooldown）和传输错误（provider-transport）都被
+# Telegram 卡写成「手动换出口」。这里读 reason；缺失/非法时保持旧口径 manual。
+hot_switch_request_reason() {
+  local request="$1" reason
+  [ -f "$request" ] || return 0
+  reason=$(jq -r '.reason // empty' "$request" 2>/dev/null \
+    | tr '[:upper:]' '[:lower:]')
+  case "$reason" in
+    ''|*[!a-z0-9-]*) printf '%s' "manual" ;;
+    *) printf '%s' "${reason:0:40}" ;;
+  esac
+}
+
 hot_switch_reason_for() {
   local egress_dir="${1:-}" runner_temp="${2:-}"
 
-  # (a) Manual /proxy next from the bridge wins over any stop marker.
+  # (a) Any bridge-requested switch (manual / cooldown / transport) wins over a
+  # stop marker. The request file's reason decides the card label.
   if [ -n "$egress_dir" ] && [ -f "$egress_dir/hot-switch.request" ]; then
-    printf '%s' "manual"
+    hot_switch_request_reason "$egress_dir/hot-switch.request"
     return 0
   fi
 

@@ -5,7 +5,9 @@
 # Cloudflare Edge IP Restricted must try an in-run egress hot switch before
 # falling back to the ~8-minute CI relay. This test exercises the pure helper
 # directly (no network, no OpenCode) and locks:
-#   - manual request wins over any stop marker
+#   - a request wins over any stop marker
+#   - request `reason` decides the label (manual / provider-cooldown /
+#     provider-transport); missing/invalid reason falls back to manual
 #   - quota/free-limit keeps the existing reason
 #   - the three real 403 shapes map to provider-auth-403-edge-ip
 #   - a bare "403" (git/Telegram) must NOT arm a hot switch
@@ -89,6 +91,37 @@ ck "unrelated round-end -> relay" "$(run)" ""
 newcase 13
 printf '%s\n' 'provider auth 403 on relay:1.2.3.4 (short watcher text)' > "$CASE/egress/stop"
 ck "space form provider auth -> provider-auth" "$(run)" "provider-auth-403-edge-ip"
+
+# R3685: the bridge request carries a reason; only missing/invalid reasons
+# keep the old manual label (operator: "为什么显示为手动换出口").
+newcase 14
+printf '%s\n' '{"at":1,"reason":"provider-cooldown"}' > "$CASE/egress/hot-switch.request"
+ck "cooldown request -> provider-cooldown" "$(run)" "provider-cooldown"
+
+newcase 15
+printf '%s\n' '{"at":1,"reason":"provider-transport"}' > "$CASE/egress/hot-switch.request"
+ck "transport request -> provider-transport" "$(run)" "provider-transport"
+
+newcase 16
+printf '%s\n' '{"at":1,"reason":"manual"}' > "$CASE/egress/hot-switch.request"
+ck "explicit manual reason stays manual" "$(run)" "manual"
+
+newcase 17
+printf '%s\n' 'not json' > "$CASE/egress/hot-switch.request"
+ck "unreadable request -> manual fallback" "$(run)" "manual"
+
+newcase 18
+printf '%s\n' '{"reason":"Provider Cooldown!"}' > "$CASE/egress/hot-switch.request"
+ck "invalid reason chars -> manual fallback" "$(run)" "manual"
+
+newcase 19
+printf '%s\n' '{"reason":"provider-coolDown"}' > "$CASE/egress/hot-switch.request"
+ck "reason is lowercased" "$(run)" "provider-cooldown"
+
+newcase 20
+printf '%s\n' '{"at":1,"reason":"provider-cooldown"}' > "$CASE/egress/hot-switch.request"
+printf '%s\n' 'quota 429 on 1.2.3.4' > "$CASE/egress/stop"
+ck "cooldown request beats quota stop" "$(run)" "provider-cooldown"
 
 ck "missing dirs do not crash" "$(hot_switch_reason_for "$TD/nope" "$TD/nope2")" ""
 
