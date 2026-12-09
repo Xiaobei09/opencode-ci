@@ -171,6 +171,27 @@ grep -qF 'HOT_SWITCH_GATE_MARGIN}s, deadline=$RUN_OPENCODE_DEADLINE); falling ba
 grep -qF 'rm -f "$EGRESS_DIR/hot-switch.request"' "$SCRIPT"
 ck "R2945: 时间不足分支记录回落原因并清理未消费请求" $?
 
+# R3566: 124（内部截止）与 137/143（外部信号）必须分开判定，日志不能混为一谈。
+extract_rc_class() { sed -n '/^exit_rc_class()/,/^}/p' "$SCRIPT"; }
+RC_CLASS=$(extract_rc_class)
+if [ -z "$RC_CLASS" ]; then
+  ck "R3566: run-opencode 提供 exit_rc_class 判据" 1
+else
+  eval "$RC_CLASS"
+  [ "$(exit_rc_class 124)" = "deadline" ]; ck "R3566: rc=124 归为内部截止" $?
+  [ "$(exit_rc_class 143)" = "signal" ];   ck "R3566: rc=143 归为外部信号" $?
+  [ "$(exit_rc_class 137)" = "signal" ];   ck "R3566: rc=137 归为外部信号" $?
+  [ "$(exit_rc_class 0)" = "failure" ];    ck "R3566: rc=0 不归为边界" $?
+fi
+grep -qF 'opencode was terminated by a signal' "$SCRIPT"
+ck "R3566: 信号终止单独记日志" $?
+grep -qF 'signal_stop=true' "$SCRIPT"
+ck "R3566: 信号终止暴露 signal_stop 输出" $?
+grep -qF '::warning::opencode was terminated by a signal' "$SCRIPT"
+ck "R3566: 信号终止在 Actions 摘要里显式告警" $?
+grep -qF 'case "$(exit_rc_class "$RC")" in' "$SCRIPT"
+ck "R3566: 收尾分支按 exit_rc_class 分流" $?
+
 if [ "$fail" -eq 0 ]; then
   echo "runtime-deadline: PASS ($total checks)"
 else
