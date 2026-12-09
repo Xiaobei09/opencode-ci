@@ -247,6 +247,11 @@ jobs:
         # deadline or an external kill.
         run: bash .github/scripts/egress-supervise.test.sh
 
+      - name: Self-test test registration
+        # R3573: a test script that is not registered never runs in CI. Offline
+        # and pure: compares .github/scripts/*.test.sh with this workflow.
+        run: bash .github/scripts/test-registry.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
