@@ -127,6 +127,27 @@ cleanup_egress() {
   fi
 }
 trap cleanup_egress EXIT
+
+# R3570: wait for the host while proving the watcher is still alive. R2575 only
+# checks that the watcher survived its first second; a watcher that dies later
+# (crash, OOM, a masked `set -u` error) silently disables quota/403/no-progress
+# stops, and the round keeps burning budget on a failing egress while every log
+# line looks normal. Every legitimate watcher exit writes the stop marker first,
+# so "dead watcher + no marker" is unambiguous evidence of lost monitoring.
+# Prints `lost` in that case, `ok` otherwise (also for an empty/unknown pid).
+supervise_host() { # <host-pid> <watch-pid> <stop-file>
+  local host="${1:-}" watch="${2:-}" stop="${3:-/dev/null}"
+  local poll="${EGRESS_SUPERVISE_POLL:-1}"
+  while kill -0 "$host" 2>/dev/null; do
+    if [ -n "$watch" ] && [ "$watch" != "0" ] \
+       && ! kill -0 "$watch" 2>/dev/null && [ ! -f "$stop" ]; then
+      printf 'lost'
+      return 0
+    fi
+    sleep "$poll"
+  done
+  printf 'ok'
+}
 # R2575 (D8): the old `else` branch treated a missing handoff as
 # "direct connection" and started OpenCode with no proxy at all. Since
 # selection always writes the handoff before this step, absence means
@@ -773,8 +794,22 @@ else
     done
     printf '%s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-}" > "$EGRESS_DIR/host.pid"
     OPENCODE_STARTED_AT=$(date +%s)
+    # R3570: supervise the watcher for the whole host lifetime, not just startup.
+    HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" "$EGRESS_DIR/stop")
+    if [ "$HOST_SUPERVISE" = "lost" ]; then
+      echo "::error::egress watcher died mid-round (pid=${WATCH_PID:-?}) without a stop marker; stopping OpenCode rather than running unmonitored"
+      tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
+      if [ -n "${HOST_PID:-}" ]; then kill -TERM "$HOST_PID" 2>/dev/null || true; fi
+      kill -TERM "$HOST_WRAPPER_PID" 2>/dev/null || true
+      sleep 2
+      if [ -n "${HOST_PID:-}" ]; then kill -KILL "$HOST_PID" 2>/dev/null || true; fi
+      kill -KILL "$HOST_WRAPPER_PID" 2>/dev/null || true
+    fi
     wait "$HOST_WRAPPER_PID"
     RC=$?
+    # Lost monitoring is neither a deadline nor an external kill: keep it in the
+    # `failure` class (no relay) so the next run is not started as if healthy.
+    [ "$HOST_SUPERVISE" = "lost" ] && RC=1
     OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))
   fi
 fi

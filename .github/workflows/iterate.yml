@@ -241,6 +241,12 @@ jobs:
         # decoy processes + a recording pkill shim.
         run: bash .github/scripts/egress-host-kill.test.sh
 
+      - name: Self-test mid-round watcher supervision
+        # R3570: a watcher that dies after startup leaves the round unmonitored.
+        # The host must be stopped and the round must end as a failure, not as a
+        # deadline or an external kill.
+        run: bash .github/scripts/egress-supervise.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
