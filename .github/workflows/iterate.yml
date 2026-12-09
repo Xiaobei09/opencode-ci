@@ -308,6 +308,21 @@ jobs:
         # R3575: the mtime probe covers a locked DB / frozen-before-a-turn host.
         run: bash .github/scripts/no-output-check.test.sh
 
+      - name: Self-test egress preflight classifier
+        # R3576: 200/429/5xx/transport and the FreeUsageLimitError body decide
+        # which path is selected; a fake curl locks every verdict offline.
+        run: bash .github/scripts/egress-preflight.test.sh
+
+      - name: Self-test gateway preflight classifier
+        # R3576: only reason=quota may stop the round before the first message;
+        # a bare relay 429 must stay a transient rate_limit.
+        run: bash .github/scripts/egress-preflight-gateway.test.sh
+
+      - name: Self-test quota re-probe exit contract
+        # R3576: the watcher keeps a round only on rc=0; quota/inconclusive/
+        # disabled must all stop, with the probe server always torn down.
+        run: bash .github/scripts/egress-quota-probe.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
