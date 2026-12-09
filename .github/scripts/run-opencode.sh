@@ -64,6 +64,12 @@ EGRESS_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 export EGRESS_STATE_DIR="$EGRESS_DIR"
 export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 mkdir -p "$EGRESS_DIR"
+# R3569: mark this round as "records its own host" BEFORE any host exists. The
+# watcher treats a present (even placeholder) record file as authoritative: if
+# no recorded pid is alive, nothing of this round is running, so it must not
+# fall back to the machine-wide pattern match. Only a legacy watcher started by
+# a pre-R3569 run-opencode.sh sees no file at all.
+printf '0 0\n' > "$EGRESS_DIR/host.pid"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=hot-switch-reason.sh
 . "$SCRIPT_DIR/hot-switch-reason.sh"

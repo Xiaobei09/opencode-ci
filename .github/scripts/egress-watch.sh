@@ -231,26 +231,30 @@ drain_before_stop() {
   done
 }
 
-# R3567: stop the host this round started, not "any host on the machine".
+# R3567/R3569: stop the host this round started, not "any host on the machine".
 # `pkill -f 'opencode --standalone'` matched an unrelated host and killed it
 # (2026-12-09: a sibling test's watcher killed the live round, which then ended
-# with rc=143 and a misleading deadline message). Prefer the pid recorded by
-# run-opencode.sh; fall back to the pattern only when there is no live pid.
+# with rc=143 and a misleading deadline message). run-opencode.sh creates
+# host.pid before it spawns anything, so the file's presence means "this round
+# records its host": when the recorded pids are dead, nothing of this round is
+# running and the machine-wide pattern must NOT be used. Only a legacy run (no
+# file), where an old host could still be alive, keeps the fallback.
 kill_host() {
   local sig="${1:-TERM}" pid="" child=""
   if [ -f "$HOST_PID_FILE" ]; then
     read -r pid child < "$HOST_PID_FILE" 2>/dev/null || true
-    case "$pid" in ''|*[!0-9]*) pid="" ;; esac
-    case "$child" in ''|*[!0-9]*) child="" ;; esac
+    case "$pid" in ''|0|*[!0-9]*) pid="" ;; esac
+    case "$child" in ''|0|*[!0-9]*) child="" ;; esac
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       # child first (the real host), then the `timeout` wrapper that owns it
       [ -n "$child" ] && { kill "-$sig" "$child" 2>/dev/null || true; }
       kill "-$sig" "$pid" 2>/dev/null || true
       return 0
     fi
+    log "host record $HOST_PID_FILE has no live pid; skipping pattern kill"
+    return 0
   fi
-  # No live recorded host (old watcher, crash before the file existed): keep the
-  # historical pattern so the round still cannot deadlock.
+  log "host record missing; legacy fallback to pattern kill"
   pkill "-$sig" -f 'opencode --standalone' 2>/dev/null || true
 }
 

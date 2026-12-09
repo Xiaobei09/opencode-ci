@@ -43,6 +43,8 @@ if [ -z "$kill_host_fn" ]; then
 fi
 ck "watcher defines kill_host" 0
 eval "$kill_host_fn"
+# kill_host logs its decisions; capture them so the test can assert them.
+log() { printf '%s\n' "$*" >> "$tmp/watch.log"; }
 
 start_fake_host() { # echoes pid of a decoy with the production argv shape
   # Redirect ALL stdio: a background child that inherits the caller's stdout
@@ -73,13 +75,32 @@ kill_host KILL
 sleep 0.5
 ck "recorded host is killed on escalation" "$(! alive "$f2" && echo 0 || echo 1)"
 
-# --- stale pid file: fallback still ends the round (shimmed) ----------------
+# --- dead recorded pid: nothing of this round is running -> NO pattern kill --
 sleep 0.1 & dead_pid=$!
 wait "$dead_pid" 2>/dev/null
 printf '%s\n' "$dead_pid" > "$HOST_PID_FILE"
+: > "$tmp/pkill.log"
 kill_host TERM
 sleep 0.2
-ck "stale pid falls back to the pattern" \
+ck "dead recorded host does not trigger the pattern kill" \
+  "$([ ! -s "$tmp/pkill.log" ] && echo 0 || echo 1)"
+ck "dead recorded host is logged, not silently ignored" \
+  "$(grep -qF 'has no live pid' "$tmp/watch.log" 2>/dev/null && echo 0 || echo 1)"
+
+# --- the startup placeholder (0 0) behaves exactly the same -----------------
+printf '0 0\n' > "$HOST_PID_FILE"
+: > "$tmp/pkill.log"
+kill_host KILL
+sleep 0.2
+ck "startup placeholder does not trigger the pattern kill" \
+  "$([ ! -s "$tmp/pkill.log" ] && echo 0 || echo 1)"
+
+# --- legacy run (no record file at all): the fallback still ends the round --
+rm -f "$HOST_PID_FILE"
+: > "$tmp/pkill.log"
+kill_host TERM
+sleep 0.2
+ck "legacy run without a record file falls back to the pattern" \
   "$(grep -qF 'opencode --standalone' "$tmp/pkill.log" 2>/dev/null && echo 0 || echo 1)"
 
 # --- wiring locks ------------------------------------------------------------
@@ -94,6 +115,10 @@ ck "watcher stop path uses kill_host instead of raw pkill" \
 ck "fallback is confined to kill_host" \
   "$([ "$(grep -nF 'pkill "-$sig" -f' "$WATCH" | head -1 | cut -d: -f1)" \
        -gt "$(grep -nF 'kill_host()' "$WATCH" | head -1 | cut -d: -f1)" ] && echo 0 || echo 1)"
+ph_line=$(grep -nF "printf '0 0" "$RUN_OPENCODE" | head -1 | cut -d: -f1)
+host_line=$(grep -nF 'timeout --signal=TERM' "$RUN_OPENCODE" | head -1 | cut -d: -f1)
+ck "run-opencode writes the record placeholder before launching the host" \
+  "$([ -n "$ph_line" ] && [ -n "$host_line" ] && [ "$ph_line" -lt "$host_line" ] && echo 0 || echo 1)"
 ck "workflow registers egress-host-kill.test.sh" \
   "$(grep -qF 'egress-host-kill.test.sh' "$WF" && echo 0 || echo 1)"
 
