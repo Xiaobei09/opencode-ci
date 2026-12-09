@@ -201,6 +201,13 @@ jobs:
         # matrix uses a fake curl and a temp HOME, so it costs ~1s.
         run: timeout 900 bash .github/scripts/tg-notify.test.sh
 
+      - name: Self-test failure and quota streaks
+        # R3588: three consecutive transport failures end a round; a single
+        # verified 429 does, unless a live 200 probe proves the exit works.
+        # Both gates were untested and a wrong dedupe window either kills a
+        # healthy round or lets a broken one run forever.
+        run: timeout 900 bash .github/scripts/streak-gate.test.sh
+
       - name: Self-test log redaction
         # R3587: watch.log is copied into the public Actions log and the
         # watcher logs raw error slices. Bot tokens, Bearer values, sk- keys,
