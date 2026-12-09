@@ -457,6 +457,23 @@ provider_auth_probe() {
   egress_auth_probe_code
 }
 
+# R3564: last-resort confirmation. R3074's stale-screen guard must not turn into
+# a forever-blind spot: if the live probe is inconclusive (400/200/empty) while
+# the session DB holds a REAL provider.auth 403 created after this watcher
+# started, that row is fresh evidence and switching is still correct. DB rows
+# keep the original event time, so a repaint of an older 403 cannot match.
+# The query is index-bounded by time_created (~2ms on the 2.3GB live DB), so it
+# runs per inconclusive line; a positive result stops the round immediately.
+provider_auth_db_confirmed() {
+  local now
+  now=$(egress_now)
+  egress_auth_db_confirmed \
+    "${EGRESS_SESSION_DB:-$HOME/.local/share/opencode/opencode.db}" \
+    "$WATCH_STARTED_AT" "$now" \
+    "${EGRESS_AUTH_DB_WINDOW_SECONDS:-300}" \
+    "${EGRESS_AUTH_DB_MIN:-1}"
+}
+
 # R3072: Cloudflare `Edge IP Restricted` (HTTP 403, error 1034) is an
 # egress-scoped hard block. Waiting cannot heal it, and the bridge's user-first
 # rule otherwise deadlocks the queued user message (2026-11-29 04:33: the
@@ -471,8 +488,13 @@ handle_provider_auth_block() {
      && [ "${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}" != "1" ]; then
     probe_code=$(provider_auth_probe)
     if [ "$(egress_auth_probe_verdict "$probe_code")" != "blocked" ]; then
-      log "ignoring 403 text without a live 403 probe (probe=${probe_code:-none}, upstream=$CUR_UP); stale TUI history or path-scoped healthy exit"
-      return 0
+      if [ "${EGRESS_AUTH_DB_CONFIRM:-1}" = "1" ] && provider_auth_db_confirmed; then
+        log "probe inconclusive (probe=${probe_code:-none}, upstream=$CUR_UP) but the session DB has a fresh provider.auth 403 created after this watcher started; treating it as a real edge block"
+        probe_code="db-403"
+      else
+        log "ignoring 403 text without a live 403 probe (probe=${probe_code:-none}, upstream=$CUR_UP); stale TUI history or path-scoped healthy exit"
+        return 0
+      fi
     fi
   fi
   provider_auth_stopped=1

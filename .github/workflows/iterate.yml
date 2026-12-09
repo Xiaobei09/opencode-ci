@@ -221,6 +221,12 @@ jobs:
         # Offline: local stub server; no network, no provider message.
         run: bash .github/scripts/egress-preflight-edge.test.sh
 
+      - name: Self-test session-DB 403 fallback
+        # R3564: when the live probe is inconclusive, a REAL provider.auth 403
+        # created after this watcher started (session DB timestamp) still counts.
+        # Offline: temp sqlite DB; no network, no provider message.
+        run: bash .github/scripts/egress-auth-db.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

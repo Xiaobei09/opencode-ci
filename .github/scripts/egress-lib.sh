@@ -955,3 +955,50 @@ egress_edge_probe_verdict() {
     *)   printf 'ok' ;;
   esac
 }
+
+# egress_auth_db_recent_403 <db> <since-ms> [limit]
+# Count (bounded by <limit>) of REAL provider.auth 403 messages created at or
+# after <since-ms>. The session DB row keeps the original event timestamp, so a
+# TUI repaint of an older 403 card cannot match (R3074's stale-screen trap).
+# Prints 0 when the DB or sqlite3 is unavailable; never fails the caller.
+egress_auth_db_recent_403() {
+  local db="$1" since="${2:-0}" limit="${3:-1}" out=""
+  # Fail closed: malformed bounds must never widen the query into "everything".
+  case "$since" in ''|*[!0-9]*) printf '0'; return 0 ;; esac
+  case "$limit" in ''|*[!0-9]*|0) printf '0'; return 0 ;; esac
+  [ -f "$db" ] || { printf '0'; return 0; }
+  command -v sqlite3 >/dev/null 2>&1 || { printf '0'; return 0; }
+  out=$(sqlite3 -readonly "$db" \
+    "select count(*) from (select 1 from session_message where time_created >= $since and data like '%\"type\":\"provider.auth\"%' and data like '%\"status\":403%' limit $limit);" \
+    2>/dev/null || true)
+  case "$out" in ''|*[!0-9]*) out=0 ;; esac
+  printf '%s' "$out"
+}
+
+# egress_auth_db_verdict <count> <min>
+# Pure decision: a fresh real 403 row proves the exit is blocked even when the
+# live probe is inconclusive (path-scoped rule or a probe-specific blind spot).
+egress_auth_db_verdict() {
+  local count="${1:-0}" min="${2:-1}"
+  case "$count" in ''|*[!0-9]*) count=0 ;; esac
+  case "$min" in ''|*[!0-9]*|0) min=1 ;; esac
+  if [ "$count" -ge "$min" ]; then printf 'blocked'; else printf 'not-confirmed'; fi
+}
+
+# egress_auth_db_confirmed <db> <watch-started-epoch-s> [now] [window-s] [min]
+# True when a real provider.auth 403 was created after BOTH the watcher start
+# and the sliding window. The watcher-start floor is what makes this safe for a
+# hot restart: a resume repaint of a 403 that predates this watcher can never
+# match, while a fresh 403 emitted during this run does.
+egress_auth_db_confirmed() {
+  local db="$1" watch_started="${2:-0}" now="${3:-$(egress_now)}" window="${4:-300}" min="${5:-1}"
+  local since floor count
+  case "$watch_started" in ''|*[!0-9]*) watch_started=0 ;; esac
+  case "$now" in ''|*[!0-9]*) now=$(egress_now) ;; esac
+  case "$window" in ''|*[!0-9]*) window=300 ;; esac
+  since=$(( watch_started * 1000 ))
+  floor=$(( (now - window) * 1000 ))
+  [ "$floor" -gt "$since" ] && since="$floor"
+  count=$(egress_auth_db_recent_403 "$db" "$since" "$min")
+  [ "$(egress_auth_db_verdict "$count" "$min")" = "blocked" ]
+}
