@@ -56,7 +56,9 @@ printf 'sk-SECRET1234567890 and bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA and 
 printf 'bridge generation line\n' > "$RT/v2plugin.log"
 printf 'old archive\n' | gzip -c > "$H/.opencode/log-archive/v2plugin-old.log.gz"
 printf 'connect 2026-12-09T14:49:19Z target=opencode.ai:443\n' > "$RT/egress/proxy.log"
+printf 'watch start run_log=...\n' > "$RT/egress/watch.log"
 printf 'rotate: switched to relay 1.2.3.4\n' > "$RT/egress/hot-switch.log"
+printf 'timestamp=2026-12-09T15:18:44.413Z level=DEBUG host stdout line\n' > "$RT/opencode-run.log"
 printf 'file=gap-x verdict=inflight\n' > "$RT/step-gap/summary.log"
 printf '14:42:30 session=ses_a seq=1 step-gap\n' > "$RT/step-gap/index.log"
 printf 'session=ses_a seq=1 reason=step-gap\n' > "$RT/step-gap/gap-ses_a-1-1.txt"
@@ -68,9 +70,10 @@ ck "打包上传成功退出 0" "$( [ "$rc" -eq 0 ] && echo 0 || echo 1 )"
 ARCHIVE=$(ls "$OUT"/logs-*.tar.zst 2>/dev/null | head -1)
 ck "生成 logs-*.tar.zst" "$( [ -n "$ARCHIVE" ] && echo 0 || echo 1 )"
 MEMBERS=$(zstd -dc "$ARCHIVE" 2>/dev/null | tar -tf - 2>/dev/null | sort)
-for m in host/opencode.log bridge/v2plugin.log bridge/log-archive/v2plugin-old.log.gz \
-         egress/proxy.log egress/hot-switch.log step-gap/summary.log \
-         step-gap/index.log step-gap/gap-ses_a-1-1.txt meta.json; do
+for m in host/opencode.log host/opencode-run.log bridge/v2plugin.log \
+         bridge/log-archive/v2plugin-old.log.gz egress/proxy.log egress/watch.log \
+         egress/hot-switch.log step-gap/summary.log step-gap/index.log \
+         step-gap/gap-ses_a-1-1.txt meta.json; do
   ck "归档包含 $m" "$( printf '%s\n' "$MEMBERS" | grep -qxF "./$m" && echo 0 || echo 1 )"
 done
 EX="$TD/x"; mkdir -p "$EX"

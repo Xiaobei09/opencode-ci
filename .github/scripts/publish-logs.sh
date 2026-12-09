@@ -11,9 +11,11 @@
 #
 # 采集范围（存在才打包）：
 #   host/opencode.log            宿主日志（logging.ts 已在 50MB 处就地裁剪）
+#   host/opencode-run.log        宿主 --print-logs 的 stdout/stderr（崩溃栈）
 #   bridge/v2plugin.log          当前代桥日志
 #   bridge/log-archive/*.gz      历史代桥日志
 #   egress/proxy.log             出口代理连接日志
+#   egress/watch.log             出口监督器日志（轮换/配额/无进展看门狗）
 #   egress/hot-switch.log        出口轮换日志
 #   step-gap/*                   R3520 空档现场（summary/index/captures）
 #
@@ -66,11 +68,13 @@ add() {  # add <src> <rel>
 }
 
 add "$HOME_DIR/.local/share/opencode/log/opencode.log" host/opencode.log
+add "$RT/opencode-run.log" host/opencode-run.log
 add "${V2PLUGIN_LOG:-/tmp/opencode/v2plugin.log}" bridge/v2plugin.log
 for f in "$HOME_DIR"/.opencode/log-archive/*.gz; do
   [ -s "$f" ] && add "$f" "bridge/log-archive/$(basename "$f")"
 done
 add "$RT/egress/proxy.log" egress/proxy.log
+add "$RT/egress/watch.log" egress/watch.log
 add "$RT/egress/hot-switch.log" egress/hot-switch.log
 add "$RT/step-gap/summary.log" step-gap/summary.log
 add "$RT/step-gap/index.log" step-gap/index.log
