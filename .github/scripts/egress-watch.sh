@@ -240,18 +240,36 @@ drain_before_stop() {
 # running and the machine-wide pattern must NOT be used. Only a legacy run (no
 # file), where an old host could still be alive, keeps the fallback.
 kill_host() {
-  local sig="${1:-TERM}" pid="" child=""
+  local sig="${1:-TERM}" pid="" child="" pid_st="" child_st="" now="" acted=0
   if [ -f "$HOST_PID_FILE" ]; then
-    read -r pid child < "$HOST_PID_FILE" 2>/dev/null || true
+    read -r pid child pid_st child_st < "$HOST_PID_FILE" 2>/dev/null || true
     case "$pid" in ''|0|*[!0-9]*) pid="" ;; esac
     case "$child" in ''|0|*[!0-9]*) child="" ;; esac
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      # child first (the real host), then the `timeout` wrapper that owns it
-      [ -n "$child" ] && { kill "-$sig" "$child" 2>/dev/null || true; }
-      kill "-$sig" "$pid" 2>/dev/null || true
-      return 0
+    case "$pid_st" in ''|0|*[!0-9]*) pid_st="" ;; esac
+    case "$child_st" in ''|0|*[!0-9]*) child_st="" ;; esac
+    # R3571: a recorded pid can be recycled by an unrelated process before the
+    # stop is delivered. Whoever owns the pid now must not be signalled. The
+    # kernel start time identifies one specific incarnation; with no recorded
+    # time (legacy two-field record) fall back to the old, time-blind behaviour.
+    if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
+      now=$(egress_pid_start_time "$child")
+      if [ -n "$child_st" ] && [ -n "$now" ] && [ "$now" != "$child_st" ]; then
+        log "recorded child pid $child was reused (start $now != $child_st); not signalling it"
+      else
+        kill "-$sig" "$child" 2>/dev/null || true
+        acted=1
+      fi
     fi
-    log "host record $HOST_PID_FILE has no live pid; skipping pattern kill"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      now=$(egress_pid_start_time "$pid")
+      if [ -n "$pid_st" ] && [ -n "$now" ] && [ "$now" != "$pid_st" ]; then
+        log "recorded wrapper pid $pid was reused (start $now != $pid_st); not signalling it"
+      else
+        kill "-$sig" "$pid" 2>/dev/null || true
+        acted=1
+      fi
+    fi
+    [ "$acted" = 1 ] || log "host record $HOST_PID_FILE has no live pid; skipping pattern kill"
     return 0
   fi
   log "host record missing; legacy fallback to pattern kill"

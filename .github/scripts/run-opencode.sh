@@ -69,7 +69,7 @@ mkdir -p "$EGRESS_DIR"
 # no recorded pid is alive, nothing of this round is running, so it must not
 # fall back to the machine-wide pattern match. Only a legacy watcher started by
 # a pre-R3569 run-opencode.sh sees no file at all.
-printf '0 0\n' > "$EGRESS_DIR/host.pid"
+printf '0 0 0 0\n' > "$EGRESS_DIR/host.pid"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=hot-switch-reason.sh
 . "$SCRIPT_DIR/hot-switch-reason.sh"
@@ -793,6 +793,19 @@ else
       sleep 0.2
     done
     printf '%s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-}" > "$EGRESS_DIR/host.pid"
+    # R3571: also record each pid's kernel start time so a recycled pid is never
+    # signalled. Sourced in a subshell because egress-lib.sh sets `-u` and this
+    # step intentionally runs under set +e with optional variables.
+    host_start_time() {
+      ( . "$SCRIPT_DIR/egress-lib.sh" >/dev/null 2>&1; egress_pid_start_time "$1" )
+    }
+    # 0 is the "none" placeholder: `read` collapses blank fields, so an empty
+    # child would shift the start times into the wrong columns.
+    host_st=$(host_start_time "$HOST_WRAPPER_PID")
+    child_st=0
+    [ -n "${HOST_PID:-}" ] && child_st=$(host_start_time "$HOST_PID")
+    printf '%s %s %s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-0}" \
+      "${host_st:-0}" "${child_st:-0}" > "$EGRESS_DIR/host.pid"
     OPENCODE_STARTED_AT=$(date +%s)
     # R3570: supervise the watcher for the whole host lifetime, not just startup.
     HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" "$EGRESS_DIR/stop")

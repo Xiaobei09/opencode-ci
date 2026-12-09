@@ -18,6 +18,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WATCH="$HERE/egress-watch.sh"
 RUN_OPENCODE="$HERE/run-opencode.sh"
+# shellcheck source=egress-lib.sh
+. "$HERE/egress-lib.sh"
 WF="$(cd "$HERE/../.." && pwd)/.github/workflows/iterate.yml"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
@@ -69,6 +71,25 @@ ck "unrecorded host with the same argv survives" "$(alive "$f2" && echo 0 || ech
 ck "pid path does not fall back to the pattern" \
   "$([ ! -f "$tmp/pkill.log" ] && echo 0 || echo 1)"
 
+# --- R3571: the recorded start time must match before anything is signalled --
+f3=$(start_fake_host); fakes="$fakes $f3"
+sleep 0.3
+printf '%s 0 %s 0\n' "$f3" "$(egress_pid_start_time "$f3")" > "$HOST_PID_FILE"
+kill_host TERM
+sleep 0.4
+ck "matching start time still stops the recorded host" \
+  "$(! alive "$f3" && echo 0 || echo 1)"
+
+f4=$(start_fake_host); fakes="$fakes $f4"
+sleep 0.3
+printf '%s 0 %s 0\n' "$f4" "$(( $(egress_pid_start_time "$f4") + 1 ))" > "$HOST_PID_FILE"
+kill_host TERM
+sleep 0.4
+ck "recycled pid with a different start time survives" \
+  "$(alive "$f4" && echo 0 || echo 1)"
+ck "recycled pid is named in the log" \
+  "$(grep -qF 'was reused' "$tmp/watch.log" 2>/dev/null && echo 0 || echo 1)"
+
 # --- recorded host, KILL escalation -----------------------------------------
 printf '%s\n' "$f2" > "$HOST_PID_FILE"
 kill_host KILL
@@ -88,7 +109,7 @@ ck "dead recorded host is logged, not silently ignored" \
   "$(grep -qF 'has no live pid' "$tmp/watch.log" 2>/dev/null && echo 0 || echo 1)"
 
 # --- the startup placeholder (0 0) behaves exactly the same -----------------
-printf '0 0\n' > "$HOST_PID_FILE"
+printf '0 0 0 0\n' > "$HOST_PID_FILE"
 : > "$tmp/pkill.log"
 kill_host KILL
 sleep 0.2
@@ -106,6 +127,8 @@ ck "legacy run without a record file falls back to the pattern" \
 # --- wiring locks ------------------------------------------------------------
 ck "run-opencode records the host pid file" \
   "$(grep -qF '"$EGRESS_DIR/host.pid"' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "run-opencode records kernel start times with the pids" \
+  "$(grep -qF 'host_start_time "$HOST_WRAPPER_PID"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "run-opencode records both wrapper and child pid" \
   "$(grep -qF 'printf '\''%s %s\n'\'' "$HOST_WRAPPER_PID"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "watcher stop path uses kill_host instead of raw pkill" \

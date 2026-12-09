@@ -1019,3 +1019,20 @@ egress_auth_status_from_line() {
     *) : ;;
   esac
 }
+
+# egress_pid_start_time <pid>
+# Print the kernel start time of <pid> (field 22 of /proc/<pid>/stat), which is
+# unique per incarnation: a recycled pid has a different value. Empty when the
+# pid is empty/0/non-numeric, /proc is unavailable, or the field cannot be read,
+# so callers stay fail-closed instead of killing a process they cannot identify.
+# The comm field can contain spaces and parentheses, so cut through the LAST `)`;
+# the remaining fields start at kernel field 3 (state), making starttime the 20th.
+egress_pid_start_time() {
+  local pid="${1:-}" stat rest
+  case "$pid" in ''|0|*[!0-9]*) return 0 ;; esac
+  stat=$(cat "/proc/$pid/stat" 2>/dev/null) || return 0
+  rest=${stat##*\)}
+  # shellcheck disable=SC2086  # intentional field split of the fixed-width tail
+  set -- $rest
+  printf '%s' "${20:-}"
+}
