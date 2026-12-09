@@ -47,7 +47,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("content-length", "0")
         self.end_headers()
     def do_POST(self):
-        if self.path.endswith("/blocked"):
+        if self.path.endswith("/blocked") or self.path.endswith("/incident-inference"):
             self._handle(403)
         elif self.path.endswith("/healthy"):
             self._handle(400)
@@ -57,6 +57,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.endswith("/blocked"):
             self._handle(403)
         else:
+            # R3562 incident shape: Cloudflare's edge rule is path-scoped, so the
+            # legacy `/zen/v1/models` probe answers 200 from a blocked exit.
             self._handle(200)
     def log_message(self, *a):
         pass
@@ -85,6 +87,24 @@ ck "stub 400 (zero-message healthy): probe returns 400" "$([ "$healthy" = "400" 
 ck "stub 400: verdict=not-confirmed" "$([ "$(egress_auth_probe_verdict "$healthy")" = "not-confirmed" ] && echo 0 || echo 1)"
 ck "empty/none verdict=not-confirmed" "$([ "$(egress_auth_probe_verdict "")" = "not-confirmed" ] && echo 0 || echo 1)"
 ck "404 verdict=not-confirmed" "$([ "$(egress_auth_probe_verdict 404)" = "not-confirmed" ] && echo 0 || echo 1)"
+
+# R3562 incident shape (2026-12-09 02:36): the SAME exit answers 200 on the
+# legacy `/zen/v1/models` path but 403 on the inference path. The old probe
+# therefore said "not-confirmed" and the round never switched; the inference
+# probe must say "blocked". This is the regression that ties the test to the
+# real incident instead of only testing the stub in isolation.
+legacy=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 --noproxy '' \
+  -x "http://127.0.0.1:$port" "http://127.0.0.1:$port/zen/v1/models" 2>/dev/null)
+ck "incident: legacy models probe still sees 200 on a blocked exit" \
+  "$([ "$legacy" = "200" ] && echo 0 || echo 1)"
+ck "incident: legacy 200 would keep the exit (old bug reproduced)" \
+  "$([ "$(egress_auth_probe_verdict "$legacy")" = "not-confirmed" ] && echo 0 || echo 1)"
+export EGRESS_AUTH_PROBE_URL="http://127.0.0.1:$port/incident-inference"
+incident=$(egress_auth_probe_code)
+ck "incident: inference probe sees the same exit as 403" \
+  "$([ "$incident" = "403" ] && echo 0 || echo 1)"
+ck "incident: inference 403 -> verdict=blocked (exit switches)" \
+  "$([ "$(egress_auth_probe_verdict "$incident")" = "blocked" ] && echo 0 || echo 1)"
 
 # Request shape: POST with the zero-message body, through the proxy port.
 line=$(grep -F '/healthy' "$REQ_LOG" | tail -1)
