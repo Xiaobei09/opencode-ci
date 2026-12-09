@@ -82,6 +82,44 @@ env:
   CI_RECOVERY: ${{ github.event.inputs.recovery == 'true' && '1' || '0' }}
 
 jobs:
+  preflight:
+    # R3574: a run queued on an older main would burn a full round on stale
+    # scripts. Decide BEFORE the round (and before the lock): run on the tip,
+    # stay idle when a successor already exists, or dispatch one replacement at
+    # main. Every failure path fails OPEN by running the round -- a guard that
+    # stops the loop is worse than the waste it prevents.
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Check out guard script
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Stale commit check
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SMOKE: ${{ github.event.inputs.smoke }}
+          GUARD_OUT: ${{ runner.temp }}/stale-run-guard.out
+        run: |
+          set -uo pipefail
+          verdict="run=true"
+          if [ -f .github/scripts/stale-run-guard.sh ]; then
+            bash .github/scripts/stale-run-guard.sh || true
+            [ -f "$GUARD_OUT" ] && verdict=$(cat "$GUARD_OUT")
+          else
+            echo "::warning::stale-run-guard.sh unavailable; running the round (fail-open)"
+          fi
+          case "$verdict" in
+            run=true|run=false) : ;;
+            *) verdict="run=true" ;;
+          esac
+          echo "stale-run-guard verdict: $verdict"
+          echo "$verdict" >> "$GITHUB_OUTPUT"
+
   iterate:
     # R2513: manual dispatch ALWAYS runs, even when the loop is paused — that
     # is the only way the Resume step below can clear CI_LOOP_PAUSED. The
@@ -89,7 +127,10 @@ jobs:
     # dispatches while paused, so nothing ever cleared the flag: infinite skip.
     # Schedule still respects pause (must not auto-revive a stopped loop).
     # smoke always runs.
-    if: github.event.inputs.smoke == 'true' || github.event_name == 'workflow_dispatch' || vars.CI_LOOP_PAUSED != 'true'
+    needs: preflight
+    # R3574: gate on "not false" rather than "is true": a preflight that never
+    # produced a verdict (runner failure, cancelled job) must fail OPEN.
+    if: needs.preflight.outputs.run != 'false' && (github.event.inputs.smoke == 'true' || github.event_name == 'workflow_dispatch' || vars.CI_LOOP_PAUSED != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -251,6 +292,12 @@ jobs:
         # R3573: a test script that is not registered never runs in CI. Offline
         # and pure: compares .github/scripts/*.test.sh with this workflow.
         run: bash .github/scripts/test-registry.test.sh
+
+      - name: Self-test stale-run guard
+        # R3574: the guard decides whether a round may start; a wrong verdict
+        # either wastes a round on old code or stops the loop. Offline with a
+        # fake gh: tip/successor/dispatch-failure/smoke/fail-open.
+        run: bash .github/scripts/stale-run-guard.test.sh
 
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
