@@ -378,6 +378,12 @@ jobs:
         # pruned refs, DB rollback, and the broken-alternate boot race.
         run: bash .github/scripts/pin-snapshot-refs.test.sh
 
+      - name: Self-test clean recovery mode
+        # R3582: last-resort recovery deletes the DB/snapshots and empties the
+        # targets dir with no undo. Real HOME/sqlite/targets; asserts the halt
+        # union, request fields, filesystem effects, idempotency and overrides.
+        run: bash .github/scripts/prepare-recovery.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
