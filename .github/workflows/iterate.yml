@@ -366,6 +366,12 @@ jobs:
         # synthetic DB; also gates the always-on debug launch wiring.
         run: bash .github/scripts/step-gap-probe.test.sh
 
+      - name: Self-test baseline rebuild guards
+        # R3580: the only script that rm -rf's a working tree and force-pushes
+        # main, reached under `if: always()` even when the clone failed. Guards
+        # are proven by effect against throwaway git repos and a bare remote.
+        run: bash .github/scripts/rebuild-baseline.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
