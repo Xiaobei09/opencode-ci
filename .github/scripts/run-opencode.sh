@@ -747,8 +747,22 @@ else
     RC=124
   else
     say "opencode attempt: remaining=${RUN_REMAIN}s (deadline=$RUN_OPENCODE_DEADLINE)"
+    # R3567: run the host in the background only to record its pid. Watchers
+    # used to stop it with `pkill -f 'opencode --standalone'`, which matches any
+    # such host on the machine (2026-12-09: a sibling test killed the live round
+    # that way). The wrapper pid races the child for a moment; record both, and
+    # the watcher reaps by pid with the pattern as a last-resort fallback.
     TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
-      opencode "${ARGS[@]}" "$WORK_DIR" --print-logs --log-level "$OPENCODE_LOG_LEVEL" </dev/null >>"$RUN_LOG" 2>&1
+      opencode "${ARGS[@]}" "$WORK_DIR" --print-logs --log-level "$OPENCODE_LOG_LEVEL" </dev/null >>"$RUN_LOG" 2>&1 &
+    HOST_WRAPPER_PID=$!
+    HOST_PID=""
+    for _ in $(seq 1 10); do
+      HOST_PID=$(pgrep -P "$HOST_WRAPPER_PID" 2>/dev/null | head -1 || true)
+      [ -n "$HOST_PID" ] && break
+      sleep 0.2
+    done
+    printf '%s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-}" > "$EGRESS_DIR/host.pid"
+    wait "$HOST_WRAPPER_PID"
     RC=$?
   fi
 fi

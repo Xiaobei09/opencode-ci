@@ -53,6 +53,8 @@ PLUGIN_LOG="${3:-${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}}"
 mkdir -p "$EGRESS_STATE_DIR"
 WATCH_LOG="$EGRESS_STATE_DIR/watch.log"
 STOP_FILE="$EGRESS_STATE_DIR/stop"
+# R3567: pid/pgid of the host THIS round started, written by run-opencode.sh.
+HOST_PID_FILE="$EGRESS_STATE_DIR/host.pid"
 # R2884: a hot egress switch restarts only the OpenCode process; keep the
 # previous attempts' watch evidence instead of truncating it. The new watcher
 # starts tailing at EOF (EGRESS_WATCH_TAIL_FROM_END=1) so old quota lines are
@@ -229,6 +231,29 @@ drain_before_stop() {
   done
 }
 
+# R3567: stop the host this round started, not "any host on the machine".
+# `pkill -f 'opencode --standalone'` matched an unrelated host and killed it
+# (2026-12-09: a sibling test's watcher killed the live round, which then ended
+# with rc=143 and a misleading deadline message). Prefer the pid recorded by
+# run-opencode.sh; fall back to the pattern only when there is no live pid.
+kill_host() {
+  local sig="${1:-TERM}" pid="" child=""
+  if [ -f "$HOST_PID_FILE" ]; then
+    read -r pid child < "$HOST_PID_FILE" 2>/dev/null || true
+    case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+    case "$child" in ''|*[!0-9]*) child="" ;; esac
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      # child first (the real host), then the `timeout` wrapper that owns it
+      [ -n "$child" ] && { kill "-$sig" "$child" 2>/dev/null || true; }
+      kill "-$sig" "$pid" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  # No live recorded host (old watcher, crash before the file existed): keep the
+  # historical pattern so the round still cannot deadlock.
+  pkill "-$sig" -f 'opencode --standalone' 2>/dev/null || true
+}
+
 stop_run() {
   local why="${1:-three consecutive egress failures}"
   log "STOP: $why"
@@ -236,9 +261,9 @@ stop_run() {
   drain_before_stop
   # Kill the long-lived interactive OpenCode process, not zengate's private
   # `opencode serve` backend (which has no --standalone flag).
-  pkill -TERM -f 'opencode --standalone' 2>/dev/null || true
+  kill_host TERM
   sleep 2
-  pkill -KILL -f 'opencode --standalone' 2>/dev/null || true
+  kill_host KILL
   exit 0
 }
 
@@ -254,9 +279,9 @@ stop_run_no_progress() {
   log "STOP: $why"
   printf '%s\n' "$why" > "$STOP_FILE"
   drain_before_stop
-  pkill -TERM -f 'opencode --standalone' 2>/dev/null || true
+  kill_host TERM
   sleep 2
-  pkill -KILL -f 'opencode --standalone' 2>/dev/null || true
+  kill_host KILL
 }
 
 cleanup_no_progress() {

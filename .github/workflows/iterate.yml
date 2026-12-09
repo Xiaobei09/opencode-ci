@@ -234,6 +234,13 @@ jobs:
         # run against a temp log, no network.
         run: bash .github/scripts/egress-auth-401.test.sh
 
+      - name: Self-test host-kill scope
+        # R3567: the watcher must stop only the host this round started; a raw
+        # `pkill -f opencode --standalone` can kill an unrelated host on the
+        # machine (2026-12-09: a sibling test killed the live round). Offline:
+        # decoy processes + a recording pkill shim.
+        run: bash .github/scripts/egress-host-kill.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
