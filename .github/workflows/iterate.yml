@@ -395,6 +395,12 @@ jobs:
         # union, request fields, filesystem effects, idempotency and overrides.
         run: timeout 900 bash .github/scripts/prepare-recovery.test.sh
 
+      - name: Self-test asset fetcher
+        # R3585: the restore downloader. Range arithmetic, reassembly order,
+        # size check, atomic publish and the single-stream fallback are proven
+        # against a fake gh + fake curl; a truncated asset must never surface.
+        run: timeout 900 bash .github/scripts/fetch-asset.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
