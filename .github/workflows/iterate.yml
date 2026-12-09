@@ -323,6 +323,11 @@ jobs:
         # disabled must all stop, with the probe server always torn down.
         run: bash .github/scripts/egress-quota-probe.test.sh
 
+      - name: Self-test rollover/stop gate
+        # R3577: a request for a stopped/halted/offline bot must not suppress
+        # quota-tail recovery or the loop pause; fake HOME, real JSON readers.
+        run: bash .github/scripts/rollover-pending.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
