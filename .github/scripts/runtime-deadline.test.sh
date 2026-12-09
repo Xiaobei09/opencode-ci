@@ -171,26 +171,32 @@ grep -qF 'HOT_SWITCH_GATE_MARGIN}s, deadline=$RUN_OPENCODE_DEADLINE); falling ba
 grep -qF 'rm -f "$EGRESS_DIR/hot-switch.request"' "$SCRIPT"
 ck "R2945: 时间不足分支记录回落原因并清理未消费请求" $?
 
-# R3566: 124（内部截止）与 137/143（外部信号）必须分开判定，日志不能混为一谈。
+# R3566/R3567: 124（内部截止）与外部终止必须分开判定，日志不能混为一谈。
+# uutils timeout 0.10.0 对「自己的截止」和「子进程被它管理的 TERM 杀掉」都返回
+# 124，所以判据需要 elapsed/remaining 一起看：只有真的跑满了剩余时间才算到期。
 extract_rc_class() { sed -n '/^exit_rc_class()/,/^}/p' "$SCRIPT"; }
 RC_CLASS=$(extract_rc_class)
 if [ -z "$RC_CLASS" ]; then
   ck "R3566: run-opencode 提供 exit_rc_class 判据" 1
 else
   eval "$RC_CLASS"
-  [ "$(exit_rc_class 124)" = "deadline" ]; ck "R3566: rc=124 归为内部截止" $?
-  [ "$(exit_rc_class 143)" = "signal" ];   ck "R3566: rc=143 归为外部信号" $?
-  [ "$(exit_rc_class 137)" = "signal" ];   ck "R3566: rc=137 归为外部信号" $?
-  [ "$(exit_rc_class 0)" = "failure" ];    ck "R3566: rc=0 不归为边界" $?
+  [ "$(exit_rc_class 124 600 600)" = "deadline" ];      ck "R3567: 跑满剩余时间的 124 归为内部截止" $?
+  [ "$(exit_rc_class 124 60 20851)" = "external" ];     ck "R3567: 60 秒就结束的 124 不再误报到期" $?
+  [ "$(exit_rc_class 143 60 20851)" = "external" ];     ck "R3566: rc=143 归为外部信号" $?
+  [ "$(exit_rc_class 137 60 20851)" = "external" ];     ck "R3566: rc=137 归为外部信号" $?
+  [ "$(exit_rc_class 124 0 0)" = "deadline" ];          ck "R3567: 启动前已到期仍记到期" $?
+  [ "$(exit_rc_class 0 10 600)" = "failure" ];          ck "R3566: rc=0 不归为边界" $?
 fi
-grep -qF 'opencode was terminated by a signal' "$SCRIPT"
-ck "R3566: 信号终止单独记日志" $?
+grep -qF 'opencode ended before its deadline' "$SCRIPT"
+ck "R3566: 提前终止单独记日志" $?
 grep -qF 'signal_stop=true' "$SCRIPT"
-ck "R3566: 信号终止暴露 signal_stop 输出" $?
-grep -qF '::warning::opencode was terminated by a signal' "$SCRIPT"
-ck "R3566: 信号终止在 Actions 摘要里显式告警" $?
-grep -qF 'case "$(exit_rc_class "$RC")" in' "$SCRIPT"
-ck "R3566: 收尾分支按 exit_rc_class 分流" $?
+ck "R3566: 提前终止暴露 signal_stop 输出" $?
+grep -qF '::warning::opencode ended before its deadline' "$SCRIPT"
+ck "R3566: 提前终止在 Actions 摘要里显式告警" $?
+grep -qF 'case "$(exit_rc_class "$RC" "${OPENCODE_ELAPSED:-0}" "${RUN_REMAIN:-0}")" in' "$SCRIPT"
+ck "R3567: 收尾分支按 exit_rc_class + 实际运行时长分流" $?
+grep -qF 'OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))' "$SCRIPT"
+ck "R3567: 记录 opencode 实际运行秒数" $?
 
 if [ "$fail" -eq 0 ]; then
   echo "runtime-deadline: PASS ($total checks)"

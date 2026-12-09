@@ -31,7 +31,11 @@ GRACE_SECONDS="${STOP_STALE_BRIDGES_GRACE:-5}"
 # still be in its pre-lock squash check, so wait for the process, not just the
 # lock. If the child was killed with its parent, no owner remains: remove the
 # orphaned lock so both run-end attempts are not rejected with rc=75.
-ENV_SYNC_PATTERN='(^|/)env-sync\.sh( |$)'
+# Test hook (same spirit as STOP_STALE_BRIDGES_NAMES): scope the liveness probe
+# to the sandbox. Without it the offline test sees any real `env-sync.sh` on the
+# machine -- e.g. the live round's interval push -- and reports "still running"
+# for a lock that belongs to nobody, which is a false failure (2026-12-09).
+ENV_SYNC_PATTERN="${STOP_STALE_BRIDGES_ENV_SYNC_MATCH:-(^|/)env-sync\.sh( |\$)}"
 env_sync_alive() { pgrep -f "$ENV_SYNC_PATTERN" >/dev/null 2>&1; }
 settle_env_sync() {
   local work lock grace deadline

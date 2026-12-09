@@ -742,6 +742,10 @@ else
   # R2940：无论是否显式 BUDGET，都只跑绝对截止时间内剩下的秒数。热切换 exec
   # 后不会重置；剩余时间用尽时按预算到期的正常轮次收尾，不硬杀 job。
   RUN_REMAIN=$(remaining_seconds)
+  # R3567: how long the host actually ran. `timeout` reports 124 both for its
+  # own deadline and for a child that died from the signal it manages, so the
+  # exit code alone cannot tell "deadline" from "killed early".
+  OPENCODE_ELAPSED=0
   if [ "$RUN_REMAIN" -le 0 ]; then
     say "absolute run deadline already reached before opencode start; ending this round normally"
     RC=124
@@ -762,8 +766,10 @@ else
       sleep 0.2
     done
     printf '%s %s\n' "$HOST_WRAPPER_PID" "${HOST_PID:-}" > "$EGRESS_DIR/host.pid"
+    OPENCODE_STARTED_AT=$(date +%s)
     wait "$HOST_WRAPPER_PID"
     RC=$?
+    OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))
   fi
 fi
 # ── R2895/R3470/R3477: hot-switch start/completion cards ─────────────────
@@ -1296,34 +1302,43 @@ else
   echo "no plugin log"
 fi
 echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
-# R3566: separate the internal `timeout` (124) from an EXTERNAL kill
-# (137=SIGKILL / 143=SIGTERM: job cancel, OOM killer, a sibling pkill). Both
-# end the round normally, but the old code printed "hit the absolute run
-# deadline" for all three. On 2026-12-09 three rounds were killed by a sibling
-# test's `pkill -f 'opencode --standalone'` while the log claimed the deadline
-# had been reached, so the operator had to dig through the run to find out.
+# R3566/R3567: separate the internal `timeout` deadline from an EXTERNAL kill.
+# uutils `timeout` 0.10.0 returns 124 in BOTH cases: its own deadline expired,
+# or the child died from the TERM it manages (verified 2026-12-09: killing the
+# child alone still yields 124). So the exit code needs the elapsed/remaining
+# pair; only a host that actually consumed its remaining seconds hit the
+# deadline. 137=SIGKILL / 143=SIGTERM wrapper (job cancel, OOM, sibling pkill).
 exit_rc_class() {
-  case "${1:-}" in
-    124) printf 'deadline' ;;
-    137|143) printf 'signal' ;;
+  local rc="${1:-}" elapsed="${2:-0}" remain="${3:-0}"
+  case "$rc" in
+    124)
+      if [ "$remain" -le 0 ] 2>/dev/null || [ "$elapsed" -ge $((remain - 5)) ] 2>/dev/null; then
+        printf 'deadline'
+      else
+        printf 'external'
+      fi
+      ;;
+    137|143) printf 'external' ;;
     *) printf 'failure' ;;
   esac
 }
-case "$(exit_rc_class "$RC")" in
+case "$(exit_rc_class "$RC" "${OPENCODE_ELAPSED:-0}" "${RUN_REMAIN:-0}")" in
   deadline)
     # R2618/R2940: an explicit budget or the internal safety deadline is a
     # deliberate round boundary, not a failed 429 round: end normally and
     # let the relay policy start the next round. It must never reach the job
     # timeout-minutes: 360 hard cap.
-    echo "opencode hit the absolute run deadline (budget=$BUDGET, deadline=$RUN_OPENCODE_DEADLINE); ending this round normally."
+    echo "opencode hit the absolute run deadline (budget=$BUDGET, deadline=$RUN_OPENCODE_DEADLINE, ran=${OPENCODE_ELAPSED:-0}s of ${RUN_REMAIN:-0}s); ending this round normally."
     echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
     exit 0
     ;;
-  signal)
-    # Not our deadline: something outside the round killed the host. Keep the
-    # same normal-boundary relay policy, but say what really happened.
-    echo "::warning::opencode was terminated by a signal (rc=$RC, deadline=$RUN_OPENCODE_DEADLINE); the internal deadline was NOT reached"
-    echo "opencode was terminated by a signal (rc=$RC, budget=$BUDGET, deadline=$RUN_OPENCODE_DEADLINE); ending this round normally."
+  external)
+    # Not our deadline: something outside the round killed the host (a stop
+    # marker drain, `kill_host`, a sibling pkill, job cancel, the OOM killer).
+    # Keep the same normal-boundary relay policy, but say what really happened
+    # so a 60-second round is never again reported as "hit the deadline".
+    echo "::warning::opencode ended before its deadline (rc=$RC, ran=${OPENCODE_ELAPSED:-0}s of ${RUN_REMAIN:-0}s, deadline=$RUN_OPENCODE_DEADLINE); the internal deadline was NOT reached"
+    echo "opencode ended before its deadline (rc=$RC, budget=$BUDGET, ran=${OPENCODE_ELAPSED:-0}s of ${RUN_REMAIN:-0}s); ending this round normally."
     echo "budget_timeout=true" >> "$GITHUB_OUTPUT"
     echo "signal_stop=true" >> "$GITHUB_OUTPUT"
     exit 0

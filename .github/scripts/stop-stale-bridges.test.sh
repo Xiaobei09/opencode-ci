@@ -13,6 +13,10 @@ SCRIPT="$HERE/stop-stale-bridges.sh"
 TD="$(mktemp -d "${TMPDIR:-/tmp}/ssb-test.XXXXXX")"
 # Never inspect or remove the real bridge's push lock from this test.
 export ENV_SYNC_DIR="$TD/env-sync"
+# Scope the liveness probe to this sandbox: every decoy below runs
+# $TD/env-sync.sh, while a real env-sync.sh on the machine (the live round's
+# interval push) must never be mistaken for the sandbox's lock owner.
+export STOP_STALE_BRIDGES_ENV_SYNC_MATCH="$TD/env-sync\.sh( |$)"
 PIDS=""
 cleanup() {
   for pid in $PIDS; do
