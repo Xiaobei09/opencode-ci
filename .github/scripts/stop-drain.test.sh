@@ -89,13 +89,18 @@ printf '%s\n' 'junk' > "$HOME/.config/opencode/unrelated.json"
 ck "only tg-chats* files are read" "$([ "$(pending)" = 1 ] && echo 0 || echo 1)"
 
 # ----------------------------------------------------------- drain behaviour
-drain() { # env STOP_DRAIN_MAX/MIN/POLL prepared by caller; sets RC, ELAPSED
-  local start end
+drain() { # env STOP_DRAIN_MAX/MIN/POLL prepared by caller; sets RC, ELAPSED, ELAPSED_MS
+  local start end start_ns end_ns
   start=$(date +%s)
+  start_ns=$(date +%s%N)
   timeout 20 bash -c '. "$1"; drain_before_stop' _ "$LIB" >/dev/null 2>&1
   RC=$?
   end=$(date +%s)
+  end_ns=$(date +%s%N)
   ELAPSED=$(( end - start ))
+  # R3686：MAX=0/非数字 MAX 在任何 sleep 之前返回；秒级 ELAPSED 仍可能因为
+  # 起止跨秒而变成 1。即时性用毫秒判定，避免整点边界上的假红。
+  ELAPSED_MS=$(( (end_ns - start_ns) / 1000000 ))
 }
 
 fixture
@@ -103,7 +108,7 @@ STOP_DRAIN_MAX=0
 export STOP_DRAIN_MAX
 drain
 unset STOP_DRAIN_MAX
-ck "MAX=0 disables the drain (returns immediately)" "$([ "$RC" -eq 0 ] && [ "$ELAPSED" -eq 0 ] && echo 0 || echo 1)"
+ck "MAX=0 disables the drain (returns immediately)" "$([ "$RC" -eq 0 ] && [ "$ELAPSED_MS" -lt 1000 ] && echo 0 || echo 1)"
 ck "a disabled drain writes no log lines" "$([ ! -s "$WATCH_LOG" ] && echo 0 || echo 1)"
 
 fixture
@@ -111,7 +116,7 @@ STOP_DRAIN_MAX=bogus
 export STOP_DRAIN_MAX
 drain
 unset STOP_DRAIN_MAX
-ck "a non-numeric MAX disables the drain instead of erroring" "$([ "$RC" -eq 0 ] && [ "$ELAPSED" -eq 0 ] && echo 0 || echo 1)"
+ck "a non-numeric MAX disables the drain instead of erroring" "$([ "$RC" -eq 0 ] && [ "$ELAPSED_MS" -lt 1000 ] && echo 0 || echo 1)"
 
 # Empty queues: must wait at least MIN (bridges may still be flushing on poll)
 # and then return without burning the full window.
