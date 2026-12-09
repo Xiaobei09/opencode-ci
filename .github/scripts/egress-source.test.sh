@@ -444,8 +444,11 @@ grep -qF 'provider_auth_probe()' "$HERE/egress-watch.sh"
 ck "egress-watch: 403 先做零消息探针确认" $?
 grep -qF 'ignoring 403 text without a live 403 probe' "$HERE/egress-watch.sh"
 ck "egress-watch: TUI 历史 403 不再误拉黑出口" $?
-grep -qF 'zen/v1/models' "$HERE/egress-watch.sh"
-ck "egress-watch: 探针使用不计费的 models 端点" $?
+# R3562: the confirmation probe must hit the inference path, not
+# `/zen/v1/models` (which stayed 200 while the inference path was edge-blocked).
+grep -qF 'egress_auth_probe_code' "$HERE/egress-watch.sh" \
+  && grep -qF 'EGRESS_AUTH_PROBE_URL:-https://opencode.ai/inference/openai/v1/chat/completions' "$LIB"
+ck "egress-watch: 探针走推理端点（零消息 POST，健康=400）" $?
 
 # R3132 (D8): egress-preflight-path.sh used to capture egress_trace_stable with
 # `$(...)`. That runs the function in a subshell, so EGRESS_TRACE_SEEN was lost

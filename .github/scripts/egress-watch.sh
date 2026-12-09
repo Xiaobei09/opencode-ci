@@ -448,15 +448,13 @@ blacklist_selected() {
 # blacklisted a healthy relay, and stopped the round in ~10s. Every run then
 # resumed the same poisoned session and repeated the false positive, so the
 # queued user message never reached the 120s hard-error recovery window.
-# Confirm a 403 with a zero-message probe through the same local proxy before
-# blacklisting; `/zen/v1/models` is not metered as an inference message.
+# Confirm a 403 through the same local proxy before blacklisting.
+# R3562: probe the inference endpoint itself (zero-message POST -> 400 when the
+# exit is healthy). The old `/zen/v1/models` probe is path-scoped differently by
+# Cloudflare: 2026-12-09 02:36 it stayed 200 while the inference path was
+# edge-blocked, so real 403s were ignored as stale and no egress switch ran.
 provider_auth_probe() {
-  curl -sS -o /dev/null -w '%{http_code}' \
-    --connect-timeout 5 -m "${EGRESS_AUTH_PROBE_TIMEOUT:-10}" \
-    --noproxy '' \
-    -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
-    "${EGRESS_AUTH_PROBE_URL:-https://opencode.ai/zen/v1/models}" \
-    2>/dev/null || true
+  egress_auth_probe_code
 }
 
 # R3072: Cloudflare `Edge IP Restricted` (HTTP 403, error 1034) is an
@@ -472,13 +470,10 @@ handle_provider_auth_block() {
   if [ "${EGRESS_AUTH_CONFIRM:-1}" = "1" ] \
      && [ "${EGRESS_WATCH_SKIP_EGRESS_PROBE:-0}" != "1" ]; then
     probe_code=$(provider_auth_probe)
-    case "$probe_code" in
-      403) ;;
-      *)
-        log "ignoring 403 text without a live 403 probe (probe=${probe_code:-none}, upstream=$CUR_UP); stale TUI history"
-        return 0
-        ;;
-    esac
+    if [ "$(egress_auth_probe_verdict "$probe_code")" != "blocked" ]; then
+      log "ignoring 403 text without a live 403 probe (probe=${probe_code:-none}, upstream=$CUR_UP); stale TUI history or path-scoped healthy exit"
+      return 0
+    fi
   fi
   provider_auth_stopped=1
   log "provider auth/edge block detected (probe=${probe_code:-skipped}, upstream=$CUR_UP, selected_egress=${selected_egress:-?}): ${line:0:240}"

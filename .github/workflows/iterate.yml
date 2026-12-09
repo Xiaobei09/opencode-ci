@@ -208,6 +208,13 @@ jobs:
         # preflight, mock probe server; no network, no provider message.
         run: bash .github/scripts/egress-rotate-batch.test.sh
 
+      - name: Self-test provider-auth confirmation probe
+        # R3562: the 403 confirmation probe must target the inference path
+        # (zero-message POST -> 400 healthy). `/zen/v1/models` stayed 200 while
+        # the inference path was edge-blocked, which suppressed real switches.
+        # Offline: local stub server; no network, no provider message.
+        run: bash .github/scripts/egress-auth-probe.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

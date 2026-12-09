@@ -58,6 +58,17 @@ EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 # Cloudflare endpoint instead: opencode.ai is routed through the selected
 # upstream by the same rules as the real inference requests.
 EGRESS_TRACE_URL="${EGRESS_TRACE_URL:-https://opencode.ai/cdn-cgi/trace}"
+# R3562: confirm a provider.auth 403 (Cloudflare `Edge IP Restricted`) with a
+# request to the SAME inference endpoint the host uses. R3074 probed
+# `/zen/v1/models`, but Cloudflare's edge rule is path-scoped: on 2026-12-09
+# 02:36 the inference path kept returning 403 while `/zen/v1/models` kept
+# returning 200 from the same exit, so every real 403 was logged as "stale TUI
+# history" and the round never switched egress. A zero-message POST is rejected
+# by the gateway with 400 (not metered as an inference message) on a healthy
+# exit, so only a genuine 403 counts as exit-level evidence.
+EGRESS_AUTH_PROBE_URL="${EGRESS_AUTH_PROBE_URL:-https://opencode.ai/inference/openai/v1/chat/completions}"
+EGRESS_AUTH_PROBE_METHOD="${EGRESS_AUTH_PROBE_METHOD:-POST}"
+EGRESS_AUTH_PROBE_BODY="${EGRESS_AUTH_PROBE_BODY:-{\"messages\":[]}}"
 # R2896 (operator: "热切换入口来源：https://zip.cm.edu.kg/all.txt"): full URL
 # override for the candidate pool. select-proxy.sh writes that pool into
 # candidates.tsv; egress-rotate.sh consumes the same file for in-run switches.
@@ -869,5 +880,33 @@ egress_candidate_ip() {
     direct) egress_trace_direct ;;
     relay)  egress_trace_relay "$target" ;;
     http)   egress_trace_http "$target" ;;
+  esac
+}
+
+# egress_auth_probe_code
+# HTTP status of the auth/edge-block confirmation probe through the same local
+# proxy the host uses (empty on network failure). The URL/method/body are
+# overridable so tests can point it at a local stub.
+egress_auth_probe_code() {
+  local code
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    --connect-timeout 5 -m "${EGRESS_AUTH_PROBE_TIMEOUT:-10}" \
+    --noproxy '' \
+    -x "http://127.0.0.1:${EGRESS_LOCAL_PORT}" \
+    -X "$EGRESS_AUTH_PROBE_METHOD" \
+    -H 'content-type: application/json' \
+    --data-binary "$EGRESS_AUTH_PROBE_BODY" \
+    "$EGRESS_AUTH_PROBE_URL" 2>/dev/null) || true
+  printf '%s' "$code"
+}
+
+# egress_auth_probe_verdict <code>
+# Only a live 403 proves the exit itself is edge-blocked. 400 is the healthy
+# zero-message answer, 200/404/empty mean "not confirmed" (e.g. a stale 403
+# repainted in the TUI), so they keep the current egress.
+egress_auth_probe_verdict() {
+  case "${1:-}" in
+    403) printf 'blocked' ;;
+    *)   printf 'not-confirmed' ;;
   esac
 }
