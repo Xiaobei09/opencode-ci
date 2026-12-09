@@ -41,6 +41,35 @@ done
 ck "every test script has a bash shebang${not_exec:+ (bad:${not_exec})}" \
   "$([ -z "$not_exec" ] && echo 0 || echo 1)"
 
+# R3583: registration is not enough if the step has no wall-clock cap. A hung
+# test (a leftover fake server, a `wait` on a decoy) would stall the job until
+# `timeout-minutes: 360`; the round would then be killed by the 6h cap this
+# pipeline is built to never reach. Every invocation must be `timeout -k N T`.
+bad_cap=""
+while IFS= read -r line; do
+  case "$line" in
+    *\.test\.sh*)
+      printf '%s\n' "$line" | grep -Eq '^ *# ' && continue
+      printf '%s\n' "$line" | grep -Eq '^ +run: timeout (-k [0-9]+ )?[0-9]+ bash \.github/scripts/[A-Za-z0-9._-]+\.test\.sh$' \
+        || bad_cap="$bad_cap ${line#*scripts/}"
+      ;;
+  esac
+done < "$WF"
+ck "every self-test step runs under an explicit timeout${bad_cap:+ (uncapped:${bad_cap})}" \
+  "$([ -z "$bad_cap" ] && echo 0 || echo 1)"
+
+# The cap must be generous enough for the slowest real test but small enough
+# that one hang cannot eat a meaningful share of the job budget.
+bad_range=""
+while IFS= read -r ref; do
+  n=$(grep -E "run: timeout (-k [0-9]+ )?[0-9]+ bash \.github/scripts/$ref\$" "$WF" \
+        | sed -E 's/.*timeout (-k [0-9]+ )?([0-9]+) bash.*/\2/' | head -1)
+  [ -n "$n" ] || continue
+  { [ "$n" -ge 60 ] && [ "$n" -le 1800 ]; } || bad_range="$bad_range $ref=$n"
+done < <(grep -oE '[A-Za-z0-9._-]+\.test\.sh' "$WF" | sort -u)
+ck "self-test timeouts stay within 60..1800s${bad_range:+ (bad:${bad_range})}" \
+  "$([ -z "$bad_range" ] && echo 0 || echo 1)"
+
 if [ "$fail" -ne 0 ]; then
   echo "test-registry: FAIL"
   exit 1

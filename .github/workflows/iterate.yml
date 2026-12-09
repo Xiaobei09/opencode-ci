@@ -190,199 +190,204 @@ jobs:
             fi
           fi
 
+      # R3583: every self-test runs under a wall-clock cap. A hung test (a
+      # leftover fake server, a `wait` on a decoy process) would otherwise
+      # stall the job until `timeout-minutes: 360` -- the 6h cap this pipeline
+      # must never reach. 900s is >10x the slowest test; `-k 30` reaps a test
+      # that ignores TERM. test-registry.test.sh enforces the prefix.
       - name: Self-test Telegram notify routing
         # R2731/R2732: per-Bot switch parsing and global-notice routing live in
         # bash, where a typo only surfaces when a notice is lost. This offline
         # matrix uses a fake curl and a temp HOME, so it costs ~1s.
-        run: bash .github/scripts/tg-notify.test.sh
+        run: timeout 900 bash .github/scripts/tg-notify.test.sh
 
       - name: Self-test previous round card relay mark
         # R2861: the successor rewrites the finishing run's card in place.
         # Offline matrix with a fake gh + fake tg-notify (no network).
-        run: bash .github/scripts/mark-previous-round.test.sh
+        run: timeout 900 bash .github/scripts/mark-previous-round.test.sh
 
       - name: Self-test previous round gap mark
         # R3476: the successor appends close -> open duration to the marked card.
         # Offline matrix with a fake gh + fake tg-notify (no network).
-        run: bash .github/scripts/mark-previous-round-gap.test.sh
+        run: timeout 900 bash .github/scripts/mark-previous-round-gap.test.sh
 
       - name: Self-test hot switch cards
         # R3477: the quota start card is edited into the completion card; a
         # transient edit failure must not send a duplicate, and an uneditable
         # card falls back to a fresh completion card. Offline fake tg-notify.
-        run: bash .github/scripts/hot-switch-cards.test.sh
+        run: timeout 900 bash .github/scripts/hot-switch-cards.test.sh
 
       - name: Self-test hot switch reason
         # R3488: provider.auth 403 / Cloudflare Edge IP Restricted must arm an
         # in-run hot switch instead of always waiting for the next CI run; a
         # bare "403" must still relay. Offline matrix, no network.
-        run: bash .github/scripts/hot-switch-reason.test.sh
+        run: timeout 900 bash .github/scripts/hot-switch-reason.test.sh
 
       - name: Self-test restore freshness guard
         # R2773: the stale-release refusal protects the env-sync branch from
         # being overwritten by a days-old release restore. Offline matrix with a
         # fake gh; runs before gh is installed on purpose.
-        run: bash .github/scripts/restore-guard.test.sh
+        run: timeout 900 bash .github/scripts/restore-guard.test.sh
 
       - name: Self-test env-sync freshness and seed helper
         # R2904: the release freshness probe must run before any seed/clone
         # transfer; the 9GB seed cache is gone. The seed helper itself is still
         # covered because it remains an optional local optimization. Offline
         # fixture with a local bare remote; no network.
-        run: bash .github/scripts/env-sync-seed.test.sh
+        run: timeout 900 bash .github/scripts/env-sync-seed.test.sh
 
       - name: Self-test stale bridge cleanup
         # R3226: a finished step can leave the opencode/pty daemon alive; its
         # interval env-sync would make the release stale before the next
         # restore. Runs before OpenCode starts, so the fake process names are
         # the only match.
-        run: bash .github/scripts/stop-stale-bridges.test.sh
+        run: timeout 900 bash .github/scripts/stop-stale-bridges.test.sh
 
       - name: Self-test egress candidate source
         # R2896: the hot-switch pool comes from a public URL whose row format
         # can change. Offline fixture; no network, no provider message.
-        run: bash .github/scripts/egress-source.test.sh
+        run: timeout 900 bash .github/scripts/egress-source.test.sh
 
       - name: Self-test hot-switch batch rotation
         # R3558: hot switching probes candidates in parallel (default 3) and
         # queues the other usable ones for the next rotation. Offline: mock
         # preflight, mock probe server; no network, no provider message.
-        run: bash .github/scripts/egress-rotate-batch.test.sh
+        run: timeout 900 bash .github/scripts/egress-rotate-batch.test.sh
 
       - name: Self-test provider-auth confirmation probe
         # R3562: the 403 confirmation probe must target the inference path
         # (zero-message POST -> 400 healthy). `/zen/v1/models` stayed 200 while
         # the inference path was edge-blocked, which suppressed real switches.
         # Offline: local stub server; no network, no provider message.
-        run: bash .github/scripts/egress-auth-probe.test.sh
+        run: timeout 900 bash .github/scripts/egress-auth-probe.test.sh
 
       - name: Self-test selection-time edge-block rejection
         # R3563: the path preflight rejects a candidate whose inference path
         # answers Cloudflare 403 even when its trace is 200 (path-scoped rule).
         # Offline: local stub server; no network, no provider message.
-        run: bash .github/scripts/egress-preflight-edge.test.sh
+        run: timeout 900 bash .github/scripts/egress-preflight-edge.test.sh
 
       - name: Self-test session-DB 403 fallback
         # R3564: when the live probe is inconclusive, a REAL provider.auth 403
         # created after this watcher started (session DB timestamp) still counts.
         # Offline: temp sqlite DB; no network, no provider message.
-        run: bash .github/scripts/egress-auth-db.test.sh
+        run: timeout 900 bash .github/scripts/egress-auth-db.test.sh
 
       - name: Self-test 401 credential classification
         # R3565: a 401 is a credential problem, not an exit block. It must be
         # logged once (so "why no egress switch?" has an answer) without
         # blacklisting the exit or stopping the round. Offline: local watcher
         # run against a temp log, no network.
-        run: bash .github/scripts/egress-auth-401.test.sh
+        run: timeout 900 bash .github/scripts/egress-auth-401.test.sh
 
       - name: Self-test host-kill scope
         # R3567: the watcher must stop only the host this round started; a raw
         # `pkill -f opencode --standalone` can kill an unrelated host on the
         # machine (2026-12-09: a sibling test killed the live round). Offline:
         # decoy processes + a recording pkill shim.
-        run: bash .github/scripts/egress-host-kill.test.sh
+        run: timeout 900 bash .github/scripts/egress-host-kill.test.sh
 
       - name: Self-test mid-round watcher supervision
         # R3570: a watcher that dies after startup leaves the round unmonitored.
         # The host must be stopped and the round must end as a failure, not as a
         # deadline or an external kill.
-        run: bash .github/scripts/egress-supervise.test.sh
+        run: timeout 900 bash .github/scripts/egress-supervise.test.sh
 
       - name: Self-test test registration
         # R3573: a test script that is not registered never runs in CI. Offline
         # and pure: compares .github/scripts/*.test.sh with this workflow.
-        run: bash .github/scripts/test-registry.test.sh
+        run: timeout 900 bash .github/scripts/test-registry.test.sh
 
       - name: Self-test stale-run guard
         # R3574: the guard decides whether a round may start; a wrong verdict
         # either wastes a round on old code or stops the loop. Offline with a
         # fake gh: tip/successor/dispatch-failure/smoke/fail-open.
-        run: bash .github/scripts/stale-run-guard.test.sh
+        run: timeout 900 bash .github/scripts/stale-run-guard.test.sh
 
       - name: Self-test no-progress watchdog
         # R3575: the DB liveness probe decides whether a frozen host is stopped.
         # Real sqlite DBs: idle/closed turns, running tools, boundary, fail-open.
-        run: bash .github/scripts/no-progress-check.test.sh
+        run: timeout 900 bash .github/scripts/no-progress-check.test.sh
 
       - name: Self-test no-output watchdog
         # R3575: the mtime probe covers a locked DB / frozen-before-a-turn host.
-        run: bash .github/scripts/no-output-check.test.sh
+        run: timeout 900 bash .github/scripts/no-output-check.test.sh
 
       - name: Self-test egress preflight classifier
         # R3576: 200/429/5xx/transport and the FreeUsageLimitError body decide
         # which path is selected; a fake curl locks every verdict offline.
-        run: bash .github/scripts/egress-preflight.test.sh
+        run: timeout 900 bash .github/scripts/egress-preflight.test.sh
 
       - name: Self-test gateway preflight classifier
         # R3576: only reason=quota may stop the round before the first message;
         # a bare relay 429 must stay a transient rate_limit.
-        run: bash .github/scripts/egress-preflight-gateway.test.sh
+        run: timeout 900 bash .github/scripts/egress-preflight-gateway.test.sh
 
       - name: Self-test quota re-probe exit contract
         # R3576: the watcher keeps a round only on rc=0; quota/inconclusive/
         # disabled must all stop, with the probe server always torn down.
-        run: bash .github/scripts/egress-quota-probe.test.sh
+        run: timeout 900 bash .github/scripts/egress-quota-probe.test.sh
 
       - name: Self-test rollover/stop gate
         # R3577: a request for a stopped/halted/offline bot must not suppress
         # quota-tail recovery or the loop pause; fake HOME, real JSON readers.
-        run: bash .github/scripts/rollover-pending.test.sh
+        run: timeout 900 bash .github/scripts/rollover-pending.test.sh
 
       - name: Self-test rollover request writer
         # R3578: one request per round, first-429-only for a lone session,
         # earliest-429 for many, seed DOA never chains, deferred TTL honored.
-        run: bash .github/scripts/write-rollover-requests.test.sh
+        run: timeout 900 bash .github/scripts/write-rollover-requests.test.sh
 
       - name: Self-test bot activity pause gate
         # R3579: only a readable DB may prove "all idle"; corrupt/locked reads
         # must never allow the last-resort loop pause. Real sqlite fixtures.
-        run: bash .github/scripts/bot-sessions-active.test.sh
+        run: timeout 900 bash .github/scripts/bot-sessions-active.test.sh
 
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
-        run: bash .github/scripts/tg-file-tool-env.test.sh
+        run: timeout 900 bash .github/scripts/tg-file-tool-env.test.sh
 
       - name: Self-test default workspace
         # R3330: every host launch must point OpenCode at the targets root, not
         # the public CI checkout. Runs the decision block for real (override /
         # TARGETS_DIR / hard-default expression / missing-dir fail closed) and
         # locks the positional-argument wiring; no cd, no network.
-        run: bash .github/scripts/default-workspace.test.sh
+        run: timeout 900 bash .github/scripts/default-workspace.test.sh
 
       - name: Self-test unbound session startup gate
         # R2939: an unbound Bot must not derive --session or resume-once targets
         # from its historical front/pinned. Offline static gate; no network.
-        run: bash .github/scripts/unbound-startup.test.sh
+        run: timeout 900 bash .github/scripts/unbound-startup.test.sh
 
       - name: Self-test absolute run deadline
         # R2940: the 6h job hard cap must never fire; an explicit budget shrinks
         # the absolute deadline but still permits hot switching. Offline; no network.
-        run: bash .github/scripts/runtime-deadline.test.sh
+        run: timeout 900 bash .github/scripts/runtime-deadline.test.sh
 
       - name: Self-test step gap probe
         # R3520: the 401.5–402.4s step gap has no socket and no assistant row, so
         # only a live probe can tell a timer wait from a lock/tool wait. Offline
         # synthetic DB; also gates the always-on debug launch wiring.
-        run: bash .github/scripts/step-gap-probe.test.sh
+        run: timeout 900 bash .github/scripts/step-gap-probe.test.sh
 
       - name: Self-test baseline rebuild guards
         # R3580: the only script that rm -rf's a working tree and force-pushes
         # main, reached under `if: always()` even when the clone failed. Guards
         # are proven by effect against throwaway git repos and a bare remote.
-        run: bash .github/scripts/rebuild-baseline.test.sh
+        run: timeout 900 bash .github/scripts/rebuild-baseline.test.sh
 
       - name: Self-test snapshot pinner
         # R3581: the pinner is all that keeps snapshot trees reachable across
         # gc. Real git objects + sqlite: incremental markers, packed refs,
         # pruned refs, DB rollback, and the broken-alternate boot race.
-        run: bash .github/scripts/pin-snapshot-refs.test.sh
+        run: timeout 900 bash .github/scripts/pin-snapshot-refs.test.sh
 
       - name: Self-test clean recovery mode
         # R3582: last-resort recovery deletes the DB/snapshots and empties the
         # targets dir with no undo. Real HOME/sqlite/targets; asserts the halt
         # union, request fields, filesystem effects, idempotency and overrides.
-        run: bash .github/scripts/prepare-recovery.test.sh
+        run: timeout 900 bash .github/scripts/prepare-recovery.test.sh
 
       - name: Install GitHub CLI and configure git
         run: |
