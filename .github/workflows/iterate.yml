@@ -201,6 +201,13 @@ jobs:
         # matrix uses a fake curl and a temp HOME, so it costs ~1s.
         run: timeout 900 bash .github/scripts/tg-notify.test.sh
 
+      - name: Self-test log redaction
+        # R3587: watch.log is copied into the public Actions log and the
+        # watcher logs raw error slices. Bot tokens, Bearer values, sk- keys,
+        # query credentials and session ids must never survive; the watch and
+        # tg-notify copies are checked together so they cannot drift.
+        run: timeout 900 bash .github/scripts/log-redaction.test.sh
+
       - name: Self-test previous round card relay mark
         # R2861: the successor rewrites the finishing run's card in place.
         # Offline matrix with a fake gh + fake tg-notify (no network).
