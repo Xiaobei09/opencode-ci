@@ -416,6 +416,12 @@ jobs:
         # synthetic DB; also gates the always-on debug launch wiring.
         run: timeout 900 bash .github/scripts/step-gap-probe.test.sh
 
+      - name: Self-test run log publishing
+        # R3688: the per-round log bundle is the only copy that outlives the
+        # runner. Offline fake gh + real tar/zstd: verifies every member, the
+        # credential scrub, upload target and oldest-first prune.
+        run: timeout 900 bash .github/scripts/publish-logs.test.sh
+
       - name: Self-test baseline rebuild guards
         # R3580: the only script that rm -rf's a working tree and force-pushes
         # main, reached under `if: always()` even when the clone failed. Guards
@@ -708,6 +714,19 @@ jobs:
           path: ${{ runner.temp }}/step-gap/artifacts
           if-no-files-found: ignore
           retention-days: 7
+      # R3688（运营者：「日志能不能放会话仓库发布？」）：宿主/桥/出口日志发到
+      # 私有 sessions 仓库的独立 `logs` release，按份数轮转。public 的
+      # opencode-ci artifact 只放脱敏后的 step-gap 现场，不放原始日志。
+      - name: Publish run logs to the private sessions repo
+        if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_PAT }}
+          SESSIONS_REPO: ${{ vars.SESSIONS_REPO }}
+          LOGS_TAG: logs
+          LOGS_KEEP: '14'
+        # 上传卡住不能拖住收尾阶段；超时按失败处理，本地副本仍在 runner 上。
+        run: timeout 240 bash "$GITHUB_WORKSPACE/.github/scripts/publish-logs.sh"
       - name: Update failure streak and stop policy
         id: failure_guard
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
