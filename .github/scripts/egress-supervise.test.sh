@@ -68,11 +68,32 @@ verdict=$(supervise_host "$host4" "" "$stopfile")
 ck "empty watcher pid is not treated as a loss" \
   "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
 
+# --- R3572: losing monitoring must be visible to the operator ----------------
+notify_fn=$(sed -n '/^notify_monitor_loss()/,/^}/p' "$RUN_OPENCODE")
+if [ -z "$notify_fn" ]; then
+  ck "run-opencode defines notify_monitor_loss" 1
+else
+  ck "run-opencode defines notify_monitor_loss" 0
+fi
+eval "$notify_fn"
+printf '#!/bin/sh\ncat > %s/notify.txt\n' "$tmp" > "$tmp/tg-notify.sh"
+chmod +x "$tmp/tg-notify.sh"
+SCRIPT_DIR="$tmp" TG_NOTIFY_BIN="$tmp/tg-notify.sh" notify_monitor_loss 4242
+ck "monitor loss sends one Telegram notice" \
+  "$(grep -qF '监控丢失' "$tmp/notify.txt" 2>/dev/null && echo 0 || echo 1)"
+ck "the notice names the lost watcher pid" \
+  "$(grep -qF 'pid=4242' "$tmp/notify.txt" 2>/dev/null && echo 0 || echo 1)"
+( SCRIPT_DIR="$tmp" TG_NOTIFY_BIN="$tmp/missing.sh" notify_monitor_loss 1 ) >/dev/null 2>&1
+ck "a missing tg-notify never changes the round outcome" \
+  "$([ $? -eq 0 ] && echo 0 || echo 1)"
+
 # --- wiring locks ------------------------------------------------------------
 ck "run-opencode supervises the host against the watcher pid" \
   "$(grep -qF 'supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "lost monitoring stops the host instead of continuing" \
   "$(grep -qF 'stopping OpenCode rather than running unmonitored' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "the lost branch alerts the operator" \
+  "$(grep -qF 'notify_monitor_loss "${WATCH_PID:-}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "lost monitoring stays in the failure class (no relay)" \
   "$(grep -qF '[ "$HOST_SUPERVISE" = "lost" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
 

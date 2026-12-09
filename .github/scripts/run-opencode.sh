@@ -128,6 +128,18 @@ cleanup_egress() {
 }
 trap cleanup_egress EXIT
 
+# R3572: a lost watcher ends the round in the failure class, and a failure does
+# not relay -- so the loop stops until a human acts. Say it out loud on Telegram
+# instead of leaving the only trace in the Actions log. tg-notify.sh owns the
+# per-Bot switches, retries and redaction; a missing/failing sender is cosmetic
+# and must never change the round's outcome.
+notify_monitor_loss() { # <watch-pid>
+  local bin="${TG_NOTIFY_BIN:-$SCRIPT_DIR/tg-notify.sh}" wpid="${1:-?}"
+  [ -x "$bin" ] || return 0
+  printf '%s\n' "⚠️ 监控丢失：egress watcher 在轮次中途退出（pid=$wpid），已停止 OpenCode 并以失败收尾（不接力）。需要手动派新 run。" \
+    | timeout 20 bash "$bin" monitoring-loss >/dev/null 2>&1 || true
+}
+
 # R3570: wait for the host while proving the watcher is still alive. R2575 only
 # checks that the watcher survived its first second; a watcher that dies later
 # (crash, OOM, a masked `set -u` error) silently disables quota/403/no-progress
@@ -812,6 +824,7 @@ else
     if [ "$HOST_SUPERVISE" = "lost" ]; then
       echo "::error::egress watcher died mid-round (pid=${WATCH_PID:-?}) without a stop marker; stopping OpenCode rather than running unmonitored"
       tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
+      notify_monitor_loss "${WATCH_PID:-}"
       if [ -n "${HOST_PID:-}" ]; then kill -TERM "$HOST_PID" 2>/dev/null || true; fi
       kill -TERM "$HOST_WRAPPER_PID" 2>/dev/null || true
       sleep 2
