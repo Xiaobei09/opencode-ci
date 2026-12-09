@@ -299,6 +299,15 @@ jobs:
         # fake gh: tip/successor/dispatch-failure/smoke/fail-open.
         run: bash .github/scripts/stale-run-guard.test.sh
 
+      - name: Self-test no-progress watchdog
+        # R3575: the DB liveness probe decides whether a frozen host is stopped.
+        # Real sqlite DBs: idle/closed turns, running tools, boundary, fail-open.
+        run: bash .github/scripts/no-progress-check.test.sh
+
+      - name: Self-test no-output watchdog
+        # R3575: the mtime probe covers a locked DB / frozen-before-a-turn host.
+        run: bash .github/scripts/no-output-check.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.
