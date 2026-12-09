@@ -201,6 +201,12 @@ jobs:
         # matrix uses a fake curl and a temp HOME, so it costs ~1s.
         run: timeout 900 bash .github/scripts/tg-notify.test.sh
 
+      - name: Self-test in-run egress recheck
+        # R3591: the timer probe must stop a run whose provider IP bypassed
+        # the selected upstream, blacklist a rotated exit, and keep the round
+        # when the probe cannot read anything.
+        run: timeout 900 bash .github/scripts/egress-recheck.test.sh
+
       - name: Self-test quota line handling
         # R3590: only a structured, this-run, current-upstream 429 may end the
         # round; stopped-Bot turns are ignored unless real/continuation/seed,

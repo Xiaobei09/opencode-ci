@@ -608,6 +608,11 @@ current_egress_ip() {
 recheck_egress_path() {
   local cur
   cur=$(current_egress_ip 2>/dev/null || true)
+  # R3591: `current_egress_ip` returns the sentinel "skipped" when the probe is
+  # disabled (EGRESS_WATCH_SKIP_EGRESS_PROBE=1). That is not an address; treating
+  # it as one blacklisted the candidate for 6h and ended the round. The probe
+  # being unavailable is not evidence about the egress.
+  [ "$cur" = "skipped" ] && cur=""
   if [ -n "$cur" ] && [ -n "$selected_direct_ip" ] && [ "$cur" = "$selected_direct_ip" ]; then
     log "CRITICAL: provider egress during run equals the runner direct IP ($cur); the selected $selected_kind upstream was bypassed"
     stop_run_no_progress "provider traffic bypassed the selected $selected_kind upstream during the run (provider_egress=$cur equals direct_ip); refusing silent direct"
