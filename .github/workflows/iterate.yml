@@ -227,6 +227,13 @@ jobs:
         # Offline: temp sqlite DB; no network, no provider message.
         run: bash .github/scripts/egress-auth-db.test.sh
 
+      - name: Self-test 401 credential classification
+        # R3565: a 401 is a credential problem, not an exit block. It must be
+        # logged once (so "why no egress switch?" has an answer) without
+        # blacklisting the exit or stopping the round. Offline: local watcher
+        # run against a temp log, no network.
+        run: bash .github/scripts/egress-auth-401.test.sh
+
       - name: Self-test host tool switch
         # R2938: tg_file_send is enabled at host launch; hot reload cannot change
         # process env, so the export placement in run-opencode.sh is the gate.

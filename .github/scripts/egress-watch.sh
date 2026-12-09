@@ -474,6 +474,21 @@ provider_auth_db_confirmed() {
     "${EGRESS_AUTH_DB_MIN:-1}"
 }
 
+# R3565: a 401 is a credential/key problem, not an exit block. Switching egress
+# cannot fix it and blacklisting a healthy exit would only burn candidates, so
+# say so explicitly (once per watcher) instead of leaving the operator with an
+# unexplained silent 401 (operator question after R3562/R3563: "why did 401 not
+# switch the exit?"). The round keeps running; if the host never recovers, the
+# no-output watchdog ends it through the normal "no output" path.
+provider_auth_credential_logged=0
+handle_provider_auth_credential() {
+  local line="$1" status=""
+  [ "$provider_auth_credential_logged" = "1" ] && return 0
+  provider_auth_credential_logged=1
+  status=$(egress_auth_status_from_line "$line")
+  log "provider credential rejected (HTTP ${status:-401}, upstream=$CUR_UP): not an egress block; switching exits cannot help, so the selected exit is NOT blacklisted and the round continues (check the provider credential): ${line:0:240}"
+}
+
 # R3072: Cloudflare `Edge IP Restricted` (HTTP 403, error 1034) is an
 # egress-scoped hard block. Waiting cannot heal it, and the bridge's user-first
 # rule otherwise deadlocks the queued user message (2026-11-29 04:33: the
@@ -824,6 +839,9 @@ fi
 
 while IFS= read -r line; do
   case "$line" in
+    *"Provider request failed with HTTP 401"*|*"provider.auth"*'"status":401'*|*"provider.auth"*'"status": 401'*)
+      handle_provider_auth_credential "$line"
+      ;;
     *"Edge IP Restricted"*|*"error code: 1034"*|*"Provider request failed with HTTP 403"*)
       handle_provider_auth_block "$line"
       ;;

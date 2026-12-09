@@ -1002,3 +1002,20 @@ egress_auth_db_confirmed() {
   count=$(egress_auth_db_recent_403 "$db" "$since" "$min")
   [ "$(egress_auth_db_verdict "$count" "$min")" = "blocked" ]
 }
+
+# egress_auth_status_from_line <line>
+# Classify a provider failure line by its HTTP status. Returns 401 / 403 when
+# recognizable, empty otherwise. Both shapes the host emits are covered:
+#   - TUI card:   Provider request failed with HTTP 403 (POST https://...)
+#   - structured: {"error":{"type":"provider.auth","status":403,...}}
+# A 401 and a 403 mean opposite things for the egress (credential vs exit
+# block), so classification lives in one pure function instead of duplicated
+# patterns that can drift apart.
+egress_auth_status_from_line() {
+  local line="${1:-}"
+  case "$line" in
+    *"HTTP 401"*|*'"status":401'*|*'"status": 401'*) printf '401' ;;
+    *"HTTP 403"*|*'"status":403'*|*'"status": 403'*) printf '403' ;;
+    *) : ;;
+  esac
+}
