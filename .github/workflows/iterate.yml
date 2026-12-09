@@ -328,6 +328,12 @@ jobs:
         # disabled must all stop, with the probe server always torn down.
         run: timeout 900 bash .github/scripts/egress-quota-probe.test.sh
 
+      - name: Self-test egress selection step
+        # R3584: the wrapper that turns a failed selection into a clean stop
+        # (and deletes the stale exit-proxy handoff), classifies the reason,
+        # and decides quota-tail recovery. Fake selector + temp HOME; offline.
+        run: timeout 900 bash .github/scripts/select-egress-step.test.sh
+
       - name: Self-test rollover/stop gate
         # R3577: a request for a stopped/halted/offline bot must not suppress
         # quota-tail recovery or the loop pause; fake HOME, real JSON readers.
