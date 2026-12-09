@@ -161,6 +161,54 @@ ck "log level 真的接到 opencode 启动命令" "$( [ $? -eq 0 ] && echo yes |
 grep -qF 'start_step_gap_probe' "$RUNSH"
 ck "run-opencode 启动活体探针" "$( [ $? -eq 0 ] && echo yes || echo no )"
 
+# R3687: 判定器把采集文件压成一行结论（sock/proxy -> verdict）。fixtures 覆盖
+# 「已发出在飞」「窗口内发过」「起点无出网」「证据不全」四种形状。
+CLS="$HERE/step-gap-classify.sh"
+CD="$TD/classify"
+mkdir -p "$CD"
+cat > "$CD/gap-a.txt" <<'EOF'
+session=ses_a seq=1 reason=step-gap idle=90.0s finish=tool-calls
+[sockets]
+ESTABLISHED 0 1 10.0.0.1:5000 128.1.186.57:443 users:(("opencode",pid=1,fd=1))
+[sockets tcpinfo]
+ESTABLISHED 0 1 10.0.0.1:5000 128.1.186.57:443
+[proxy window around gap start]
+gap_start=2026-12-09T14:49:20Z window=2026-12-09T14:49:10..2026-12-09T14:50:00: no proxy traffic near gap start
+EOF
+cat > "$CD/gap-b.txt" <<'EOF'
+session=ses_b seq=2 reason=step-gap idle=120.0s finish=tool-calls
+[sockets]
+no sockets from host pids
+[proxy window around gap start]
+gap_start=2026-12-09T14:49:20Z window=2026-12-09T14:49:10..2026-12-09T14:50:00
+connect 2026-12-09T14:49:19Z target=opencode.ai:443 upstream=128.1.186.57:443
+EOF
+cat > "$CD/gap-c.txt" <<'EOF'
+session=ses_c seq=3 reason=step-gap idle=150.0s finish=tool-calls
+[sockets]
+no sockets from host pids
+[proxy window around gap start]
+gap_start=2026-12-09T14:49:20Z window=2026-12-09T14:49:10..2026-12-09T14:50:00: no proxy traffic near gap start
+EOF
+cat > "$CD/gap-d.txt" <<'EOF'
+session=ses_d seq=4 reason=step-gap idle=180.0s finish=tool-calls
+[db last messages]
+  seq=4 type=assistant
+EOF
+CV=$(bash "$CLS" "$CD" 2>/dev/null)
+ck "判定器：ESTABLISHED -> verdict=inflight" \
+  "$( grep -q 'gap-a.txt.*verdict=inflight' <<<"$CV" && echo yes || echo no )"
+ck "判定器：无 socket + 窗口有流量 -> verdict=egress-at-start" \
+  "$( grep -q 'gap-b.txt.*verdict=egress-at-start' <<<"$CV" && echo yes || echo no )"
+ck "判定器：无 socket + 窗口无流量 -> verdict=no-egress-at-start" \
+  "$( grep -q 'gap-c.txt.*verdict=no-egress-at-start' <<<"$CV" && echo yes || echo no )"
+ck "判定器：证据不全 -> verdict=unknown" \
+  "$( grep -q 'gap-d.txt.*verdict=unknown' <<<"$CV" && echo yes || echo no )"
+ck "判定器：totals 行按 verdict 计数" \
+  "$( grep -q 'totals captures=4 inflight=1 egress-at-start=1 no-egress-at-start=1 unknown=1' <<<"$CV" && echo yes || echo no )"
+ck "判定器：目录不存在时安静退出 0" \
+  "$( out=$(bash "$CLS" "$TD/no-such-dir" 2>/dev/null); rc=$?; [ -z "$out" ] && [ "$rc" -eq 0 ] && echo yes || echo no )"
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "step-gap-probe.test: PASS ($total checks)"

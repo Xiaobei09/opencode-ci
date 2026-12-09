@@ -1233,6 +1233,32 @@ if [ -s "$STEP_GAP_DIR/index.log" ]; then
 else
   echo "no step gap captured this attempt (log_level=${OPENCODE_LOG_LEVEL:-?}; probe=${STEP_GAP_PROBE:-1})"
 fi
+# R3687（运营者：「判定是完全自动化的吗」）：采集只落原始事实，这里补两步：
+#   1) 判定器把每份采集压成一行 verdict，并写进 job summary（不用翻文件）；
+#   2) 生成脱敏副本放 step-gap/artifacts，由工作流上传 artifact。2026-12-09
+#      的 36 份现场就是随 runner 清空丢掉的，不能再丢。
+section "step gap verdicts"
+if [ -s "$STEP_GAP_DIR/index.log" ]; then
+  bash "$SCRIPT_DIR/step-gap-classify.sh" "$STEP_GAP_DIR" > "$STEP_GAP_DIR/summary.log" 2>/dev/null || true
+  if [ -s "$STEP_GAP_DIR/summary.log" ]; then
+    redact < "$STEP_GAP_DIR/summary.log" | sed -n '1,60p' | sed 's/^/  /'
+    {
+      echo '## Step-gap verdicts'
+      echo '```'
+      redact < "$STEP_GAP_DIR/summary.log" | sed -n '1,60p'
+      echo '```'
+    } >> "${GITHUB_STEP_SUMMARY:-/dev/null}" 2>/dev/null || true
+    _sg_art="$STEP_GAP_DIR/artifacts"
+    mkdir -p "$_sg_art"
+    redact < "$STEP_GAP_DIR/index.log" > "$_sg_art/index.log" 2>/dev/null || true
+    redact < "$STEP_GAP_DIR/summary.log" > "$_sg_art/summary.log" 2>/dev/null || true
+    for _sg_f in "$STEP_GAP_DIR"/gap-*.txt; do
+      [ -s "$_sg_f" ] || continue
+      redact < "$_sg_f" > "$_sg_art/$(basename "$_sg_f")" 2>/dev/null || true
+    done
+    echo "artifacts=$(ls "$_sg_art" 2>/dev/null | wc -l) redacted files -> step-gap/artifacts"
+  fi
+fi
 # R2655（运营者："放宽egress_only条件到本轮200数量小于10"）：auto-continue 把
 # 本轮真实健康 assistant 消息数（≈ 成功上游调用/200，上限 10）写到
 # round-200-count。文件不存在时**不要**输出 round_200_count：旧插件/未安装

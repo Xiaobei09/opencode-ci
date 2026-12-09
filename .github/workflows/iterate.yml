@@ -695,6 +695,19 @@ jobs:
           CI_RECOVERY_REASON: ${{ inputs.recovery_reason }}
           CI_RECOVERY_RUN: ${{ inputs.recovery_run }}
         run: bash -e "$GITHUB_WORKSPACE/.github/scripts/run-opencode.sh"
+      # R3687（运营者：「判定是完全自动化的吗」）：step-gap 现场只写在
+      # $RUNNER_TEMP，run 结束随机器销毁。2026-12-09 两波空档的 36 份采集
+      # 就是这样全部丢失的（只剩收尾打印的 12 行索引）。这里上传脱敏副本；
+      # 上传失败不影响本轮（continue-on-error），没有采集时安静跳过。
+      - name: Upload step-gap captures
+        if: always() && steps.lock.outputs.acquired == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: step-gap-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/step-gap/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Update failure streak and stop policy
         id: failure_guard
         if: always() && github.event.inputs.smoke != 'true' && steps.lock.outputs.acquired == 'true'
