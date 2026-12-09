@@ -201,6 +201,12 @@ jobs:
         # matrix uses a fake curl and a temp HOME, so it costs ~1s.
         run: timeout 900 bash .github/scripts/tg-notify.test.sh
 
+      - name: Self-test quota line handling
+        # R3590: only a structured, this-run, current-upstream 429 may end the
+        # round; stopped-Bot turns are ignored unless real/continuation/seed,
+        # and the blacklist reason and ttl differ by preflight mode.
+        run: timeout 900 bash .github/scripts/handle-quota.test.sh
+
       - name: Self-test quota fork request
         # R3589: after a keeping 200 probe the watcher hands the owning Bot a
         # JSON fork request. A malformed session id must never become a path
