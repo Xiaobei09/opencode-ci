@@ -293,6 +293,13 @@ jobs:
         # deadline or an external kill.
         run: timeout 900 bash .github/scripts/egress-supervise.test.sh
 
+      - name: Self-test stop drain gate
+        # R3586: before killing the host the watcher gives the bridges a
+        # bounded window to push queued messages. Real functions, fake
+        # tg-chats state, every call under `timeout`: a stuck bridge can never
+        # block the stop, and a malformed state can never burn the full window.
+        run: timeout 900 bash .github/scripts/stop-drain.test.sh
+
       - name: Self-test test registration
         # R3573: a test script that is not registered never runs in CI. Offline
         # and pure: compares .github/scripts/*.test.sh with this workflow.

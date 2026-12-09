@@ -200,7 +200,10 @@ bridge_outbound_pending() {
   local f n total=0
   for f in "$HOME"/.config/opencode/tg-chats*.json; do
     [ -f "$f" ] || continue
-    n=$(jq -r '((.queue // []) | length)' "$f" 2>/dev/null || echo 0)
+    # A queue that is not an array (foreign/partial state) must count as zero:
+    # `length` on a string is its character count, which would pin every stop
+    # for the full STOP_DRAIN_MAX window.
+    n=$(jq -r '(.queue // []) | if type == "array" then length else 0 end' "$f" 2>/dev/null || echo 0)
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
     total=$((total + n))
   done

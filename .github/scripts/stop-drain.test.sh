@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# R3586: dynamic regression for the stop-drain gate in `egress-watch.sh`.
+#
+# R2684: when a round is stopped, the watcher first gives the Telegram bridges a
+# bounded window to push whatever is already queued, then kills the host. Two
+# failure modes are expensive and silent:
+#   - drain never ends (or ends early) -> the operator's last queued message is
+#     lost, or the round hangs past its deadline waiting for a dead bot;
+#   - a malformed/missing bridge state pins the wait until the timeout on every
+#     stop, adding STOP_DRAIN_MAX seconds to every round that stops.
+#
+# The function has never been executed by a test: egress-auth-401 disables it
+# (EGRESS_STOP_DRAIN_SECONDS=0) to keep its own runtime short. This test evals
+# the real functions out of the script and drives them with fake bridge state,
+# inside `timeout` so a regression cannot hang the suite.
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+WATCH="$HERE/egress-watch.sh"
+
+fail=0
+total=0
+ck() {
+  total=$((total + 1))
+  local msg="$1" ok="$2"
+  if [ "$ok" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi
+}
+
+TD="$(mktemp -d "${TMPDIR:-/tmp}/stop-drain.XXXXXX")"
+trap 'rm -rf "$TD"' EXIT
+
+# --- extract the real functions, fail loudly if the names move ---------------
+pending_fn=$(sed -n '/^bridge_outbound_pending()/,/^}/p' "$WATCH")
+drain_fn=$(sed -n '/^drain_before_stop()/,/^}/p' "$WATCH")
+ck "egress-watch defines bridge_outbound_pending" "$([ -n "$pending_fn" ] && echo 0 || echo 1)"
+ck "egress-watch defines drain_before_stop" "$([ -n "$drain_fn" ] && echo 0 || echo 1)"
+if [ -z "$pending_fn" ] || [ -z "$drain_fn" ]; then
+  echo "stop-drain: FAIL (functions missing)"
+  exit 1
+fi
+
+LIB="$TD/lib.sh"
+{
+  printf 'egress_now() { date +%%s; }\n'
+  printf 'log() { printf "%%s\\n" "$*" >> "$WATCH_LOG"; }\n'
+  printf '%s\n' "$pending_fn"
+  printf '%s\n' "$drain_fn"
+} > "$LIB"
+
+export HOME="$TD/home"
+mkdir -p "$HOME/.config/opencode"
+export WATCH_LOG="$TD/watch.log"
+
+# A fresh bridge-state area + log for every case.
+fixture() {
+  rm -rf "$HOME/.config/opencode"; mkdir -p "$HOME/.config/opencode"
+  : > "$WATCH_LOG"
+}
+pending() { timeout 10 bash -c '. "$1"; bridge_outbound_pending' _ "$LIB" 2>/dev/null; }
+
+Q2='{"queue":[{"a":1},{"a":2}]}'
+Q1='{"queue":[{"a":1}]}'
+Q0='{"queue":[]}'
+
+# --------------------------------------------------- pending count semantics
+fixture
+ck "no bridge state means nothing pending" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
+
+fixture
+printf '%s\n' "$Q2" > "$HOME/.config/opencode/tg-chats.json"
+ck "a single bridge queue is counted" "$([ "$(pending)" = 2 ] && echo 0 || echo 1)"
+
+fixture
+printf '%s\n' "$Q2" > "$HOME/.config/opencode/tg-chats.json"
+printf '%s\n' "$Q1" > "$HOME/.config/opencode/tg-chats-bot5.json"
+printf '%s\n' "$Q0" > "$HOME/.config/opencode/tg-chats-bot6.json"
+ck "every bot state file contributes to the total" "$([ "$(pending)" = 3 ] && echo 0 || echo 1)"
+
+fixture
+printf '%s\n' 'not json at all' > "$HOME/.config/opencode/tg-chats.json"
+ck "a malformed bridge state counts as zero" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
+
+fixture
+printf '%s\n' '{"queue":"nope"}' > "$HOME/.config/opencode/tg-chats.json"
+ck "a non-array queue counts as zero" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
+
+fixture
+printf '%s\n' '{"queue":[{"a":1}]}' > "$HOME/.config/opencode/tg-chats-other.json"
+printf '%s\n' 'junk' > "$HOME/.config/opencode/unrelated.json"
+ck "only tg-chats* files are read" "$([ "$(pending)" = 1 ] && echo 0 || echo 1)"
+
+# ----------------------------------------------------------- drain behaviour
+drain() { # env STOP_DRAIN_MAX/MIN/POLL prepared by caller; sets RC, ELAPSED
+  local start end
+  start=$(date +%s)
+  timeout 20 bash -c '. "$1"; drain_before_stop' _ "$LIB" >/dev/null 2>&1
+  RC=$?
+  end=$(date +%s)
+  ELAPSED=$(( end - start ))
+}
+
+fixture
+STOP_DRAIN_MAX=0
+export STOP_DRAIN_MAX
+drain
+unset STOP_DRAIN_MAX
+ck "MAX=0 disables the drain (returns immediately)" "$([ "$RC" -eq 0 ] && [ "$ELAPSED" -eq 0 ] && echo 0 || echo 1)"
+ck "a disabled drain writes no log lines" "$([ ! -s "$WATCH_LOG" ] && echo 0 || echo 1)"
+
+fixture
+STOP_DRAIN_MAX=bogus
+export STOP_DRAIN_MAX
+drain
+unset STOP_DRAIN_MAX
+ck "a non-numeric MAX disables the drain instead of erroring" "$([ "$RC" -eq 0 ] && [ "$ELAPSED" -eq 0 ] && echo 0 || echo 1)"
+
+# Empty queues: must wait at least MIN (bridges may still be flushing on poll)
+# and then return without burning the full window.
+fixture
+STOP_DRAIN_MAX=5 STOP_DRAIN_MIN=1 STOP_DRAIN_POLL=0.1
+export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+drain
+unset STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+ck "empty queues return rc 0" "$([ "$RC" -eq 0 ] && echo 0 || echo 1)"
+ck "empty queues still honour the minimum wait" "$([ "$ELAPSED" -ge 1 ] && echo 0 || echo 1)"
+ck "empty queues do not burn the full window" "$([ "$ELAPSED" -lt 5 ] && echo 0 || echo 1)"
+ck "empty queues are logged as delivered" \
+  "$(grep -q 'outbound queues empty after' "$WATCH_LOG" && echo 0 || echo 1)"
+ck "the wait is announced with its bounds" \
+  "$(grep -q 'waiting up to 5s (min 1s)' "$WATCH_LOG" && echo 0 || echo 1)"
+ck "an empty drain is not reported as a timeout" \
+  "$(! grep -q 'timeout after' "$WATCH_LOG" && echo 0 || echo 1)"
+
+# Queue clears mid-wait: drain returns as soon as it is empty (after MIN).
+fixture
+printf '%s\n' '{"queue":[{"a":1},{"a":2}]}' > "$HOME/.config/opencode/tg-chats.json"
+( sleep 0.5; printf '%s\n' '{"queue":[]}' > "$HOME/.config/opencode/tg-chats.json" ) &
+flusher=$!
+STOP_DRAIN_MAX=8 STOP_DRAIN_MIN=1 STOP_DRAIN_POLL=0.1
+export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+drain
+unset STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+wait "$flusher" 2>/dev/null
+ck "a queue that clears mid-wait returns rc 0" "$([ "$RC" -eq 0 ] && echo 0 || echo 1)"
+ck "a queue that clears does not wait for the timeout" \
+  "$([ "$ELAPSED" -lt 6 ] && echo 0 || echo 1)"
+ck "the flushed queue is logged as delivered" \
+  "$(grep -q 'outbound queues empty after' "$WATCH_LOG" && echo 0 || echo 1)"
+
+# Queue never clears: drain must stop at MAX, name the pending count, and still
+# let the stop proceed (rc 0) -- a stuck bridge can never block the stop.
+fixture
+printf '%s\n' '{"queue":[{"a":1},{"a":2},{"a":3}]}' > "$HOME/.config/opencode/tg-chats.json"
+STOP_DRAIN_MAX=1 STOP_DRAIN_MIN=0 STOP_DRAIN_POLL=0.1
+export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+drain
+unset STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+ck "an uncleared queue still returns rc 0 (never blocks the stop)" "$([ "$RC" -eq 0 ] && echo 0 || echo 1)"
+ck "an uncleared queue stops at the maximum window" "$([ "$ELAPSED" -ge 1 ] && [ "$ELAPSED" -lt 15 ] && echo 0 || echo 1)"
+ck "the timeout names how much is still queued" \
+  "$(grep -q 'timeout after .*pending outbound=3' "$WATCH_LOG" && echo 0 || echo 1)"
+ck "a timeout is not reported as delivered" \
+  "$(! grep -q 'outbound queues empty' "$WATCH_LOG" && echo 0 || echo 1)"
+
+# MAX below MIN: the window is a hard cap, so MAX wins.
+fixture
+STOP_DRAIN_MAX=1 STOP_DRAIN_MIN=30 STOP_DRAIN_POLL=0.1
+export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+drain
+unset STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
+ck "MAX caps the wait even when MIN is larger" "$([ "$RC" -eq 0 ] && [ "$ELAPSED" -lt 15 ] && echo 0 || echo 1)"
+
+if [ "$fail" -eq 0 ]; then echo "stop-drain: PASS ($total checks)"; else echo "stop-drain: FAIL ($total checks)"; fi
+exit "$fail"
