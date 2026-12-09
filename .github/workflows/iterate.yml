@@ -372,6 +372,12 @@ jobs:
         # are proven by effect against throwaway git repos and a bare remote.
         run: bash .github/scripts/rebuild-baseline.test.sh
 
+      - name: Self-test snapshot pinner
+        # R3581: the pinner is all that keeps snapshot trees reachable across
+        # gc. Real git objects + sqlite: incremental markers, packed refs,
+        # pruned refs, DB rollback, and the broken-alternate boot race.
+        run: bash .github/scripts/pin-snapshot-refs.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail
