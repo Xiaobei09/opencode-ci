@@ -462,8 +462,11 @@ jobs:
             echo "gh already installed: $(gh --version | head -1)"
           fi
           gh auth setup-git
-          git config --global user.name "opencode-ci"
-          git config --global user.email "opencode-ci@users.noreply.github.com"
+          # R3690（运营者「重启导致 git 用户设置恢复，git 应该使用账户名」）：
+          # 不再用通用 CI 机器人身份，直接跟随触发 run 的 GitHub 账号；
+          # actor_id 用于 GitHub noreply 邮箱，保证提交作者与账号一致。
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
 
       - name: Clone sessions repository
         run: |
