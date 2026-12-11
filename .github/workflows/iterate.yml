@@ -379,6 +379,11 @@ jobs:
         # and decides quota-tail recovery. Fake selector + temp HOME; offline.
         run: timeout 900 bash .github/scripts/select-egress-step.test.sh
 
+      - name: Self-test egress pool
+        # R3780: 16-lane pool publisher + demand-driven manager. Fake selector
+        # and temp HOME; proves reasons, cooldown, dedupe and hygiene offline.
+        run: timeout 900 bash .github/scripts/exit-pool.test.sh
+
       - name: Self-test rollover/stop gate
         # R3577: a request for a stopped/halted/offline bot must not suppress
         # quota-tail recovery or the loop pause; fake HOME, real JSON readers.

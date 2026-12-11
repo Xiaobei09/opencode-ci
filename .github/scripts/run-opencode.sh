@@ -64,6 +64,13 @@ EGRESS_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 export EGRESS_STATE_DIR="$EGRESS_DIR"
 export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
 mkdir -p "$EGRESS_DIR"
+# R3780: lane requests are per-round intent written by a live bridge. A new
+# round must not spend ~9s per lane provisioning exits for a bridge that is
+# already gone; hot reload (same round) keeps them, because the host may
+# restart while a request is still in flight.
+if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
+  rm -f "$HOME/.config/opencode/exit-lane-requests"/lane-*.json 2>/dev/null || true
+fi
 # R3569: mark this round as "records its own host" BEFORE any host exists. The
 # watcher treats a present (even placeholder) record file as authoritative: if
 # no recorded pid is alive, nothing of this round is running, so it must not
@@ -218,10 +225,40 @@ start_proxy() {
 GATEWAY_LANE="${EGRESS_EXTRA_LANE:-1}"
 GATEWAY_PORT="${EGRESS_EXTRA_PORT:-8101}"
 GATEWAY_PROVIDER="${EGRESS_EXTRA_PROVIDER:-opencode-x1}"
+# R3780: the alias pool. All lane ports are declared/listened from boot (the
+# host cannot add providers at runtime); upstream selection stays demand-driven
+# via exit-pool-manager.sh. EGRESS_EXTRA_LANES=0 keeps the old canonical-only /
+# two-lane behavior (EGRESS_EXTRA_SLOTS=0 disables the pool entirely).
+EXTRA_LANES="${EGRESS_EXTRA_LANES:-16}"
+case "$EXTRA_LANES" in ''|*[!0-9]*) EXTRA_LANES=16 ;; esac
+[ "$EXTRA_LANES" -gt 32 ] && EXTRA_LANES=32
+GATEWAY_BASE_PORT="${EGRESS_EXTRA_BASE_PORT:-8101}"
+case "$GATEWAY_BASE_PORT" in ''|*[!0-9]*) GATEWAY_BASE_PORT=8101 ;; esac
+SLOTS_ENABLED=1
+[ "${EGRESS_EXTRA_SLOTS:-1}" = "0" ] && SLOTS_ENABLED=0
+POOL_ENABLED=0
+[ "$SLOTS_ENABLED" = 1 ] && [ "$EXTRA_LANES" -ge 3 ] && POOL_ENABLED=1
+POOL_LANES="$EXTRA_LANES"
+[ "$SLOTS_ENABLED" = 1 ] || POOL_LANES=0
+# Lane 1 is always the first port of the pool. If the legacy single-lane env
+# disagrees, the pool wins so the alias pin and the listener stay identical.
+[ "$POOL_ENABLED" = 1 ] && GATEWAY_PORT="$GATEWAY_BASE_PORT"
+gateway_slots_spec() {
+  local i port spec=""
+  i=1
+  while [ "$i" -le "$EXTRA_LANES" ]; do
+    port=$((GATEWAY_BASE_PORT + i - 1))
+    spec="${spec:+$spec,}${port}:${i}"
+    i=$((i + 1))
+  done
+  printf '%s' "$spec"
+}
 GATEWAY_DIR="$EGRESS_DIR/slots/$GATEWAY_LANE"
 GATEWAY_PIDFILE="$EGRESS_DIR/gateway.pid"
 GATEWAY_PID="${EGRESS_GATEWAY_PID:-}"
 GATEWAY_READY=0
+POOL_PIDFILE="$EGRESS_DIR/exit-pool-manager.pid"
+POOL_PID=""
 # R3770: the live config is restored state; the committed CI `opencode.json` is
 # the only source for alias providers. Merge before the host starts, otherwise
 # `/exit` can never resolve `opencode-xN`. Run even when the lane is unavailable:
@@ -242,7 +279,7 @@ gateway_pid_owned() { # <pid>
     && grep -qa 'egress-gateway\.py' "/proc/$p/cmdline" 2>/dev/null
 }
 start_gateway() {
-  EGRESS_GATEWAY_SLOTS="${GATEWAY_PORT}:${GATEWAY_LANE}" \
+  EGRESS_GATEWAY_SLOTS="$(gateway_slots_spec)" \
   EGRESS_STATE_DIR="$EGRESS_DIR" \
     python3 "$SCRIPT_DIR/egress-gateway.py" \
     > "$EGRESS_DIR/gateway.log" 2>&1 &
@@ -258,44 +295,14 @@ start_gateway() {
   done
   return 1
 }
-# R3770: publish the lane table the bridge reads for /exit. The canonical lane
-# is always present; lane 1 is `available:false` unless the gateway is healthy
-# and the selector wrote a slot upstream. The bridge refuses an unavailable
-# lane instead of silently switching a session to a dead baseURL.
-write_exit_slots() { # <reason-when-unavailable>
-  local reason="${1:-not_selected}" slot_state="$GATEWAY_DIR/exit-proxy.json"
-  local slot_up="" avail=false tmp dir
-  [ -s "$GATEWAY_DIR/upstream" ] && slot_up=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || true)
-  [ "$GATEWAY_READY" = 1 ] && [ -n "$slot_up" ] && avail=true
-  dir="$(dirname "$HOME/.config/opencode/exit-slots.json")"
-  mkdir -p "$dir" 2>/dev/null || return 1
-  tmp="$HOME/.config/opencode/exit-slots.json.tmp.$$"
-  jq -n \
-    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    --arg canon_kind "$(jq -r '.kind // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
-    --arg canon_up "$(jq -r '.upstream // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
-    --arg canon_egress "$(jq -r '.egress_ip // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
-    --arg canon_direct "$(jq -r '.direct_ip // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
-    --arg canon_port "$EGRESS_LOCAL_PORT" \
-    --arg slot_kind "$(jq -r '.kind // ""' "$slot_state" 2>/dev/null || true)" \
-    --arg slot_up "$slot_up" \
-    --arg slot_egress "$(jq -r '.egress_ip // ""' "$slot_state" 2>/dev/null || true)" \
-    --arg slot_direct "$(jq -r '.direct_ip // ""' "$slot_state" 2>/dev/null || true)" \
-    --arg slot_port "$GATEWAY_PORT" \
-    --arg slot_provider "$GATEWAY_PROVIDER" \
-    --arg slot_lane "$GATEWAY_LANE" \
-    --arg reason "$reason" \
-    --argjson slot_available "$avail" \
-    '{updated_at:$at, slots:[
-       {lane:0, provider:"opencode", port:($canon_port|tonumber),
-        available:true, kind:$canon_kind, upstream:$canon_up,
-        egress_ip:$canon_egress, direct_ip:$canon_direct},
-       {lane:($slot_lane|tonumber), provider:$slot_provider, port:($slot_port|tonumber),
-        available:$slot_available, kind:$slot_kind, upstream:$slot_up,
-        egress_ip:$slot_egress, direct_ip:$slot_direct, reason:$reason}
-     ]}' > "$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$HOME/.config/opencode/exit-slots.json" || { rm -f "$tmp"; return 1; }
-  chmod 600 "$HOME/.config/opencode/exit-slots.json" 2>/dev/null || true
+# R3780: publish the full lane table the bridge reads. The dedicated script
+# derives every lane from the slot state, the bridge's request files and the
+# manager markers; keeping it out of this file also lets the manager refresh
+# the table without re-running the supervisor.
+write_exit_slots() { # [reason ignored; kept for existing call sites]
+  EGRESS_EXTRA_LANES="$POOL_LANES" \
+  EGRESS_EXTRA_BASE_PORT="$GATEWAY_BASE_PORT" \
+    bash "$SCRIPT_DIR/write-exit-slots.sh"
 }
 # R3520（运营者：「以后宿主总是开 debug，进一步抓出根本原因」）：步间空档的
 # 活体探针。空档里没有 socket、没有 assistant 行，INFO 日志什么都看不见，所以
@@ -379,10 +386,39 @@ else
   tail -20 "$EGRESS_DIR/proxy.log" 2>/dev/null || true
   exit 1
 fi
-# R3770: optional extra exit lane. Only start the gateway when the selector
-# actually wrote a slot upstream; a failed/unavailable lane never blocks the
-# canonical round.
-if [ -s "$GATEWAY_DIR/upstream" ]; then
+# R3770/R3780: one gateway process serves every extra lane. In pool mode it is
+# started even before any lane has an upstream: the host's provider aliases are
+# fixed at boot, and the manager adds upstreams on demand. With a legacy
+# 1-2 lane config keep the old "only start when lane 1 was selected" behavior.
+pool_pid_owned() { # <pid>
+  local p="${1:-}"
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
+    && grep -qa 'exit-pool-manager\.sh' "/proc/$p/cmdline" 2>/dev/null
+}
+start_pool_manager() {
+  local _pm="" _sup=""
+  if [ -s "$POOL_PIDFILE" ]; then
+    read -r _pm _sup < "$POOL_PIDFILE" 2>/dev/null || true
+    case "${_pm:-}" in ''|*[!0-9]*) _pm="" ;; esac
+    # The supervisor pid ties a manager to this round. Hot reload keeps the
+    # same bash pid, so adoption is safe; a manager left by an older round is
+    # not adopted (it exits on its own next tick).
+    if [ -n "$_pm" ] && [ "${_sup:-}" = "$$" ] && pool_pid_owned "$_pm"; then
+      POOL_PID="$_pm"
+      say "exit pool manager adopted: pid=$POOL_PID lanes=$EXTRA_LANES"
+      return 0
+    fi
+  fi
+  EXIT_POOL_SUPERVISOR_PID=$$ \
+  EGRESS_EXTRA_LANES="$EXTRA_LANES" \
+  EGRESS_EXTRA_BASE_PORT="$GATEWAY_BASE_PORT" \
+    nohup bash "$SCRIPT_DIR/exit-pool-manager.sh" \
+    >> "$EGRESS_DIR/exit-pool-manager.log" 2>&1 &
+  POOL_PID=$!
+  printf '%s %s\n' "$POOL_PID" "$$" > "$POOL_PIDFILE" 2>/dev/null || true
+  say "exit pool manager started: pid=$POOL_PID lanes=$EXTRA_LANES log=$EGRESS_DIR/exit-pool-manager.log"
+}
+if [ "$SLOTS_ENABLED" = 1 ] && { [ "$POOL_ENABLED" = 1 ] || [ -s "$GATEWAY_DIR/upstream" ]; }; then
   if ! gateway_pid_owned "$GATEWAY_PID"; then GATEWAY_PID=""; fi
   if [ -z "$GATEWAY_PID" ] && [ -s "$GATEWAY_PIDFILE" ]; then
     _gp=$(tr -cd '0-9' < "$GATEWAY_PIDFILE" 2>/dev/null | head -c 9)
@@ -390,31 +426,34 @@ if [ -s "$GATEWAY_DIR/upstream" ]; then
   fi
   if [ -n "$GATEWAY_PID" ] && gateway_healthy; then
     GATEWAY_READY=1
-    echo "egress gateway: adopting pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+    echo "egress gateway: adopting pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
   elif gateway_healthy; then
     # The listener belongs to us (its health shape is lane-specific) but the
     # pid was lost across a restart; use it without claiming ownership.
     GATEWAY_READY=1
-    echo "egress gateway: adopting unowned listener lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+    echo "egress gateway: adopting unowned listener lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
   else
     GATEWAY_PID=""
     if start_gateway; then
-      echo "egress gateway: started pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+      echo "egress gateway: started pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
     else
-      echo "::warning::extra egress gateway failed to start; lane $GATEWAY_LANE stays unavailable (canonical egress continues)"
+      echo "::warning::extra egress gateway failed to start; extra lanes stay unavailable (canonical egress continues)"
       tail -20 "$EGRESS_DIR/gateway.log" 2>/dev/null | redact || true
     fi
   fi
   if [ "$GATEWAY_READY" = 1 ]; then
     export EGRESS_GATEWAY_PID="$GATEWAY_PID"
     echo "egress lane $GATEWAY_LANE: provider=$GATEWAY_PROVIDER port=$GATEWAY_PORT upstream=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || echo '?') egress=$(jq -r '.egress_ip // "?"' "$GATEWAY_DIR/exit-proxy.json" 2>/dev/null || echo '?')"
-    write_exit_slots "" || echo "::warning::could not write exit-slots.json for lane $GATEWAY_LANE"
-  else
-    write_exit_slots "gateway_unhealthy" || true
   fi
+  write_exit_slots "" || echo "::warning::could not write exit-slots.json (lanes=$POOL_LANES)"
+  if [ "$POOL_ENABLED" = 1 ]; then start_pool_manager; fi
 else
-  write_exit_slots "not_selected" || true
-  echo "egress lane $GATEWAY_LANE: not selected (canonical egress only)"
+  write_exit_slots "" || true
+  if [ "$SLOTS_ENABLED" = 0 ]; then
+    echo "egress pool: disabled (EGRESS_EXTRA_SLOTS=0; canonical egress only)"
+  else
+    echo "egress lane $GATEWAY_LANE: not selected (canonical egress only)"
+  fi
 fi
 # R2755 (operator: "增加一个恢复模式：要求使用干净环境，自动新增一个会话并且临时将
 # 一个bot的会话切换到这个会话，并且注入提示词，要求其修复ci，同时其他会话都不

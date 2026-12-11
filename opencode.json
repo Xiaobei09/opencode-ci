@@ -21,6 +21,321 @@
         "mimo-v2.6-flash-free": {},
         "nemotron-3.5-lightning-free": {}
       }
+    },
+    "opencode-x2": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 2",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8102/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x3": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 3",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8103/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x4": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 4",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8104/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x5": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 5",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8105/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x6": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 6",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8106/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x7": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 7",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8107/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x8": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 8",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8108/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x9": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 9",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8109/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x10": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 10",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8110/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x11": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 11",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8111/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x12": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 12",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8112/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x13": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 13",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8113/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x14": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 14",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8114/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x15": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 15",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8115/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    },
+    "opencode-x16": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 16",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8116/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
     }
   },
   "websearch": {

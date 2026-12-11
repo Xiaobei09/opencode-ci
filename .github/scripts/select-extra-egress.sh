@@ -40,6 +40,10 @@ SLOTS_FILE="$HOME/.config/opencode/exit-slots.json"
 log() { printf '[egress-extra] %s\n' "$*"; }
 
 write_slots() { # <canon-state> <slot-state|empty> <slot-available>
+  # R3780: in pool mode the manager owns exit-slots.json (it must keep all 16
+  # lanes visible). A provisional two-lane table written here would briefly hide
+  # the other lanes and make the bridge move sessions off them.
+  [ "${EGRESS_EXTRA_WRITE_SLOTS:-1}" = "0" ] && return 0
   local canon="$1" slot="$2" available="${3:-false}" tmp dir
   dir="$(dirname "$SLOTS_FILE")"
   mkdir -p "$dir" || return 1
