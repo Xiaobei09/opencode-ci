@@ -99,6 +99,21 @@ exit 99
 STUB
 chmod +x "$WS/.github/scripts/select-proxy.sh"
 
+# R3770: the optional extra lane selector is invoked only after the canonical
+# handoff is proven; its failure must stay a warning, never fail the round.
+cat > "$WS/.github/scripts/select-extra-egress.sh" <<'STUB'
+#!/usr/bin/env bash
+set +e
+printf '%s\n' "${EXTRA_STUB_MODE:-ok}" > "$RUNNER_TEMP/extra-called.txt"
+if [ "${EXTRA_STUB_MODE:-ok}" = "fail" ]; then
+  echo "[egress-extra] stub failure"
+  exit 2
+fi
+printf '%s\n' '{"slots":[]}' > "$HOME/.config/opencode/exit-slots.json"
+exit 0
+STUB
+chmod +x "$WS/.github/scripts/select-extra-egress.sh"
+
 export GITHUB_WORKSPACE="$WS"
 export RUNNER_TEMP="$TD/rt"
 export GITHUB_ENV="$TD/github-env"
@@ -113,7 +128,7 @@ fresh() { # fresh HOME + clean env/output + empty egress dir
   mkdir -p "$HOME/.config/opencode" "$RUNNER_TEMP/egress"
   : > "$GITHUB_ENV"
   : > "$GITHUB_OUTPUT"
-  rm -f "$RUNNER_TEMP/exit-proxy.env" "$RUNNER_TEMP/stub-prev.txt"
+  rm -f "$RUNNER_TEMP/exit-proxy.env" "$RUNNER_TEMP/stub-prev.txt" "$RUNNER_TEMP/extra-called.txt"
 }
 
 stale() { # files a failed selection must delete
@@ -203,6 +218,22 @@ ck "quota-tail decision is logged once with prev/new" \
   "$(grep -q 'quota-tail recover: prev=none' "$TD/stdout" && echo 0 || echo 1)"
 ck "success writes exactly one quota-recover line" \
   "$([ "$(grep -c '^RESUME_ONCE_QUOTA_RECOVER=' "$GITHUB_ENV")" -eq 1 ] && echo 0 || echo 1)"
+ck "R3770: extra lane selector runs after a proven canonical handoff" \
+  "$([ "$(cat "$RUNNER_TEMP/extra-called.txt" 2>/dev/null)" = "ok" ] && echo 0 || echo 1)"
+
+fresh extrafail
+EXTRA_STUB_MODE=fail run ok-direct
+ck "R3770: a failed extra lane stays non-fatal (canonical round exits 0)" \
+  "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
+ck "R3770: the extra-lane failure is a visible warning" \
+  "$(grep -q 'extra egress unavailable' "$TD/stdout" && echo 0 || echo 1)"
+ck "R3770: canonical handoff env survives the extra-lane failure" \
+  "$(grep -q '^HTTPS_PROXY=http://127\.0\.0\.1:' "$RUNNER_TEMP/exit-proxy.env" && echo 0 || echo 1)"
+
+fresh extradisabled
+EGRESS_EXTRA_SLOTS=0 run ok-direct
+ck "R3770: EGRESS_EXTRA_SLOTS=0 skips the extra selector" \
+  "$([ ! -e "$RUNNER_TEMP/extra-called.txt" ] && echo 0 || echo 1)"
 
 fresh prox
 run ok-proxy

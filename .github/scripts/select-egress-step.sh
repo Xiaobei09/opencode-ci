@@ -68,10 +68,14 @@ fi
 # additive and non-fatal: the canonical egress above is the remote-repair
 # channel and must stay usable even when no second relay passes the probe.
 if [ "${EGRESS_EXTRA_SLOTS:-1}" != "0" ]; then
-  if bash "$GITHUB_WORKSPACE/.github/scripts/select-extra-egress.sh" 2>&1 \
-       | tee "$RUNNER_TEMP/select-extra-egress.log"; then
+  # Do not rely on `tee`'s exit status: this script runs under `bash -e`
+  # (no pipefail), where a failed selector would otherwise look "selected".
+  if bash "$GITHUB_WORKSPACE/.github/scripts/select-extra-egress.sh" \
+       > "$RUNNER_TEMP/select-extra-egress.log" 2>&1; then
+    cat "$RUNNER_TEMP/select-extra-egress.log"
     echo "extra egress: selected"
   else
+    cat "$RUNNER_TEMP/select-extra-egress.log"
     echo "::warning::extra egress unavailable; canonical egress continues (see select-extra-egress.log)"
   fi
 else
