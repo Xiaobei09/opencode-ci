@@ -57,6 +57,13 @@ DB_ZSTD_LONG_WINDOW = 27
 HOME_EXCLUDES: tuple[str, ...] = (
     "./work",
     "./.cache",
+    # R3771: regenerable build workspaces/caches.  ~/.gradle is the Gradle
+    # cache (measured up to ~12 GB on 2026-12-11); ~/tools is the target build
+    # workspace (Flutter SDK + artifacts, ~3.8 GB, including a full
+    # flutter/flutter git clone).  env-sync.sh/env-backup.sh already exclude
+    # both; the drift test enforces this list stays aligned.
+    "./.gradle",
+    "./tools",
     # R3240: the R2194 shard-verification workspace (425 MB / 8,027 files,
     # last touched 2026-12-02) is a finished round product, not live state.
     # Packaging it cost 1.8s of tar time and 23 MiB of upload every round and
