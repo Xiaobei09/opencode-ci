@@ -245,6 +245,12 @@ POOL_LANES="$EXTRA_LANES"
 [ "$POOL_ENABLED" = 1 ] && GATEWAY_PORT="$GATEWAY_BASE_PORT"
 gateway_slots_spec() {
   local i port spec=""
+  # EGRESS_EXTRA_LANES=0 disables the pool; a legacy lane-1 listener may still
+  # exist (restored session on opencode-x1), so keep its single-port spec.
+  if [ "$EXTRA_LANES" -lt 1 ]; then
+    printf '%s:%s' "$GATEWAY_PORT" "$GATEWAY_LANE"
+    return 0
+  fi
   i=1
   while [ "$i" -le "$EXTRA_LANES" ]; do
     port=$((GATEWAY_BASE_PORT + i - 1))
