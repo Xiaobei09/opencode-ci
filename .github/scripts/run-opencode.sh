@@ -222,6 +222,16 @@ GATEWAY_DIR="$EGRESS_DIR/slots/$GATEWAY_LANE"
 GATEWAY_PIDFILE="$EGRESS_DIR/gateway.pid"
 GATEWAY_PID="${EGRESS_GATEWAY_PID:-}"
 GATEWAY_READY=0
+# R3770: the live config is restored state; the committed CI `opencode.json` is
+# the only source for alias providers. Merge before the host starts, otherwise
+# `/exit` can never resolve `opencode-xN`. Run even when the lane is unavailable:
+# a session already switched to an alias must still resolve it to switch back.
+REPO_CFG="${GITHUB_WORKSPACE:-}/opencode.json"
+if [ -s "$REPO_CFG" ]; then
+  python3 "$SCRIPT_DIR/merge-provider-aliases.py" \
+    "$REPO_CFG" "$HOME/.config/opencode/opencode.json" "$GATEWAY_PROVIDER" "$GATEWAY_PORT" \
+    || echo "::warning::could not merge provider aliases; extra exit will not be selectable"
+fi
 gateway_healthy() {
   curl -fsS -m 2 "http://127.0.0.1:${GATEWAY_PORT}/__egress_health" 2>/dev/null \
     | jq -e --argjson lane "$GATEWAY_LANE" '.ok == true and .lane == $lane' >/dev/null 2>&1

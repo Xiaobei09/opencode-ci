@@ -13,7 +13,7 @@
 #   * a missing upstream fails closed with 502 (never implicit direct).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-exec python3 - "$HERE/egress-gateway.py" <<'PY'
+exec python3 - "$HERE/egress-gateway.py" "$HERE/merge-provider-aliases.py" <<'PY'
 import json
 import os
 import shutil
@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 GATEWAY = sys.argv[1]
+MERGE = sys.argv[2]
 fail = 0
 total = 0
 
@@ -196,6 +197,63 @@ def main():
         time.sleep(0.2)
         text = (td / "gateway.log").read_text(errors="replace")
         ck("failure is logged with the missing upstream", "invalid/missing upstream" in text, text[-300:])
+
+        # R3770: the committed CI config is the only source of alias providers;
+        # merging must keep live keys and pin this round's gateway port.
+        repo_cfg = td / "repo-opencode.json"
+        live_cfg = td / "live-opencode.json"
+        repo_cfg.write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "opencode-x1": {
+                            "canonical": "opencode",
+                            "settings": {"baseURL": "http://127.0.0.1:1/stale"},
+                            "models": {"m1": {}},
+                        }
+                    }
+                }
+            )
+        )
+        live_cfg.write_text(json.dumps({"websearch": {"provider": "exa"}, "permission": {"bash": "allow"}}))
+        merge = [sys.executable, MERGE, str(repo_cfg), str(live_cfg), "opencode-x1", "18101"]
+
+        def run_merge():
+            return subprocess.run(merge, capture_output=True, text=True)
+
+        r = run_merge()
+        merged = json.loads(live_cfg.read_text())
+        ck(
+            "alias merge keeps live settings and pins the gateway port",
+            r.returncode == 0
+            and merged["websearch"] == {"provider": "exa"}
+            and merged["permission"] == {"bash": "allow"}
+            and merged["providers"]["opencode-x1"]["settings"]["baseURL"]
+            == "http://127.0.0.1:18101/inference/openai/v1"
+            and merged["providers"]["opencode-x1"]["models"] == {"m1": {}},
+            merged,
+        )
+        first = live_cfg.read_text()
+        run_merge()
+        ck("alias merge is idempotent", live_cfg.read_text() == first)
+
+        broken = td / "broken-opencode.json"
+        broken.write_text("{not json")
+        r = subprocess.run(
+            [sys.executable, MERGE, str(repo_cfg), str(broken), "opencode-x1", "18101"],
+            capture_output=True,
+            text=True,
+        )
+        ck("invalid live config is refused and left untouched", r.returncode != 0 and broken.read_text() == "{not json")
+
+        plain = td / "plain-opencode.json"
+        plain.write_text(json.dumps({"providers": {}}))
+        r = subprocess.run(
+            [sys.executable, MERGE, str(plain), str(live_cfg), "opencode-x1", "18101"],
+            capture_output=True,
+            text=True,
+        )
+        ck("repo without providers is a no-op", r.returncode == 0 and live_cfg.read_text() == first)
     finally:
         if proc is not None:
             proc.terminate()
