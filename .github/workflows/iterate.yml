@@ -211,7 +211,13 @@ jobs:
         # R3590: only a structured, this-run, current-upstream 429 may end the
         # round; stopped-Bot turns are ignored unless real/continuation/seed,
         # and the blacklist reason and ttl differ by preflight mode.
+        # R3770: an alias-lane (`opencode-xN`) 429 is not canonical evidence.
         run: timeout 900 bash .github/scripts/handle-quota.test.sh
+
+      - name: Self-test per-session egress gateway
+        # R3770: multi-lane health, GET proxying, POST body relay, incremental
+        # SSE, and fail-closed on a missing upstream. Local TLS origin only.
+        run: timeout 900 bash .github/scripts/egress-gateway.test.sh
 
       - name: Self-test quota fork request
         # R3589: after a keeping 200 probe the watcher hands the owning Bot a

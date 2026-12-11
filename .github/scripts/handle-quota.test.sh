@@ -109,6 +109,20 @@ ck "the ignore names the stale/unattributed reason" \
   "$(grep -q 'stale/unattributed quota line (this_run!=true)' "$LOG" && echo 0 || echo 1)"
 
 reset_state
+run "$AFTER_ISO" "provider_id=opencode-x1"; ck "R3770: an alias-lane 429 is ignored (canonical egress untouched)" "$(ignored; echo $?)"
+ck "R3770: the alias-lane ignore names the provider" \
+  "$(grep -q 'extra exit provider=opencode-x1' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+run "$AFTER_ISO" "provider_id=opencode"; ck "R3770: canonical provider_id still acts" "$(took_action; echo $?)"
+
+reset_state
+run "$AFTER_ISO" "provider_id=opencode-x"; ck "R3770: a non-alias provider-like value is not ignored" "$(took_action; echo $?)"
+
+reset_state
+run "$AFTER_ISO" "provider_id=?"; ck "R3770: unknown provider is treated as canonical" "$(took_action; echo $?)"
+
+reset_state
 handle_quota "src=auto-continue this_run=true upstream=direct"
 ck "a line without msg_at is ignored" "$(ignored; echo $?)"
 reset_state

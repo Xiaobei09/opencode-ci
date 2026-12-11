@@ -25,8 +25,10 @@ echo "select-proxy rc=$rc"
 if [ "$rc" -ne 0 ]; then
   # Do not leave a stale selection behind: the next run must select
   # afresh, and the failure notification must not claim an egress.
-  rm -f "$HOME/.config/opencode/exit-proxy.json" "$RUNNER_TEMP/exit-proxy.env" \
+  rm -f "$HOME/.config/opencode/exit-proxy.json" "$HOME/.config/opencode/exit-slots.json" \
+        "$RUNNER_TEMP/exit-proxy.env" \
         "$RUNNER_TEMP/egress/upstream" "$RUNNER_TEMP/egress/candidates.tsv"
+  rm -rf "$RUNNER_TEMP/egress/slots"
   # R2588/R2617：失败原因必须区分。direct quota 耗尽时探测拿到的是
   # 429；是否试过 relay 由 select-proxy 的 ERROR 行说明（当前默认
   # 不限量，所以通常是“no relay passed the path probe”）。
@@ -54,12 +56,28 @@ fi
 # to fall back to a direct connection while selection looked green.
 if [ ! -s "$RUNNER_TEMP/exit-proxy.env" ] \
    || ! grep -q '^HTTPS_PROXY=http://127\.0\.0\.1:' "$RUNNER_TEMP/exit-proxy.env"; then
-  rm -f "$HOME/.config/opencode/exit-proxy.json" "$RUNNER_TEMP/exit-proxy.env" \
+  rm -f "$HOME/.config/opencode/exit-proxy.json" "$HOME/.config/opencode/exit-slots.json" \
+        "$RUNNER_TEMP/exit-proxy.env" \
         "$RUNNER_TEMP/egress/upstream" "$RUNNER_TEMP/egress/candidates.tsv"
+  rm -rf "$RUNNER_TEMP/egress/slots"
   echo "reason=egress selection reported success but the proxy handoff env is missing/incomplete" >> "$GITHUB_OUTPUT"
   echo "::error::egress selection reported success but $RUNNER_TEMP/exit-proxy.env is missing/incomplete; ending this run (no direct fallback)"
   exit 1
 fi
+# R3770: optional second exit for per-session provider aliases. This is
+# additive and non-fatal: the canonical egress above is the remote-repair
+# channel and must stay usable even when no second relay passes the probe.
+if [ "${EGRESS_EXTRA_SLOTS:-1}" != "0" ]; then
+  if bash "$GITHUB_WORKSPACE/.github/scripts/select-extra-egress.sh" 2>&1 \
+       | tee "$RUNNER_TEMP/select-extra-egress.log"; then
+    echo "extra egress: selected"
+  else
+    echo "::warning::extra egress unavailable; canonical egress continues (see select-extra-egress.log)"
+  fi
+else
+  echo "extra egress: disabled (EGRESS_EXTRA_SLOTS=0)"
+fi
+
 # R2626: compare the previous run's egress with this run's selection.
 # "Different" means a different upstream (direct|relay:ip:port|
 # http:host:port) OR a different observed egress IP. A missing

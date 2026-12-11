@@ -688,6 +688,16 @@ handle_quota() {
     log "stale/unattributed quota line (this_run!=true); ignoring"
     return 0
   fi
+  # R3770: a 429 on an extra provider lane (`opencode-xN`) proves only that
+  # lane's upstream is exhausted. The canonical 8089 egress (provider
+  # `opencode`) may still be healthy; treating this as canonical quota would
+  # blacklist a good exit and kill the remote-repair channel. The operator can
+  # switch a session back with `/exit 0`; alias lanes are excluded here.
+  err_provider=$(printf '%s' "$line" | sed -nE 's/.*provider_id=([^ )]+).*/\1/p' | head -1)
+  if printf '%s' "$err_provider" | grep -qE '^opencode-x[0-9]+$'; then
+    log "quota 429 on extra exit provider=$err_provider; not canonical egress evidence; ignoring for stop/blacklist"
+    return 0
+  fi
   msg_at=$(printf '%s' "$line" | sed -nE 's/.*msg_at=([^ ,)]+).*/\1/p' | head -1)
   if [ -z "$msg_at" ] || [ "$msg_at" = "?" ]; then
     # No timestamp means we cannot prove the error belongs to this run. The

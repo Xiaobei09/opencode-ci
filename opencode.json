@@ -1,5 +1,28 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "opencode-x1": {
+      "canonical": "opencode",
+      "name": "OpenCode Exit 1",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8101/inference/openai/v1"
+      },
+      "models": {
+        "big-pickle": {},
+        "deepseek-v4.1-flash-free": {},
+        "muse-ember-1.1-free": {},
+        "subq-savant-1.4-free": {},
+        "flint-v1.1-free": {},
+        "seaglass-alpha-free": {},
+        "tidepool-alpha-free": {},
+        "hy4-flash-free": {},
+        "iceman-free": {},
+        "nemotron-3.5-super-vl-free": {},
+        "mimo-v2.6-flash-free": {},
+        "nemotron-3.5-lightning-free": {}
+      }
+    }
+  },
   "websearch": {
     "provider": "exa"
   },

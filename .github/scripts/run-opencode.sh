@@ -121,6 +121,11 @@ cleanup_egress() {
     kill "$WATCH_PID" 2>/dev/null
     wait "$WATCH_PID" 2>/dev/null
   fi
+  if [ -n "${GATEWAY_PID:-}" ]; then
+    kill "$GATEWAY_PID" 2>/dev/null
+    wait "$GATEWAY_PID" 2>/dev/null
+  fi
+  rm -f "$EGRESS_DIR/gateway.pid" 2>/dev/null
   if [ -n "$PROXY_PID" ]; then
     kill "$PROXY_PID" 2>/dev/null
     wait "$PROXY_PID" 2>/dev/null
@@ -205,6 +210,83 @@ start_proxy() {
   done
   return 1
 }
+# R3770: one optional gateway process serving the extra egress lane(s). A
+# session bound to provider `opencode-x1` talks plain HTTP to 127.0.0.1:8101;
+# the gateway opens its own TLS connection through the slot's upstream, so it
+# is independent of the canonical 8089 CONNECT proxy. A failure here is
+# non-fatal: the canonical lane is the remote-repair channel.
+GATEWAY_LANE="${EGRESS_EXTRA_LANE:-1}"
+GATEWAY_PORT="${EGRESS_EXTRA_PORT:-8101}"
+GATEWAY_PROVIDER="${EGRESS_EXTRA_PROVIDER:-opencode-x1}"
+GATEWAY_DIR="$EGRESS_DIR/slots/$GATEWAY_LANE"
+GATEWAY_PIDFILE="$EGRESS_DIR/gateway.pid"
+GATEWAY_PID="${EGRESS_GATEWAY_PID:-}"
+GATEWAY_READY=0
+gateway_healthy() {
+  curl -fsS -m 2 "http://127.0.0.1:${GATEWAY_PORT}/__egress_health" 2>/dev/null \
+    | jq -e --argjson lane "$GATEWAY_LANE" '.ok == true and .lane == $lane' >/dev/null 2>&1
+}
+gateway_pid_owned() { # <pid>
+  local p="${1:-}"
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
+    && grep -qa 'egress-gateway\.py' "/proc/$p/cmdline" 2>/dev/null
+}
+start_gateway() {
+  EGRESS_GATEWAY_SLOTS="${GATEWAY_PORT}:${GATEWAY_LANE}" \
+  EGRESS_STATE_DIR="$EGRESS_DIR" \
+    python3 "$SCRIPT_DIR/egress-gateway.py" \
+    > "$EGRESS_DIR/gateway.log" 2>&1 &
+  GATEWAY_PID=$!
+  printf '%s\n' "$GATEWAY_PID" > "$GATEWAY_PIDFILE" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then break; fi
+    if gateway_healthy; then
+      GATEWAY_READY=1
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+# R3770: publish the lane table the bridge reads for /exit. The canonical lane
+# is always present; lane 1 is `available:false` unless the gateway is healthy
+# and the selector wrote a slot upstream. The bridge refuses an unavailable
+# lane instead of silently switching a session to a dead baseURL.
+write_exit_slots() { # <reason-when-unavailable>
+  local reason="${1:-not_selected}" slot_state="$GATEWAY_DIR/exit-proxy.json"
+  local slot_up="" avail=false tmp dir
+  [ -s "$GATEWAY_DIR/upstream" ] && slot_up=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || true)
+  [ "$GATEWAY_READY" = 1 ] && [ -n "$slot_up" ] && avail=true
+  dir="$(dirname "$HOME/.config/opencode/exit-slots.json")"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  tmp="$HOME/.config/opencode/exit-slots.json.tmp.$$"
+  jq -n \
+    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg canon_kind "$(jq -r '.kind // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
+    --arg canon_up "$(jq -r '.upstream // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
+    --arg canon_egress "$(jq -r '.egress_ip // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
+    --arg canon_direct "$(jq -r '.direct_ip // "unknown"' "$HOME/.config/opencode/exit-proxy.json" 2>/dev/null || echo unknown)" \
+    --arg canon_port "$EGRESS_LOCAL_PORT" \
+    --arg slot_kind "$(jq -r '.kind // ""' "$slot_state" 2>/dev/null || true)" \
+    --arg slot_up "$slot_up" \
+    --arg slot_egress "$(jq -r '.egress_ip // ""' "$slot_state" 2>/dev/null || true)" \
+    --arg slot_direct "$(jq -r '.direct_ip // ""' "$slot_state" 2>/dev/null || true)" \
+    --arg slot_port "$GATEWAY_PORT" \
+    --arg slot_provider "$GATEWAY_PROVIDER" \
+    --arg slot_lane "$GATEWAY_LANE" \
+    --arg reason "$reason" \
+    --argjson slot_available "$avail" \
+    '{updated_at:$at, slots:[
+       {lane:0, provider:"opencode", port:($canon_port|tonumber),
+        available:true, kind:$canon_kind, upstream:$canon_up,
+        egress_ip:$canon_egress, direct_ip:$canon_direct},
+       {lane:($slot_lane|tonumber), provider:$slot_provider, port:($slot_port|tonumber),
+        available:$slot_available, kind:$slot_kind, upstream:$slot_up,
+        egress_ip:$slot_egress, direct_ip:$slot_direct, reason:$reason}
+     ]}' > "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$HOME/.config/opencode/exit-slots.json" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$HOME/.config/opencode/exit-slots.json" 2>/dev/null || true
+}
 # R3520（运营者：「以后宿主总是开 debug，进一步抓出根本原因」）：步间空档的
 # 活体探针。空档里没有 socket、没有 assistant 行，INFO 日志什么都看不见，所以
 # 探针在空档发生时抓现场（线程 wchan / 连接 / DB 时序）。它只读 DB，不碰宿主。
@@ -286,6 +368,43 @@ else
   echo "::error::local egress proxy is not ready (no provider trace through it); refusing direct fallback and ending this run"
   tail -20 "$EGRESS_DIR/proxy.log" 2>/dev/null || true
   exit 1
+fi
+# R3770: optional extra exit lane. Only start the gateway when the selector
+# actually wrote a slot upstream; a failed/unavailable lane never blocks the
+# canonical round.
+if [ -s "$GATEWAY_DIR/upstream" ]; then
+  if ! gateway_pid_owned "$GATEWAY_PID"; then GATEWAY_PID=""; fi
+  if [ -z "$GATEWAY_PID" ] && [ -s "$GATEWAY_PIDFILE" ]; then
+    _gp=$(tr -cd '0-9' < "$GATEWAY_PIDFILE" 2>/dev/null | head -c 9)
+    gateway_pid_owned "$_gp" && GATEWAY_PID="$_gp"
+  fi
+  if [ -n "$GATEWAY_PID" ] && gateway_healthy; then
+    GATEWAY_READY=1
+    echo "egress gateway: adopting pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+  elif gateway_healthy; then
+    # The listener belongs to us (its health shape is lane-specific) but the
+    # pid was lost across a restart; use it without claiming ownership.
+    GATEWAY_READY=1
+    echo "egress gateway: adopting unowned listener lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+  else
+    GATEWAY_PID=""
+    if start_gateway; then
+      echo "egress gateway: started pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+    else
+      echo "::warning::extra egress gateway failed to start; lane $GATEWAY_LANE stays unavailable (canonical egress continues)"
+      tail -20 "$EGRESS_DIR/gateway.log" 2>/dev/null | redact || true
+    fi
+  fi
+  if [ "$GATEWAY_READY" = 1 ]; then
+    export EGRESS_GATEWAY_PID="$GATEWAY_PID"
+    echo "egress lane $GATEWAY_LANE: provider=$GATEWAY_PROVIDER port=$GATEWAY_PORT upstream=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || echo '?') egress=$(jq -r '.egress_ip // "?"' "$GATEWAY_DIR/exit-proxy.json" 2>/dev/null || echo '?')"
+    write_exit_slots "" || echo "::warning::could not write exit-slots.json for lane $GATEWAY_LANE"
+  else
+    write_exit_slots "gateway_unhealthy" || true
+  fi
+else
+  write_exit_slots "not_selected" || true
+  echo "egress lane $GATEWAY_LANE: not selected (canonical egress only)"
 fi
 # R2755 (operator: "增加一个恢复模式：要求使用干净环境，自动新增一个会话并且临时将
 # 一个bot的会话切换到这个会话，并且注入提示词，要求其修复ci，同时其他会话都不
@@ -1104,6 +1223,7 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
     rm -f "$EGRESS_DIR/stop" "$EGRESS_DIR/hot-switch.request" \
           "$EGRESS_DIR/quota-probe.meta" "$RUNNER_TEMP/round-end.json" 2>/dev/null || true
     export EGRESS_PROXY_PID="$PROXY_PID"
+    export EGRESS_GATEWAY_PID="${GATEWAY_PID:-}"
     export EGRESS_HOT_RELOAD_PID="${HOT_RELOAD_PID:-}"
     export RUN_OPENCODE_HOT_ATTEMPT="$HOT_COUNT"
     export EGRESS_WATCH_TAIL_FROM_END=1
