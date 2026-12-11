@@ -41,13 +41,14 @@ chat() {
      + (if $m == "" then {} else {sessionMode:$m} end)
      + (if $sw == "off" then {rollover429:false} else {} end)' > "$OC/$1"
 }
-# ev <sid> <first> <last> <streak> [user] [cont] [healthy] [run]
+# ev <sid> <first> <last> <streak> [user] [cont] [healthy] [run] [egress_ip]
 ev() {
   jq -n --arg sid "$1" --argjson first "$2" --argjson last "$3" --argjson st "$4" \
         --argjson u "${5:-false}" --argjson c "${6:-false}" --argjson h "${7:-0}" \
-        --arg run "${8:-$RUNID}" \
+        --arg run "${8:-$RUNID}" --arg eg "${9:-}" \
     '{sessions:{($sid):{run:$run, first429At:$first, last429At:$last, streak:$st,
-                        userInitiated:$u, continuation:$c, healthyAt:$h}}}' \
+                        userInitiated:$u, continuation:$c, healthyAt:$h,
+                        egress_ip:$eg}}}' \
     > "$OC/quota-429-evidence.json"
 }
 # ev_keep appends a second session to the evidence file.
@@ -109,10 +110,14 @@ ck "a healthy turn after the latest 429 cancels the switch" \
 
 # --- single active session: first 429 only rotates the IP ------------------
 mkroot; reg; chat tg-chats.json ses_A ""
-ev ses_A 1000 1000 1; run_w
+ev ses_A 1000 1000 1 false false 0 "$RUNID" "203.0.113.9"; run_w
 ck "single session, streak=1: no request is written" "$([ "$(reqs)" -eq 0 ] && echo 0 || echo 1)"
 ck "single session, streak=1: mode=single and waiting for the 2nd 429" \
   "$(grep_out 'rollover_mode=single' && grep_out 'waiting for the second consecutive 429 (1/2)' && echo 0 || echo 1)"
+ck "single session, streak=1: decision log shows wait + exit + run" \
+  "$(grep_out 'rollover_candidate: sid=ses_A…' \
+     && grep_out 'healthy=0 exit=203.0.113.9 run=48240000001 action=wait reason=single-first-429' \
+     && echo 0 || echo 1)"
 
 mkroot; reg; chat tg-chats.json ses_A ""
 ev ses_A 1000 1000 1
@@ -126,6 +131,8 @@ ck "single session, streak=2: exactly one request is written" "$([ "$(reqs)" -eq
 ck "the request carries sid/ts/reason/run and the first 429" \
   "$(req_has ses_A '.sid == "ses_A" and .ts > 0 and .reason == "429-streak-1" and .first429At == 1000 and .run == "48240000001"' && echo 0 || echo 1)"
 ck "streak=2 reports rollover_triggered=1" "$(grep_out 'rollover_triggered=1' && echo 0 || echo 1)"
+ck "single session, streak=2: decision log shows rollover" \
+  "$(grep_out 'action=rollover reason=single-second-429' && echo 0 || echo 1)"
 ck "the switched session's streak is reset to 0" \
   "$(jq -e '.sessions.ses_A.streak == 0' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
 
@@ -147,6 +154,10 @@ ck "two active sessions: one request, for the earliest 429" \
   "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' && echo 0 || echo 1)"
 ck "the leftover session is marked deferred for a later round" \
   "$(jq -e '.sessions.ses_B.deferred == true' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+ck "multi: decision log names the rollover and the deferred leftover" \
+  "$(grep_out 'action=rollover reason=multi-earliest-429' \
+     && grep_out 'action=defer reason=deferred-leftover' \
+     && echo 0 || echo 1)"
 
 # --- actionable filter: a stopped owner must not block an active one ------
 mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
@@ -157,6 +168,8 @@ ck "a stopped earliest owner is skipped for the active session" \
   "$(grep_out 'skipping 1 waiting session(s)' && [ "$(reqs)" -eq 1 ] && req_has ses_B '.sid == "ses_B"' && echo 0 || echo 1)"
 ck "the waiting session is still marked deferred" \
   "$(jq -e '.sessions.ses_A.deferred == true' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+ck "stopped owner is visible as skip in the decision log" \
+  "$(grep_out 'action=skip reason=owner-stopped-halted-offline' && echo 0 || echo 1)"
 
 mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
 ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
@@ -166,6 +179,8 @@ ck "no consumable owner: the request is kept as waiting, not triggered" \
   "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_waiting=1' && echo 0 || echo 1)"
 ck "a waiting request does not reset the 429 counter" \
   "$(jq -e '.sessions.ses_A.streak == 1' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+ck "waiting owner is visible as wait-owner in the decision log" \
+  "$(grep_out 'action=wait-owner reason=owner-not-actionable' && echo 0 || echo 1)"
 
 # --- deferred leftovers ----------------------------------------------------
 mkroot; reg; chat tg-chats.json ses_A ""
@@ -179,6 +194,8 @@ jq -n --argjson f "$((NOW - 5000))" --argjson l "$((NOW - 3000))" \
 run_w
 ck "a deferred leftover is promoted without fresh evidence" \
   "$(grep_out 'rollover_mode=deferred' && [ "$(reqs)" -eq 1 ] && echo 0 || echo 1)"
+ck "deferred promotion is visible in the decision log" \
+  "$(grep_out 'action=rollover reason=deferred-promotion' && echo 0 || echo 1)"
 
 mkroot; reg; chat tg-chats.json ses_A ""
 jq -n --argjson old "$((NOW - 90000000))" '{sessions:{ses_A:{run:"old-run",first429At:1000,last429At:$old}}}' > "$OC/quota-429-evidence.json"

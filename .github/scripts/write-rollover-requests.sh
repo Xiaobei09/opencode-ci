@@ -479,6 +479,43 @@ if [ -n "$CHOSEN" ]; then
     *) CHOSEN="" ;;
   esac
 fi
+# R3691 (operator: "为什么 botX 没换"): observation-only decision log, one line
+# per candidate. The existing mode/count lines cannot explain a wait/skip (the
+# evidence is overwritten every round), so this line keeps sid/streak/health/
+# exit/run and the resolved action in the round log. It changes no state and
+# never affects the request written below.
+if [ "$CANDIDATE_N" -gt 0 ]; then
+  printf '%s' "$CANDIDATES" | jq -r \
+    --argjson new "$NEW" \
+    --argjson ev "$EVID_JSON" \
+    --arg chosen "$CHOSEN" \
+    --arg mode "$MODE" \
+    --argjson chosen_actionable "$CHOSEN_ACTIONABLE" \
+    --argjson actionable "$CANDIDATES_ACTIONABLE" '
+      ($actionable | map(.sid)) as $act
+      | .[]
+      | .sid as $sid
+      | ($new.sessions[$sid] // {}) as $n
+      | ($ev.sessions[$sid] // {}) as $e
+      | ($n.streak // 0) as $streak
+      | (if $sid == $chosen then
+           (if $chosen_actionable == 1 then "rollover" else "wait-owner" end)
+         elif ($act | index($sid)) == null then "skip"
+         elif $mode == "single" then "wait"
+         else "defer" end) as $action
+      | (if $sid == $chosen then
+           (if $chosen_actionable != 1 then "owner-not-actionable"
+            elif $mode == "single" then "single-second-429"
+            elif $mode == "multi" then "multi-earliest-429"
+            elif $mode == "deferred" then "deferred-promotion"
+            else "chosen" end)
+         elif ($act | index($sid)) == null then "owner-stopped-halted-offline"
+         elif $mode == "single" then "single-first-429"
+         elif $mode == "multi" or $mode == "deferred" then "deferred-leftover"
+         else $mode end) as $reason
+      | "rollover_candidate: sid=\($sid[0:8])… streak=\($streak) first429=\($n.first429At // 0) last429=\($n.last429At // 0) healthy=\($e.healthyAt // 0) exit=\($e.egress_ip // "-") run=\($e.run // "-") action=\($action) reason=\($reason)"
+    ' 2>/dev/null || true
+fi
 if [ -n "$CHOSEN" ]; then
   FILE="$DIR/$CHOSEN.json"
   TMP="$FILE.tmp.$$"
