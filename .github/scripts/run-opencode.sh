@@ -152,6 +152,19 @@ notify_monitor_loss() { # <watch-pid>
     | timeout 20 bash "$bin" monitoring-loss >/dev/null 2>&1 || true
 }
 
+# R3787: a host stuck in uninterruptible IO (D state) survives SIGKILL. The
+# watcher leaves $EGRESS_DIR/stop-stuck when its KILL escalation did not land;
+# the round must end in the failure class right away (no relay) instead of
+# occupying a runner until the 6h job cap.
+notify_stuck_host() { # <host-pid> <marker>
+  local bin="${TG_NOTIFY_BIN:-$SCRIPT_DIR/tg-notify.sh}" hpid="${1:-?}" marker="${2:-}"
+  local why=""
+  [ -n "$marker" ] && [ -f "$marker" ] && why=$(tr '\n' ' ' < "$marker" 2>/dev/null | cut -c1-200)
+  [ -x "$bin" ] || return 0
+  printf '%s\n' "🧊 宿主卡死：OpenCode 在不可中断 IO（D 状态）中未响应 SIGKILL（pid=$hpid），已按失败收尾（不接力）。${why:+标记：$why }需要手动派新 run 并检查宿主资源。" \
+    | timeout 20 bash "$bin" host-stuck >/dev/null 2>&1 || true
+}
+
 # R3570: wait for the host while proving the watcher is still alive. R2575 only
 # checks that the watcher survived its first second; a watcher that dies later
 # (crash, OOM, a masked `set -u` error) silently disables quota/403/no-progress
@@ -159,10 +172,18 @@ notify_monitor_loss() { # <watch-pid>
 # line looks normal. Every legitimate watcher exit writes the stop marker first,
 # so "dead watcher + no marker" is unambiguous evidence of lost monitoring.
 # Prints `lost` in that case, `ok` otherwise (also for an empty/unknown pid).
-supervise_host() { # <host-pid> <watch-pid> <stop-file>
-  local host="${1:-}" watch="${2:-}" stop="${3:-/dev/null}"
-  local poll="${EGRESS_SUPERVISE_POLL:-1}"
+supervise_host() { # <host-pid> <watch-pid> <stop-file> [stuck-file]
+  local host="${1:-}" watch="${2:-}" stop="${3:-/dev/null}" stuck="${4:-}"
+  local poll="${EGRESS_SUPERVISE_POLL:-1}" settle="${EGRESS_STUCK_SETTLE:-6}" waited=0
+  stuck_pending() { [ -n "$stuck" ] && [ "$stuck" != "0" ] && [ -f "$stuck" ]; }
   while kill -0 "$host" 2>/dev/null; do
+    # R3787: the watcher proved its KILL escalation did not land. Report it
+    # before the watcher-liveness check: the watcher legitimately exits right
+    # after writing the marker, and waiting here is exactly the 6h-cap hang.
+    if stuck_pending; then
+      printf 'stuck'
+      return 0
+    fi
     if [ -n "$watch" ] && [ "$watch" != "0" ] \
        && ! kill -0 "$watch" 2>/dev/null && [ ! -f "$stop" ]; then
       printf 'lost'
@@ -170,6 +191,21 @@ supervise_host() { # <host-pid> <watch-pid> <stop-file>
     fi
     sleep "$poll"
   done
+  # R3787: after a stop, the watcher waits a grace period before deciding that
+  # its SIGKILL landed. If killing the `timeout` wrapper makes this loop exit
+  # first, the verdict can arrive a couple of seconds later. Without this
+  # bounded settle window that race would classify the round as an external
+  # kill and relay it while the D-state child is still alive.
+  if [ -f "$stop" ]; then
+    while [ "$waited" -lt "$settle" ]; do
+      if stuck_pending; then
+        printf 'stuck'
+        return 0
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
   printf 'ok'
 }
 # R2575 (D8): the old `else` branch treated a missing handoff as
@@ -994,7 +1030,11 @@ else
       "${host_st:-0}" "${child_st:-0}" > "$EGRESS_DIR/host.pid"
     OPENCODE_STARTED_AT=$(date +%s)
     # R3570: supervise the watcher for the whole host lifetime, not just startup.
-    HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" "$EGRESS_DIR/stop")
+    # R3787: pass the stuck marker so a KILL-proof host ends the step instead of
+    # parking the runner until the job cap.
+    HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" \
+      "$EGRESS_DIR/stop" "$EGRESS_DIR/stop-stuck")
+    HOST_WAITED=1
     if [ "$HOST_SUPERVISE" = "lost" ]; then
       echo "::error::egress watcher died mid-round (pid=${WATCH_PID:-?}) without a stop marker; stopping OpenCode rather than running unmonitored"
       tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
@@ -1004,12 +1044,28 @@ else
       sleep 2
       if [ -n "${HOST_PID:-}" ]; then kill -KILL "$HOST_PID" 2>/dev/null || true; fi
       kill -KILL "$HOST_WRAPPER_PID" 2>/dev/null || true
+    elif [ "$HOST_SUPERVISE" = "stuck" ]; then
+      echo "::error::OpenCode host survived SIGKILL (uninterruptible IO / D state); failing this step now instead of waiting for the job cap"
+      tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
+      notify_stuck_host "${HOST_PID:-?}" "$EGRESS_DIR/stop-stuck"
+      # The wrapper (timeout) is killable even when its child is not; the child
+      # cannot be reaped, so `wait` would block forever. Release the wrapper and
+      # end the step in the failure class (no relay: do not start another round
+      # on a host that just froze).
+      kill -KILL "$HOST_WRAPPER_PID" 2>/dev/null || true
+      HOST_WAITED=0
     fi
-    wait "$HOST_WRAPPER_PID"
-    RC=$?
-    # Lost monitoring is neither a deadline nor an external kill: keep it in the
-    # `failure` class (no relay) so the next run is not started as if healthy.
+    if [ "$HOST_WAITED" = 1 ]; then
+      wait "$HOST_WRAPPER_PID"
+      RC=$?
+    else
+      RC=1
+    fi
+    # Lost monitoring and a stuck host are neither a deadline nor an external
+    # kill: keep both in the `failure` class (no relay) so the next run is not
+    # started as if the round ended healthily.
     [ "$HOST_SUPERVISE" = "lost" ] && RC=1
+    [ "$HOST_SUPERVISE" = "stuck" ] && RC=1
     OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))
   fi
 fi

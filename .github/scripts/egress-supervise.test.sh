@@ -68,6 +68,88 @@ verdict=$(supervise_host "$host4" "" "$stopfile")
 ck "empty watcher pid is not treated as a loss" \
   "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
 
+# --- R3787: a host that survived KILL is reported stuck ----------------------
+stuckfile="$tmp/stop-stuck"
+sleep 5 & host5=$!; pids="$pids $host5"
+: > "$stuckfile"
+verdict=$(supervise_host "$host5" "" "$stopfile" "$stuckfile")
+ck "stuck marker while the host lives is reported stuck" \
+  "$([ "$verdict" = "stuck" ] && echo 0 || echo 1)"
+rm -f "$stuckfile"
+kill -KILL "$host5" 2>/dev/null || true
+wait "$host5" 2>/dev/null || true
+
+# --- R3787: marker lands after the wrapper dies ------------------------------
+# The watcher spends a grace period proving KILL did not land. Killing the
+# `timeout` wrapper makes the wait return first; the supervisor must still wait
+# for the verdict instead of calling this an external kill and relaying.
+: > "$stopfile"
+sleep 0.3 & host6=$!
+( sleep 1; : > "$stuckfile" ) &
+writer=$!
+verdict=$(EGRESS_STUCK_SETTLE=4 supervise_host "$host6" "" "$stopfile" "$stuckfile")
+ck "a marker written after the host exits is still reported stuck" \
+  "$([ "$verdict" = "stuck" ] && echo 0 || echo 1)"
+wait "$writer" 2>/dev/null || true
+rm -f "$stuckfile" "$stopfile"
+
+# --- R3787: a normal stop with no marker is not a stuck host ----------------
+: > "$stopfile"
+sleep 0.3 & host7=$!
+verdict=$(EGRESS_STUCK_SETTLE=1 supervise_host "$host7" "" "$stopfile")
+ck "a normal stop without a marker stays ok" \
+  "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
+rm -f "$stopfile"
+
+# --- R3787: the watcher only writes proof when the host survived KILL -------
+WATCH_SH="$HERE/egress-watch.sh"
+for fnname in recorded_pid_alive host_record_alive note_stuck_host; do
+  fn=$(sed -n "/^$fnname()/,/^}/p" "$WATCH_SH")
+  if [ -z "$fn" ]; then
+    ck "egress-watch defines $fnname" 1
+  else
+    eval "$fn"
+  fi
+done
+log() { printf '%s\n' "$*" >> "$tmp/watch-test.log"; }
+egress_now() { date +%s; }
+egress_pid_start_time() { printf ''; }
+HOST_PID_FILE="$tmp/host.pid"
+STUCK_FILE="$tmp/stop-stuck-2"
+sleep 30 & livehost=$!; pids="$pids $livehost"
+printf '%s 0 %s 0\n' "$livehost" "$(date +%s)" > "$HOST_PID_FILE"
+note_stuck_host "unit-test"
+ck "note_stuck_host records a live host" \
+  "$([ -s "$STUCK_FILE" ] && grep -qF 'why=unit-test' "$STUCK_FILE" && echo 0 || echo 1)"
+ck "the stuck marker names the recorded pid" \
+  "$(grep -qF "pid=$livehost" "$STUCK_FILE" 2>/dev/null && echo 0 || echo 1)"
+kill -KILL "$livehost" 2>/dev/null || true
+wait "$livehost" 2>/dev/null || true
+rm -f "$STUCK_FILE"
+note_stuck_host "unit-test-dead"
+ck "note_stuck_host stays silent when the host is gone" \
+  "$([ ! -e "$STUCK_FILE" ] && echo 0 || echo 1)"
+
+# A zombie has exited; counting it as alive would flag every ordinary KILL stop.
+python3 - "$tmp/zpid" <<'PY' &
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+open(sys.argv[1], "w").write(str(pid))
+time.sleep(5)
+PY
+zparent=$!; pids="$pids $zparent"
+for _ in $(seq 1 20); do [ -s "$tmp/zpid" ] && break; sleep 0.1; done
+sleep 0.2
+if recorded_pid_alive "$(cat "$tmp/zpid" 2>/dev/null)" 0; then
+  ck "a zombie wrapper is not treated as a stuck host" 1
+else
+  ck "a zombie wrapper is not treated as a stuck host" 0
+fi
+kill -KILL "$zparent" 2>/dev/null || true
+wait "$zparent" 2>/dev/null || true
+
 # --- R3572: losing monitoring must be visible to the operator ----------------
 notify_fn=$(sed -n '/^notify_monitor_loss()/,/^}/p' "$RUN_OPENCODE")
 if [ -z "$notify_fn" ]; then
@@ -87,6 +169,25 @@ ck "the notice names the lost watcher pid" \
 ck "a missing tg-notify never changes the round outcome" \
   "$([ $? -eq 0 ] && echo 0 || echo 1)"
 
+# --- R3787: a KILL-proof host is visible to the operator --------------------
+stuck_notify=$(sed -n '/^notify_stuck_host()/,/^}/p' "$RUN_OPENCODE")
+if [ -z "$stuck_notify" ]; then
+  ck "run-opencode defines notify_stuck_host" 1
+else
+  ck "run-opencode defines notify_stuck_host" 0
+  eval "$stuck_notify"
+  marker="$tmp/stuck-marker"
+  printf 'at=1 why=stop_run pid=4242\n' > "$marker"
+  SCRIPT_DIR="$tmp" TG_NOTIFY_BIN="$tmp/tg-notify.sh" \
+    notify_stuck_host 4242 "$marker"
+  ck "a stuck host sends one Telegram notice" \
+    "$(grep -qF '宿主卡死' "$tmp/notify.txt" 2>/dev/null && echo 0 || echo 1)"
+  ck "the notice names the stuck pid" \
+    "$(grep -qF 'pid=4242' "$tmp/notify.txt" 2>/dev/null && echo 0 || echo 1)"
+  ck "the notice explains it will not relay" \
+    "$(grep -qF '不接力' "$tmp/notify.txt" 2>/dev/null && echo 0 || echo 1)"
+fi
+
 # --- wiring locks ------------------------------------------------------------
 ck "run-opencode supervises the host against the watcher pid" \
   "$(grep -qF 'supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
@@ -96,6 +197,14 @@ ck "the lost branch alerts the operator" \
   "$(grep -qF 'notify_monitor_loss "${WATCH_PID:-}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "lost monitoring stays in the failure class (no relay)" \
   "$(grep -qF '[ "$HOST_SUPERVISE" = "lost" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "the supervisor receives the stuck marker" \
+  "$(grep -qF '"$EGRESS_DIR/stop-stuck"' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "a stuck host ends the step without waiting on the unkillable child" \
+  "$(grep -qF 'HOST_WAITED=0' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "stuck stays in the failure class (no relay)" \
+  "$(grep -qF '[ "$HOST_SUPERVISE" = "stuck" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "both stop paths prove whether KILL landed" \
+  "$([ "$(grep -c 'note_stuck_host "stop_run' "$HERE/egress-watch.sh")" -ge 2 ] && echo 0 || echo 1)"
 
 if [ "$fail" -ne 0 ]; then
   echo "egress-supervise: FAIL"

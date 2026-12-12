@@ -53,6 +53,12 @@ PLUGIN_LOG="${3:-${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}}"
 mkdir -p "$EGRESS_STATE_DIR"
 WATCH_LOG="$EGRESS_STATE_DIR/watch.log"
 STOP_FILE="$EGRESS_STATE_DIR/stop"
+# R3787: a host stuck in uninterruptible IO (D state) survives SIGKILL. Before
+# this marker, run-opencode.sh waited for that pid until the 6h job cap (the
+# 2026-12-12 round sat "alive but frozen" for 37 minutes). The watcher records
+# proof that the KILL escalation failed; the supervisor then fails the step
+# instead of waiting forever.
+STUCK_FILE="$EGRESS_STATE_DIR/stop-stuck"
 # R3567: pid/pgid of the host THIS round started, written by run-opencode.sh.
 HOST_PID_FILE="$EGRESS_STATE_DIR/host.pid"
 # R2884: a hot egress switch restarts only the OpenCode process; keep the
@@ -65,6 +71,7 @@ else
   : > "$WATCH_LOG"
 fi
 rm -f "$STOP_FILE"
+rm -f "$STUCK_FILE"
 
 # The blacklist is persisted under $HOME/.config/opencode and restored across
 # runs. Ensure it exists before a 200->quota event tries to write to it.
@@ -279,6 +286,48 @@ kill_host() {
   pkill "-$sig" -f 'opencode --standalone' 2>/dev/null || true
 }
 
+# R3787: true when a recorded pid is still alive in the SAME incarnation.
+# Reuses the kernel start time so a recycled pid is never mistaken for the host.
+recorded_pid_alive() { # <pid> <start-time>
+  local p="${1:-}" st="${2:-}" now stat state
+  case "$p" in ''|0|*[!0-9]*) return 1 ;; esac
+  kill -0 "$p" 2>/dev/null || return 1
+  # A zombie has already exited; `kill -0` keeps succeeding until its parent
+  # reaps it. Counting it as alive would turn every ordinary KILL stop (where
+  # `timeout` has died but bash has not reaped it yet) into a false "stuck
+  # host". A genuinely stuck host is D/S/R, never Z.
+  stat=$(cat "/proc/$p/stat" 2>/dev/null) || true
+  if [ -n "$stat" ]; then
+    state=$(printf '%s' "${stat##*\)}" | awk '{print $1}')
+    [ "$state" = Z ] && return 1
+  fi
+  case "$st" in ''|0|*[!0-9]*) return 0 ;; esac
+  now=$(egress_pid_start_time "$p")
+  [ -n "$now" ] && [ "$now" != "$st" ] && return 1
+  return 0
+}
+
+host_record_alive() {
+  [ -f "$HOST_PID_FILE" ] || return 1
+  local pid child pid_st child_st
+  read -r pid child pid_st child_st < "$HOST_PID_FILE" 2>/dev/null || true
+  recorded_pid_alive "$pid" "$pid_st" || recorded_pid_alive "$child" "$child_st"
+}
+
+# R3787: called after the KILL escalation. A process in uninterruptible IO
+# ignores SIGKILL; this marker is the watcher's proof that waiting longer is
+# pointless. run-opencode.sh then fails the step instead of hanging until the
+# job cap (the 2026-12-12 round stayed in_progress for 37 minutes).
+note_stuck_host() {
+  local why="${1:-stop}" pid child pid_st child_st
+  host_record_alive || return 0
+  read -r pid child pid_st child_st < "$HOST_PID_FILE" 2>/dev/null || true
+  printf 'at=%s why=%s pid=%s child=%s pid_st=%s child_st=%s\n' \
+    "$(egress_now)" "$why" "${pid:-}" "${child:-}" "${pid_st:-}" "${child_st:-}" > "$STUCK_FILE"
+  log "STOP-STUCK: host survived SIGKILL (pid=${pid:-?} child=${child:-?}); supervisor will fail this step instead of waiting for the job cap"
+  return 0
+}
+
 stop_run() {
   local why="${1:-three consecutive egress failures}"
   log "STOP: $why"
@@ -289,6 +338,11 @@ stop_run() {
   kill_host TERM
   sleep 2
   kill_host KILL
+  # R3787: a host in uninterruptible IO ignores SIGKILL. Give normal death a
+  # moment, then leave proof for run-opencode.sh. Without it the supervisor
+  # waits on the wrapper until the 6h job cap (2026-12-12: 37 minutes frozen).
+  sleep "${STUCK_GRACE_SECONDS:-2}"
+  note_stuck_host "stop_run"
   exit 0
 }
 
@@ -307,6 +361,10 @@ stop_run_no_progress() {
   kill_host TERM
   sleep 2
   kill_host KILL
+  # R3787: same proof as stop_run; this watchdog runs in a subshell, so the
+  # marker is the only way the supervisor learns the KILL did not land.
+  sleep "${STUCK_GRACE_SECONDS:-2}"
+  note_stuck_host "stop_run_no_progress"
 }
 
 cleanup_no_progress() {
