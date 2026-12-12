@@ -401,8 +401,9 @@ jobs:
         run: timeout 900 bash .github/scripts/bot-sessions-active.test.sh
 
       - name: Self-test host tool switch
-        # R2938: tg_file_send is enabled at host launch; hot reload cannot change
-        # process env, so the export placement in run-opencode.sh is the gate.
+        # R2938/R3792: the launch script provides the env default; the bridge's
+        # menu file (tg-file-tool.json) overrides it and env=0 stays a hard gate.
+        # The export placement in run-opencode.sh is what this test locks.
         run: timeout 900 bash .github/scripts/tg-file-tool-env.test.sh
 
       - name: Self-test default workspace

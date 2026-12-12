@@ -975,9 +975,11 @@ else
   else
     echo "hot reload watcher disabled (HOT_RELOAD_WATCH=${HOT_RELOAD_WATCH:-1}, node=$(command -v node >/dev/null 2>&1 && echo yes || echo no))"
   fi
-  # R2938：运营者明确要求把出站文件能力开给模型。插件侧仍默认关闭
-  # （只认 1/true/yes/on），这里只在宿主启动时显式打开，热重载不会重读进程
-  # 环境 → 下一轮启动生效，不中断当前会话。回退：显式设 TG_FILE_TOOL_ENABLED=0。
+  # R2938/R3792：运营者明确要求把出站文件能力开给模型。插件侧默认关闭，
+  # 这里只给宿主启动时的 env 默认值；运行期是否暴露由菜单「环境 › 运行」
+  # （/filetool）写入的 $HOME/.config/opencode/tg-file-tool.json 决定，文件
+  # 优先于本默认值，所以 CI 里点「关」也生效。回退：显式设
+  # TG_FILE_TOOL_ENABLED=0（部署级硬闸，菜单不能覆盖）。
   export TG_FILE_TOOL_ENABLED="${TG_FILE_TOOL_ENABLED:-1}"
   # R3520（运营者：「以后宿主总是开 debug」）：debug 是默认级别，不再只在人工
   # 复现时临时打开。宿主自己的日志文件在 50MB 处就地裁剪（logging.ts），

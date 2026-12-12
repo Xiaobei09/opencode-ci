@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# R2938：宿主启动时必须显式开启 tg_file_send。
-# 进程环境无法靠热重载改，启动脚本是唯一可靠入口；这里用纯静态判据锁住它，
-# 避免以后有人误删 export 或把它挪到 opencode 启动之后导致「改一处漏两处」。
+# R2938/R3792：宿主启动时必须给出 tg_file_send 的默认值。
+# R3792 起运行期开关由桥的菜单（/filetool）写入 tg-file-tool.json，文件优先于
+# 本默认值；env=0 仍是部署级硬闸。启动脚本仍是默认值的唯一可靠入口，这里用
+# 纯静态判据锁住它，避免以后有人误删 export 或把它挪到 opencode 启动之后
+# 导致「改一处漏两处」。热重载能重算工具面，但读不到这里设的进程环境值。
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/run-opencode.sh"
@@ -28,8 +30,11 @@ LAUNCH_LINE=$(grep -nE 'opencode "\$\{ARGS\[@\]\}"' "$SCRIPT" | head -1 | cut -d
 [ -n "$EXPORT_LINE" ] && [ -n "$LAUNCH_LINE" ] && [ "$EXPORT_LINE" -lt "$LAUNCH_LINE" ]
 ck "开关 export 位于 opencode 启动之前（export=$EXPORT_LINE launch=$LAUNCH_LINE）" $?
 
-grep -qF '热重载不会重读进程' "$SCRIPT"
-ck "注释说明为何必须走启动脚本而非热重载" $?
+grep -qF 'tg-file-tool.json' "$SCRIPT"
+ck "注释说明菜单状态文件优先于启动默认值（R3792）" $?
+
+grep -qF '部署级硬闸' "$SCRIPT"
+ck "注释说明 TG_FILE_TOOL_ENABLED=0 仍是硬闸" $?
 
 if [ "$fail" -eq 0 ]; then
   echo "tg-file-tool-env: PASS ($total checks)"
