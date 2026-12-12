@@ -31,11 +31,16 @@
 #     because a hot switch can produce several 429s inside one CI run before
 #     this script is even called once. Legacy evidence without `streak` falls
 #     back to the post-increment ROLLOVER_429_COUNTER;
-#   * multiple ACTIVE sessions: whichever one 429s first (earliest absolute
-#     first429At) switches immediately together with the IP rotation; it does
-#     not need a second consecutive 429. Leftovers are deferred across runs
-#     exactly as R2914 established. The single-session second-429 rule applies
-#     only when exactly one active session remains.
+#   * multiple ACTIVE sessions on one exit: whichever one 429s first (earliest
+#     absolute first429At) switches immediately together with the IP rotation;
+#     it does not need a second consecutive 429. Leftovers are deferred across
+#     runs exactly as R2914 established. The single-session second-429 rule
+#     applies only when exactly one active session remains on that exit.
+# R3784 (operator: "429判定应该是单出口活跃会话数"): "multiple" means multiple
+# ACTIVE sessions on the SAME exit, not across all exits. The bridge records
+# each session's lane in exit-assign-<bot>.json (lane 0 = canonical); a session
+# alone on its lane follows the single-session rule even when other lanes have
+# active sessions. Only a shared lane switches on its first 429.
 # 429 is session+IP scoped, NOT a provider-account cooldown: `retry_after` is
 # observation only and never blocks a rollover/seed (R2914 part 2 is revoked).
 # R2914 part 1 (durable deferred multi-candidate leftovers, one per round,
@@ -398,13 +403,14 @@ if [ "$ACTIONABLE_N" -gt 0 ]; then
   fi
 fi
 
-# R2915 (operator: "多个活跃会话，谁先429（绝对时间戳）就换谁会话并且换IP"):
-# the single-vs-multi decision is about how many sessions are ACTIVE, not how
-# many of them happen to have 429 evidence. With >=2 active sessions, the first
-# 429 on any one switches that session immediately (IP rotates on the relay).
-# Only a lone active session waits for its second consecutive 429. Stopped /
-# halted / offline sessions are not active and must not turn a lone survivor
-# into the multi branch.
+# R2915/R3784 (operator: "429判定应该是单出口活跃会话数"): the single-vs-multi
+# decision counts ACTIVE sessions on the SAME EXIT (lane), not every active
+# session. 429 is session + exit-IP scoped: with >=2 active sessions sharing an
+# exit, the first 429 switches that session immediately (the shared IP is
+# already burned for the others); a session alone on its exit keeps the
+# single-session rule (first 429 rotates that exit's IP, the same session's
+# second consecutive 429 switches). Stopped/halted/offline/other-exit sessions
+# must not turn a lone exit into the multi branch.
 if declare -F rollover_active_session_count >/dev/null 2>&1; then
   ACTIVE_N=$(rollover_active_session_count)
 else
@@ -420,30 +426,38 @@ case "$COUNTER" in ''|*[!0-9]*) COUNTER=0 ;; esac
 
 MODE=none
 CHOSEN=""
-if [ "$POOL_N" -ge 2 ]; then
-  # R2769: multiple sessions 429'd — switch the earliest one directly; the
-  # request is consumed at the start of the next round.
-  MODE=multi
-  CHOSEN=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
-  [ -n "$CHOSEN" ] && echo "rollover: ${POOL_N} session(s) with fresh/deferred 429 evidence; switching the earliest (next round)"
-elif [ "$POOL_N" -eq 1 ]; then
+ACTIVE_EXIT=0
+if [ "$POOL_N" -ge 1 ]; then
+  POOL_SID=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
+  POOL_DEFERRED=$(printf '%s' "$POOL" | jq -r '.[0].deferred == true' 2>/dev/null || echo false)
+  if [ -n "$POOL_SID" ] && declare -F rollover_active_exit_count >/dev/null 2>&1; then
+    ACTIVE_EXIT=$(rollover_active_exit_count "$POOL_SID")
+  else
+    # Older/partial checkout without rollover-pending.sh: keep the old global
+    # count instead of turning every exit into the single-session branch.
+    ACTIVE_EXIT="$ACTIVE_N"
+  fi
+  case "$ACTIVE_EXIT" in ''|*[!0-9]*) ACTIVE_EXIT=0 ;; esac
+  echo "rollover_active_exit=$ACTIVE_EXIT"
   # R2914: a deferred leftover was already selected in an earlier multi round;
   # the counter gate does not apply again, otherwise it would wait forever when
   # this run has no fresh 429 (e.g. the Bot stayed stopped).
-  POOL_DEFERRED=$(printf '%s' "$POOL" | jq -r '.[0].deferred == true' 2>/dev/null || echo false)
   if [ "$POOL_DEFERRED" = "true" ]; then
     MODE=deferred
-    CHOSEN=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
+    CHOSEN="$POOL_SID"
     [ -n "$CHOSEN" ] && echo "rollover: promoting the deferred 429 session from an earlier multi round"
-  elif [ "$ACTIVE_N" -ge 2 ]; then
-    # R2915: two or more active sessions -> the first 429 switches immediately;
-    # there is no need to wait for the same session to fail twice.
+  elif [ "$ACTIVE_EXIT" -ge 2 ] \
+       || { [ "$ACTIVE_EXIT" -eq 0 ] && [ "$POOL_N" -ge 2 ]; }; then
+    # R3784: another active session shares this exit -> the first 429 on this
+    # exit switches immediately; there is no need to wait for a second 429.
+    # ACTIVE_EXIT=0 means every owner is stopped/halted/offline: keep the R2780
+    # durable waiting request when several candidates are queued instead of
+    # silently dropping them (single mode would write nothing on a first 429).
     MODE=multi
-    CHOSEN=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
-    [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_N} active sessions; first 429 switches that session + IP (next round)"
+    CHOSEN="$POOL_SID"
+    [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_EXIT} active sessions on this exit; first 429 switches that session + IP (next round)"
   else
     MODE=single
-    POOL_SID=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
     POOL_STREAK=$(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" '.sessions[$sid].streak // 0' 2>/dev/null || echo 0)
     case "$POOL_STREAK" in ''|*[!0-9]*) POOL_STREAK=0 ;; esac
     POOL_KNOWN=$(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" '.sessions[$sid].streakKnown // false' 2>/dev/null || echo false)
@@ -458,7 +472,7 @@ elif [ "$POOL_N" -eq 1 ]; then
       EFFECTIVE_STREAK="$COUNTER"
     fi
     if [ "$EFFECTIVE_STREAK" -ge 2 ]; then
-      CHOSEN=$(printf '%s' "$POOL" | jq -r '.[0].sid // empty' 2>/dev/null || true)
+      CHOSEN="$POOL_SID"
       [ -n "$CHOSEN" ] && echo "rollover: single 429 session; consecutive=$EFFECTIVE_STREAK/2 reached, switching IP+session in the new round"
     else
       echo "rollover: single 429 session; first 429 already rotates the exit IP, waiting for the second consecutive 429 ($EFFECTIVE_STREAK/2)"

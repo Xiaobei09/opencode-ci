@@ -1225,8 +1225,9 @@ if [ "$HOT_SWITCH_EFFECTIVE" = "1" ] && [ -n "$hot_switch_reason" ] \
   # 换 IP+会话）：hot switch 只重启 OpenCode，不等 workflow 的 round-end 写入器。
   # 这里在轮换 IP 之前先按证据写一次 rollover 请求；restarted 桥在新出口上
   # 认领它并换会话，因此「换 IP + 换会话」在同一个 CI run 内完成。
-  # 写入器按「活跃会话数」判定：≥2 个活跃会话时第一个 429 即写请求；唯一
-  # 活跃会话的第一次 429（streak=1）不写请求，仍然只换 IP。
+  # 写入器按「同一出口的活跃会话数」判定（R3784）：≥2 个活跃会话共用一个
+  # 出口时第一个 429 即写请求；某出口上唯一的会话第一次 429（streak=1）不写
+  # 请求，仍然只换 IP。
   if [ "$hot_switch_reason" = "quota" ]; then
     _RO_SH="$SCRIPT_DIR/write-rollover-requests.sh"
     [ -f "$_RO_SH" ] || _RO_SH="$GITHUB_WORKSPACE/.github/scripts/write-rollover-requests.sh"

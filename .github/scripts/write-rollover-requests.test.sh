@@ -41,6 +41,14 @@ chat() {
      + (if $m == "" then {} else {sessionMode:$m} end)
      + (if $sw == "off" then {rollover429:false} else {} end)' > "$OC/$1"
 }
+# R3784: bridge-written per-session exit assignment (lane 0 = canonical).
+assign() { # assign <file> <sid> <lane> [at]
+  local file="$1" sid="$2" lane="$3" at="${4:-1000}"
+  [ -s "$OC/$file" ] || printf '{"sessions":{}}\n' > "$OC/$file"
+  jq --arg sid "$sid" --argjson lane "$lane" --argjson at "$at" \
+    '.sessions[$sid] = {lane:$lane, provider:(if $lane == 0 then "opencode" else "opencode-x\($lane)" end), reason:"tick", at:$at}' \
+    "$OC/$file" > "$OC/$file.tmp" && mv "$OC/$file.tmp" "$OC/$file"
+}
 # ev <sid> <first> <last> <streak> [user] [cont] [healthy] [run] [egress_ip]
 ev() {
   jq -n --arg sid "$1" --argjson first "$2" --argjson last "$3" --argjson st "$4" \
@@ -135,6 +143,34 @@ ck "single session, streak=2: decision log shows rollover" \
   "$(grep_out 'action=rollover reason=single-second-429' && echo 0 || echo 1)"
 ck "the switched session's streak is reset to 0" \
   "$(jq -e '.sessions.ses_A.streak == 0' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
+
+# --- per-exit rule (R3784) -------------------------------------------------
+# A 429 is session+exit scoped: an active session on ANOTHER exit must not turn
+# a lone session's first 429 into an immediate switch.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
+run_w
+ck "another exit's active session does not switch a lone first 429" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'rollover_mode=single' \
+     && grep_out 'rollover_active=2' && grep_out 'rollover_active_exit=1' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-primary.json ses_A 5
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
+run_w
+ck "two active sessions sharing one exit switch on the first 429" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' \
+     && grep_out 'rollover_mode=multi' && grep_out 'rollover_active_exit=2' && echo 0 || echo 1)"
+
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-bot6.json ses_B 5
+ev ses_A 1000 1000 2; ev_keep ses_B 2000 2000 1
+run_w
+ck "a lone exit still waits for its own second consecutive 429" \
+  "$([ "$(reqs)" -eq 1 ] && req_has ses_A '.sid == "ses_A"' \
+     && grep_out 'action=rollover reason=single-second-429' && echo 0 || echo 1)"
 
 # --- legacy evidence (no streak field) uses the global counter ------------
 mkroot; reg; chat tg-chats.json ses_A ""

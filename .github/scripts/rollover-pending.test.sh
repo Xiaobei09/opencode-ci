@@ -29,6 +29,14 @@ unset ROLLOVER_ON_429 LOOP_CTL_PATH HALT_RELEASE_PATH ROLLOVER_REQUEST_DIR ROLLO
 
 reset() { rm -rf "$H"; mkdir -p "$OC/rollover-requests" "$OC/rollover-seeds"; }
 json() { printf '%s\n' "$2" > "$OC/$1"; }
+# R3784: bridge-written per-session exit assignment (lane 0 = canonical).
+assign() { # assign <file> <sid> <lane> [at]
+  local file="$1" sid="$2" lane="$3" at="${4:-1000}"
+  [ -s "$OC/$file" ] || printf '{"sessions":{}}\n' > "$OC/$file"
+  jq --arg sid "$sid" --argjson lane "$lane" --argjson at "$at" \
+    '.sessions[$sid] = {lane:$lane, provider:(if $lane == 0 then "opencode" else "opencode-x\($lane)" end), reason:"tick", at:$at}' \
+    "$OC/$file" > "$OC/$file.tmp" && mv "$OC/$file.tmp" "$OC/$file"
+}
 
 # chat <target-file> <front> <pinned> <halted-json> [off|on] [mode]
 chat_to() {
@@ -179,6 +187,53 @@ reset; both_bots; chat "" ses_A '[]'
 expect_out 1 "pinned is counted when front is empty" rollover_active_session_count
 reset; both_bots
 expect_out 0 "no bound sessions counts as zero" rollover_active_session_count
+
+# --- per-exit active counting (R3784) -------------------------------------
+# A 429 is session+exit scoped: only sessions sharing the candidate's lane make
+# the multi-session rule apply. The bridge records each session's lane in
+# exit-assign-<bot>.json; lane 0 (canonical) is the default.
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '[]'
+assign exit-assign-bot6.json ses_B 5
+expect_out 1 "another active session on a different exit does not count" rollover_active_exit_count ses_A
+expect_out 1 "the other exit also sees only its own session" rollover_active_exit_count ses_B
+expect_out 2 "the global count still reports both sessions (log only)" rollover_active_session_count
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '[]'
+assign exit-assign-bot6.json ses_B 5
+assign exit-assign-primary.json ses_A 5
+expect_out 2 "two active sessions sharing one exit count as two" rollover_active_exit_count ses_A
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '[]'
+assign exit-assign-primary.json ses_A 3 2000
+assign exit-assign-bot6.json ses_A 7 1000
+assign exit-assign-bot6.json ses_B 3 500
+expect_out 2 "the newest assignment wins across Bot files" rollover_active_exit_count ses_A
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '[]'
+expect_out 2 "a missing assignment defaults both sessions to canonical lane 0" rollover_active_exit_count ses_A
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '[]'
+assign exit-assign-primary.json ses_A 1
+json exit-assign-bot6.json '{broken'
+expect_out 1 "a corrupt assignment file falls back to canonical" rollover_active_exit_count ses_B
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_B "" '["ses_B"]'
+assign exit-assign-primary.json ses_A 6
+assign exit-assign-bot6.json ses_B 6
+expect_out 1 "a halted session on the same lane is not active" rollover_active_exit_count ses_A
+
+reset; both_bots; chat ses_A "" '[]'; chat6 ses_A "" '[]'
+assign exit-assign-primary.json ses_A 4
+assign exit-assign-bot6.json ses_A 4
+expect_out 1 "primary and bot6 sharing one session still count once per exit" rollover_active_exit_count ses_A
+
+reset; both_bots; chat "" ses_A '[]'; chat6 ses_B "" '[]'
+assign exit-assign-primary.json ses_A 8
+assign exit-assign-bot6.json ses_B 8
+expect_out 2 "a pinned front counts on its exit" rollover_active_exit_count ses_A
+
+reset; both_bots; chat ses_A "" '[]'
+expect_out 0 "an unknown/non-session id has no active exit count" rollover_active_exit_count not-a-session
 
 # --- owner resolution -----------------------------------------------------
 reset; both_bots; chat ses_ABCDEFGH1 "" '[]'

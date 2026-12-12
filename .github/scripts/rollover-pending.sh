@@ -311,15 +311,13 @@ rollover_sid_actionable() {
   return 1
 }
 
-# R2915 (operator: "多个活跃会话，谁先429（绝对时间戳）就换谁会话并且换IP"):
-# count the sessions that make the multi-session rule apply. A session is
-# active when its Bot is online, its session is not halted, and its loop is not
+# R2915/R3085: print each distinct ACTIVE session once. A session is active
+# when its Bot is online, the session is not halted, and its loop is not
 # stopped. The per-Bot `rollover429` switch is deliberately NOT part of this
-# count: a rollover-disabled Bot still continues as a live alternative even
+# gate: a rollover-disabled Bot still continues as a live alternative even
 # though it can never be selected for a switch.
-rollover_active_session_count() {
-  local id state sid n=0 seen=$'\n'
-  _ro_have_jq || { printf '0'; return 0; }
+_ro_active_sids() {
+  local id state sid seen=$'\n'
   while IFS=$'\t' read -r id state; do
     [ -n "$id" ] || continue
     sid=$(_ro_front "$state")
@@ -336,8 +334,70 @@ rollover_active_session_count() {
     # owner 已停止时把后面的活跃 owner 也一并跳过。
     case "$seen" in *$'\n'"$sid"$'\n'*) continue ;; esac
     seen="${seen}${sid}"$'\n'
-    n=$((n + 1))
+    printf '%s\n' "$sid"
   done < <(_ro_bot_states)
+}
+
+# R2915 (operator: "多个活跃会话，谁先429（绝对时间戳）就换谁会话并且换IP"):
+# global active-session count, kept for the round log. Since R3784 this is
+# observation only — the switch determination uses the per-exit count below.
+rollover_active_session_count() {
+  local sid n=0
+  _ro_have_jq || { printf '0'; return 0; }
+  while IFS= read -r sid; do
+    [ -n "$sid" ] || continue
+    n=$((n + 1))
+  done < <(_ro_active_sids)
+  printf '%s' "$n"
+}
+
+# R3784 (operator: "429判定应该是单出口活跃会话数"): the exit a session is
+# bound to is its lane in the bridge's `exit-assign-<bot>.json` (lane 0 =
+# canonical). A session may be rebound between Bots, so read every Bot file and
+# keep the newest record; a missing/invalid record means canonical lane 0.
+# The lane integer is the exit identity: provider aliases map 1:1 to lanes and
+# an upstream re-provision does not move the session.
+_ro_exit_lane_for() {
+  local sid="$1" f rows="" lane at
+  case "$sid" in ses_*) ;; *) printf '0'; return 0 ;; esac
+  for f in "$(_ro_home)"/.config/opencode/exit-assign*.json; do
+    [ -s "$f" ] || continue
+    at=$(jq -r --arg sid "$sid" '
+      (.sessions // {})[$sid]? // empty
+      | select(type == "object")
+      | select((.lane | type) == "number" and .lane >= 0 and .lane <= 99)
+      | select((.provider | type) == "string" and (.provider | length) > 0)
+      | "\((.lane | floor) | tostring)\t\((.at // 0) | tostring)"
+    ' "$f" 2>/dev/null || true)
+    [ -n "$at" ] && rows="${rows}${at}"$'\n'
+  done
+  [ -n "$rows" ] || { printf '0'; return 0; }
+  lane=$(printf '%s' "$rows" | awk -F'\t' '
+    $1 ~ /^[0-9]+$/ {
+      at = ($2 ~ /^-?[0-9]+$/ ? $2 + 0 : 0)
+      if (!seen || at > best_at) { best = $1; best_at = at; seen = 1 }
+    }
+    END { if (seen) print best; else print 0 }
+  ')
+  case "$lane" in ''|*[!0-9]*) lane=0 ;; esac
+  printf '%s' "$lane"
+}
+
+# R3784: how many ACTIVE sessions share this session's exit. This is the 429
+# rule's input: >=2 means "first 429 switches that session immediately"; 1
+# means "first 429 only rotates the exit IP, the same session's second
+# consecutive 429 switches". 429 is session+IP scoped, so active sessions on
+# other exits must not inflate this count (each pool lane owns one session).
+rollover_active_exit_count() {
+  local sid="$1" lane s n=0
+  _ro_have_jq || { printf '0'; return 0; }
+  case "$sid" in ses_*) ;; *) printf '0'; return 0 ;; esac
+  lane=$(_ro_exit_lane_for "$sid")
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    [ "$(_ro_exit_lane_for "$s")" = "$lane" ] || continue
+    n=$((n + 1))
+  done < <(_ro_active_sids)
   printf '%s' "$n"
 }
 

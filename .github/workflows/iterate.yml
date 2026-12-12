@@ -390,8 +390,9 @@ jobs:
         run: timeout 900 bash .github/scripts/rollover-pending.test.sh
 
       - name: Self-test rollover request writer
-        # R3578: one request per round, first-429-only for a lone session,
-        # earliest-429 for many, seed DOA never chains, deferred TTL honored.
+        # R3578/R3784: one request per round, first-429-only for a session alone
+        # on its exit, earliest-429 for many sessions sharing one exit, seed DOA
+        # never chains, deferred TTL honored.
         run: timeout 900 bash .github/scripts/write-rollover-requests.test.sh
 
       - name: Self-test bot activity pause gate
@@ -884,11 +885,14 @@ jobs:
           # durable per-session 429 evidence is evaluated on every
           # non-egress-only round that has it — including rounds that also
           # produced healthy turns. The writer applies the policy in one place:
-          # multiple ACTIVE sessions switch whichever 429s first (earliest
-          # first429At) immediately; only a lone active session waits for its
-          # second consecutive 429 (per-session `streak` from auto-continue;
-          # the first 429 only rotates the exit IP). The request is durable, so the bridge consumes it at
-          # the start of the next round / after the hot-switch restart.
+          # R3784: "multiple" is counted per EXIT (the bridge's
+          # exit-assign-<bot>.json lane), not globally. Multiple ACTIVE sessions
+          # on the SAME exit switch whichever 429s first (earliest first429At)
+          # immediately; a session alone on its exit waits for its second
+          # consecutive 429 (per-session `streak` from auto-continue; the first
+          # 429 only rotates that exit's IP). The request is durable, so the
+          # bridge consumes it at the start of the next round / after the
+          # hot-switch restart.
           # Egress-only quota rounds use the same helper from
           # egress_retry_policy() below.
           ROLLOVER_Q429=0
@@ -984,10 +988,11 @@ jobs:
               # 时间戳）就换谁会话并且换IP"): maintain the per-session counters on
               # EVERY quota round. The shared rollover_policy() reads
               # auto-continue's durable evidence (full session ids + per-session
-              # `streak`) and writes at most ONE request: multiple active
-              # sessions -> whichever 429s first directly; exactly one active
-              # session -> its second consecutive 429. Sessions with no 429
-              # evidence in this run are never requested.
+              # `streak`) and writes at most ONE request: R3784 counts ACTIVE
+              # sessions per exit, so multiple sessions on the same exit ->
+              # whichever 429s first directly; a session alone on its exit ->
+              # its second consecutive 429. Sessions with no 429 evidence in
+              # this run are never requested.
               rollover_policy "quota-round"
               q429="$ROLLOVER_Q429"
               if [ "$ROLLOVER_CANDIDATES" -eq 0 ]; then
