@@ -10,6 +10,12 @@
 # provisions those lanes one at a time (the selector excludes already-used
 # upstreams via a shared file, so parallel runs would race to the same relay).
 #
+# R3789: a request with `"mode":"rotate"` + `"from": <upstream>` asks to change
+# an already-provisioned lane's upstream (429 evidence path). The manager only
+# rotates while the lane still uses `from`; a stale request is dropped, so two
+# actors cannot rotate the same lane twice. Provisioning requests keep the old
+# "already has an upstream => satisfied" behavior.
+#
 # Lifecycle:
 #   * started by run-opencode.sh with a pidfile containing "<pid> <supervisor>";
 #   * hot reload keeps the same bash pid, so the new instance adopts it;
@@ -43,6 +49,13 @@ SELECT_EXTRA="${EGRESS_EXTRA_SELECT_SCRIPT:-$SCRIPT_DIR/select-extra-egress.sh}"
 
 log() { printf '%s [%s] %s\n' "$(date -u +%H:%M:%S)" "$LOG_PREFIX" "$*"; }
 
+# R3789: a `mode:"rotate"` request asks for a *different* upstream on a lane
+# that already has one (the 429 evidence path in the bridge). Older requests
+# have no mode and are satisfied once the lane is provisioned.
+request_field() { # <file> <key>
+  jq -r --arg k "$2" '.[$k] // ""' "$1" 2>/dev/null || true
+}
+
 write_slots() {
   EGRESS_EXTRA_LANES="$EXTRA_LANES" \
   EGRESS_EXTRA_BASE_PORT="$BASE_PORT" \
@@ -69,8 +82,8 @@ request_lane() { # <request-path> -> prints lane or nothing
   printf '%s' "$l"
 }
 
-select_lane() { # <lane>
-  local lane="$1" port provider slot_dir
+select_lane() { # <lane> [rotate]
+  local lane="$1" port provider slot_dir rotate="${2:-0}"
   port=$((BASE_PORT + lane - 1))
   provider="opencode-x${lane}"
   slot_dir="$EGRESS_STATE_DIR/slots/$lane"
@@ -78,7 +91,12 @@ select_lane() { # <lane>
   rm -f "$slot_dir/select-failed"
   : > "$slot_dir/provisioning"
   write_slots
-  log "provisioning lane=$lane port=$port provider=$provider"
+  if [ "$rotate" = "1" ]; then
+    log "rotating lane=$lane port=$port provider=$provider old=$(head -n 1 "$slot_dir/upstream" 2>/dev/null)"
+  else
+    log "provisioning lane=$lane port=$port provider=$provider"
+  fi
+  EGRESS_EXTRA_ROTATE="$rotate" \
   EGRESS_EXTRA_LANE="$lane" \
   EGRESS_EXTRA_PORT="$port" \
   EGRESS_EXTRA_PROVIDER="$provider" \
@@ -98,7 +116,7 @@ select_lane() { # <lane>
 }
 
 process_requests() {
-  local changed=0 f lane slot_dir
+  local changed=0 f lane slot_dir mode from cur
   [ -d "$REQUEST_DIR" ] || return 0
   # Stable order: lane 1..N, so the operator sees a predictable provisioning
   # queue even when several bots request at once.
@@ -106,11 +124,25 @@ process_requests() {
     [ -e "$f" ] || continue
     lane=$(request_lane "$f") || { rm -f "$f"; continue; }
     slot_dir="$EGRESS_STATE_DIR/slots/$lane"
+    mode=$(request_field "$f" mode)
+    from=$(request_field "$f" from)
     if lane_has_upstream "$lane"; then
-      # Already provisioned (another bot asked first): the request is satisfied.
-      rm -f "$f"
-      changed=1
-      continue
+      if [ "$mode" = "rotate" ]; then
+        # R3789: rotate only if the lane is still on the upstream that
+        # requested the rotation. Another actor (or an earlier pass) may have
+        # already moved it; deleting then avoids rotating twice.
+        cur=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
+        if [ -n "$from" ] && [ "$cur" != "$from" ]; then
+          rm -f "$f"
+          changed=1
+          continue
+        fi
+      else
+        # Already provisioned (another bot asked first): satisfied.
+        rm -f "$f"
+        changed=1
+        continue
+      fi
     fi
     if ! fresh_marker "$f" "$REQUEST_MAX_AGE"; then
       log "dropping stale request lane=$lane"
@@ -121,7 +153,11 @@ process_requests() {
     if fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN"; then
       continue
     fi
-    select_lane "$lane" || true
+    if [ "$mode" = "rotate" ] && lane_has_upstream "$lane"; then
+      select_lane "$lane" 1 || true
+    else
+      select_lane "$lane" || true
+    fi
     changed=1
   done
   [ "$changed" = 1 ] && write_slots

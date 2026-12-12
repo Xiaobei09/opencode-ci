@@ -32,16 +32,18 @@ cat > "$STUB" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
 lane="${EGRESS_EXTRA_LANE:?}"
-printf 'call lane=%s port=%s provider=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" \
+printf 'call lane=%s port=%s provider=%s rotate=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" "${EGRESS_EXTRA_ROTATE:-0}" \
   >> "$STUB_CALLS"
 if [ "${STUB_SELECT_MODE:-ok}" = "fail" ]; then
   echo "stub selection failure" >&2
   exit 2
 fi
+suffix=1
+[ "${STUB_SELECT_MODE:-ok}" = "rotate" ] && suffix=2
 mkdir -p "$EGRESS_STATE_DIR/slots/$lane"
-printf 'relay:10.0.%s.1:443\n' "$lane" > "$EGRESS_STATE_DIR/slots/$lane/upstream"
-printf '{"kind":"relay","upstream":"relay:10.0.%s.1:443","egress_ip":"10.0.%s.1","direct_ip":"5.6.7.8"}\n' \
-  "$lane" "$lane" > "$EGRESS_STATE_DIR/slots/$lane/exit-proxy.json"
+printf 'relay:10.0.%s.%s:443\n' "$lane" "$suffix" > "$EGRESS_STATE_DIR/slots/$lane/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.%s.%s:443","egress_ip":"10.0.%s.%s","direct_ip":"5.6.7.8"}\n' \
+  "$lane" "$suffix" "$lane" "$suffix" > "$EGRESS_STATE_DIR/slots/$lane/exit-proxy.json"
 exit 0
 STUB
 chmod +x "$STUB"
@@ -140,6 +142,89 @@ printf 'relay:9.9.9.9:443\n' > "$EGRESS_STATE_DIR/slots/1/upstream"
 bash "$WRITER" >/dev/null 2>&1
 ck "R3780: existing lane 1 upstream survives a refresh" \
   "$([ "$(slotready 1)" = true ] && [ "$(slot 1 | jq -r '.upstream')" = 'relay:9.9.9.9:443' ] && echo 0 || echo 1)"
+
+# ── R3789: rotate request re-selects an existing lane ────────────────────
+fresh
+mkreq 2
+bash "$MANAGER" --once >/dev/null 2>&1
+printf '{"v":1,"mode":"rotate","lane":2,"provider":"opencode-x2","from":"relay:10.0.2.1:443","sid":"ses_rotate000001"}\n' \
+  > "$REQ/lane-2.json"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3789: rotate request re-selects an already provisioned lane" \
+  "$([ "$(calls)" = 2 ] && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.2:443' ] && echo 0 || echo 1)"
+ck "R3789: successful rotation removes the request" \
+  "$([ ! -e "$REQ/lane-2.json" ] && [ -z "$(cat "$EGRESS_STATE_DIR/slots/2/select-failed" 2>/dev/null)" ] && echo 0 || echo 1)"
+printf '{"v":1,"mode":"rotate","lane":2,"from":"relay:10.0.2.1:443"}\n' > "$REQ/lane-2.json"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3789: stale rotate (lane already moved) spends no selection" \
+  "$([ "$(calls)" = 2 ] && [ ! -e "$REQ/lane-2.json" ] && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.2:443' ] && echo 0 || echo 1)"
+printf '{"v":1,"mode":"rotate","lane":2,"from":"relay:10.0.2.2:443"}\n' > "$REQ/lane-2.json"
+STUB_SELECT_MODE=fail bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3789: failed rotation keeps the request for a retry" \
+  "$([ -e "$REQ/lane-2.json" ] && [ -e "$EGRESS_STATE_DIR/slots/2/select-failed" ] && echo 0 || echo 1)"
+
+# ── R3789: quota-blocked lanes are published unavailable ─────────────────
+fresh
+mkdir -p "$EGRESS_STATE_DIR/slots/2" "$EGRESS_STATE_DIR/slots/3" "$EGRESS_STATE_DIR/slots/4"
+printf 'relay:10.0.2.1:443\n' > "$EGRESS_STATE_DIR/slots/2/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.2.1:443","egress_ip":"10.0.2.1","direct_ip":"5.6.7.8"}\n' \
+  > "$EGRESS_STATE_DIR/slots/2/exit-proxy.json"
+printf 'relay:10.0.3.1:443\n' > "$EGRESS_STATE_DIR/slots/3/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.3.1:443","egress_ip":"2602:fa00::1","direct_ip":"5.6.7.8"}\n' \
+  > "$EGRESS_STATE_DIR/slots/3/exit-proxy.json"
+printf 'relay:10.0.4.1:443\n' > "$EGRESS_STATE_DIR/slots/4/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.4.1:443","egress_ip":"10.0.4.1","direct_ip":"5.6.7.8"}\n' \
+  > "$EGRESS_STATE_DIR/slots/4/exit-proxy.json"
+printf 'relay:10.0.2.1:443\n2602:fa00::/24\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+bash "$WRITER" >/dev/null 2>&1
+ck "R3789: upstream in quota-blocked list publishes unavailable" \
+  "$([ "$(slotready 2)" = false ] && [ "$(slotreason 2)" = quota_blocked ] && echo 0 || echo 1)"
+ck "R3789: IPv6 egress under a blocked prefix publishes unavailable" \
+  "$([ "$(slotready 3)" = false ] && [ "$(slotreason 3)" = quota_blocked ] && echo 0 || echo 1)"
+ck "R3789: lane with a clean exit stays available" \
+  "$([ "$(slotready 4)" = true ] && [ "$(slot 4 | jq -r '.upstream')" = 'relay:10.0.4.1:443' ] && echo 0 || echo 1)"
+ck "R3789: canonical lane is never hidden by a quota block" \
+  "$([ "$(slotready 0)" = true ] && echo 0 || echo 1)"
+
+# ── R3789: select-extra excludes own old upstream + blocked relays ───────
+EX="$TD/sel-extra"
+mkdir -p "$EX"
+cp "$HERE/select-extra-egress.sh" "$EX/"
+: > "$EX/egress-lib.sh"
+cat > "$EX/egress-rotate.sh" <<'ROT'
+#!/usr/bin/env bash
+set -uo pipefail
+cp "$EGRESS_STATE_DIR/candidates.tsv" "$STUB_CAPTURE" 2>/dev/null || true
+printf 'relay:10.0.9.9:443\n' > "$EGRESS_STATE_DIR/upstream"
+printf '{"kind":"relay","upstream":"relay:10.0.9.9:443","egress_ip":"10.0.9.9","direct_ip":"5.6.7.8"}\n' \
+  > "$EGRESS_STATE_DIR/exit-proxy.json"
+exit 0
+ROT
+chmod +x "$EX/egress-rotate.sh"
+SELSTATE="$TD/selstate"
+mkdir -p "$SELSTATE/slots/2" "$SELSTATE/slots/5"
+printf '{"kind":"relay","upstream":"relay:1.2.3.4:443","egress_ip":"1.2.3.4","direct_ip":"5.6.7.8"}\n' \
+  > "$SELSTATE/canon.json"
+printf 'relay\t10.0.2.1:443\t1\nrelay\t10.0.5.1:443\t2\nrelay\t10.0.6.1:443\t3\nrelay\t10.0.7.1:443\t4\n' \
+  > "$SELSTATE/candidates.tsv"
+printf 'relay:10.0.2.1:443\n' > "$SELSTATE/slots/2/upstream"
+printf 'relay:10.0.5.1:443\n' > "$SELSTATE/slots/5/upstream"
+printf 'relay:10.0.6.1:443\n' > "$SELSTATE/quota-blocked.txt"
+CAP="$TD/captured.tsv"
+EGRESS_STATE_DIR="$SELSTATE" EGRESS_STATE_FILE="$SELSTATE/canon.json" EGRESS_LOCAL_PORT=8089 \
+  EGRESS_CANDIDATES_FILE="$SELSTATE/candidates.tsv" EGRESS_EXTRA_LANE=2 EGRESS_EXTRA_PORT=8102 \
+  EGRESS_EXTRA_PROVIDER=opencode-x2 EGRESS_EXTRA_ROTATE=1 EGRESS_EXTRA_WRITE_SLOTS=0 \
+  STUB_CAPTURE="$CAP" bash "$EX/select-extra-egress.sh" >/dev/null 2>&1
+ck "R3789: rotation skips own old upstream, other lanes, and quota-blocked relays" \
+  "$([ "$(cat "$CAP" 2>/dev/null)" = "$(printf 'relay\t10.0.7.1:443\t4')" ] && echo 0 || echo 1)"
+: > "$CAP"
+printf 'relay:10.0.2.1:443\n' > "$SELSTATE/slots/2/upstream"
+EGRESS_STATE_DIR="$SELSTATE" EGRESS_STATE_FILE="$SELSTATE/canon.json" EGRESS_LOCAL_PORT=8089 \
+  EGRESS_CANDIDATES_FILE="$SELSTATE/candidates.tsv" EGRESS_EXTRA_LANE=2 EGRESS_EXTRA_PORT=8102 \
+  EGRESS_EXTRA_PROVIDER=opencode-x2 EGRESS_EXTRA_WRITE_SLOTS=0 \
+  STUB_CAPTURE="$CAP" bash "$EX/select-extra-egress.sh" >/dev/null 2>&1
+ck "R3789: non-rotate selection keeps the old own-upstream behavior" \
+  "$(grep -qF 'relay	10.0.2.1:443' "$CAP" && echo 0 || echo 1)"
 
 if [ "$fail" -ne 0 ]; then
   echo "exit-pool: FAIL"

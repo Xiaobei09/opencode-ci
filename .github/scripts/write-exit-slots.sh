@@ -11,6 +11,7 @@
 # Sources of truth (no network here):
 #   $EGRESS_STATE_FILE                     canonical 8089 selection
 #   $EGRESS_STATE_DIR/slots/<lane>/upstream, exit-proxy.json
+#   $EGRESS_STATE_DIR/quota-blocked.txt    run's quota-limited exits (R3789)
 #   $HOME/.config/opencode/exit-lane-requests/lane-<lane>.json  (bridge requests)
 #   $EGRESS_STATE_DIR/slots/<lane>/{provisioning,select-failed} (manager markers)
 #
@@ -32,6 +33,23 @@ case "$EXTRA_LANES" in ''|*[!0-9]*) EXTRA_LANES=16 ;; esac
 [ "$EXTRA_LANES" -gt 32 ] && EXTRA_LANES=32
 BASE_PORT="${EGRESS_EXTRA_BASE_PORT:-8101}"
 case "$BASE_PORT" in ''|*[!0-9]*) BASE_PORT=8101 ;; esac
+
+# R3789: a lane whose upstream/egress was already marked quota-limited by this
+# run must not stay `available:true`. The allocator would otherwise keep
+# handing new sessions to an exit that can only answer 429 again.
+QUOTA_BLOCKED_FILE="$EGRESS_STATE_DIR/quota-blocked.txt"
+# shellcheck source=egress-lib.sh
+. "$SCRIPT_DIR/egress-lib.sh"
+quota_blocked() { grep -Fxq "$1" "$QUOTA_BLOCKED_FILE" 2>/dev/null; }
+quota_blocked_slot() { # <upstream> <egress>
+  local up="${1:-}" eg="${2:-}" key
+  [ -n "$up" ] && quota_blocked "$up" && return 0
+  [ -n "$eg" ] || return 1
+  quota_blocked "$eg" && return 0
+  # IPv6 exits are aggregated to the same prefix as the blacklist (R3154).
+  key=$(egress_bl_egress_key "$eg" 2>/dev/null || true)
+  [ -n "$key" ] && quota_blocked "$key"
+}
 
 # The one gateway process listens on every lane port. Its lane-1 health probe
 # proves the process is alive; per-lane upstream files then decide readiness.
@@ -77,10 +95,15 @@ trap 'rm -f "$tmp"' EXIT
     slot_state="$slot_dir/exit-proxy.json"
     slot_up=""
     [ -s "$slot_dir/upstream" ] && slot_up=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
+    slot_egress="$(jq -r '.egress_ip // ""' "$slot_state" 2>/dev/null || true)"
     reason=""
     available=false
     if [ -n "$slot_up" ]; then
-      if [ "$GATEWAY_OK" = 1 ]; then
+      if quota_blocked_slot "$slot_up" "$slot_egress"; then
+        # R3789: keep the lane published (the bridge needs to know it exists
+        # to rotate it / move sessions off) but stop calling it available.
+        reason="quota_blocked"
+      elif [ "$GATEWAY_OK" = 1 ]; then
         available=true
       else
         reason="gateway_unhealthy"
@@ -100,7 +123,7 @@ trap 'rm -f "$tmp"' EXIT
     jq -n \
       --arg kind "$(jq -r '.kind // ""' "$slot_state" 2>/dev/null || true)" \
       --arg up "$slot_up" \
-      --arg egress "$(jq -r '.egress_ip // ""' "$slot_state" 2>/dev/null || true)" \
+      --arg egress "$slot_egress" \
       --arg direct "$(jq -r '.direct_ip // ""' "$slot_state" 2>/dev/null || true)" \
       --arg provider "$provider" \
       --arg reason "$reason" \

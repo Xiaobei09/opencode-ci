@@ -94,12 +94,14 @@ mkdir -p "$SLOT_DIR" || exit 1
 # Exclude the canonical entry and every upstream already used by another slot.
 # direct is always skipped: it shares the runner's IP bucket with canonical
 # direct and therefore is not a genuinely different exit.
+# R3789: a rotation request must also exclude the lane's *own* current upstream;
+# a plain provisioning request has none yet, so the old filter is unchanged.
 USED_FILE="$SLOT_DIR/used-upstreams.txt"
 : > "$USED_FILE"
 printf '%s\n' "$CANON_UP" >> "$USED_FILE"
 for f in "$EGRESS_STATE_DIR"/slots/*/upstream; do
   [ -s "$f" ] || continue
-  [ "$f" = "$SLOT_UPSTREAM" ] && continue
+  [ "$f" = "$SLOT_UPSTREAM" ] && [ "${EGRESS_EXTRA_ROTATE:-0}" != "1" ] && continue
   cat "$f" >> "$USED_FILE" 2>/dev/null || true
 done
 awk -F'\t' -v used_file="$USED_FILE" '
@@ -109,6 +111,18 @@ awk -F'\t' -v used_file="$USED_FILE" '
   $1 == "direct" { next }
   { if (up == "" || used[up]) next; print }
 ' "$EGRESS_CANDIDATES_FILE" > "$SLOT_CANDIDATES" || exit 1
+# R3789: when rotating, do not immediately pick another relay that the run has
+# already marked quota-blocked. Provisioning keeps the old behavior (the run's
+# list is about the canonical egress; the slot may still get a fresh chance).
+if [ "${EGRESS_EXTRA_ROTATE:-0}" = "1" ] && [ -s "$EGRESS_STATE_DIR/quota-blocked.txt" ]; then
+  awk -F'\t' -v qf="$EGRESS_STATE_DIR/quota-blocked.txt" '
+    BEGIN { while ((getline line < qf) > 0) q[line]=1 }
+    $1 == "relay" { key = "relay:" $2 }
+    $1 == "http"  { key = "http:" $2 }
+    $1 == "direct" { next }
+    { if (key != "" && (key in q)) next; print }
+  ' "$SLOT_CANDIDATES" > "$SLOT_CANDIDATES.q" && mv -f "$SLOT_CANDIDATES.q" "$SLOT_CANDIDATES"
+fi
 if [ ! -s "$SLOT_CANDIDATES" ]; then
   log "no non-canonical relay candidates; extra lane unavailable"
   rm -f "$SLOT_STATE" "$SLOT_UPSTREAM"
