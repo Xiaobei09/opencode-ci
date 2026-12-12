@@ -109,6 +109,64 @@ rc2=$?
 [ "$rc2" -eq 0 ] && [ "$(jq -r '.upstream' "$STATE")" = "relay:10.0.0.2:443" ]
 ck "R3558: 下一轮优先表在前的候选先被检查并胜出" $?
 
+# R3785: 候选过滤必须一次性载入键集合，不能对每条候选 fork 一个 jq。
+# 400 条候选里前三条分别被黑名单 / quota / unstable 拦截，第四个应胜出；
+# 旧实现会对每条候选调用 egress_bl_has（≥400 次 jq），新实现只应在轮换
+# 初始化/收尾时调用少数几次。用 PATH 包装 jq 统计调用次数。
+KS="$TD/keyset"
+mkdir -p "$KS/egress" "$KS/home/.config/opencode" "$KS/bin"
+STATE2="$KS/state.json"
+CAT2="$KS/egress/candidates.tsv"
+JQLOG="$KS/jq.log"
+JQ_REAL=$(command -v jq)
+cat > "$KS/bin/jq" <<EOS
+#!/usr/bin/env bash
+printf 'call\n' >> "\${JQ_CALL_LOG:?}"
+exec "$JQ_REAL" "\$@"
+EOS
+chmod +x "$KS/bin/jq"
+
+{
+  for i in $(seq 1 250); do printf 'relay\t10.9.0.%d:443\tproxy-list\n' "$i"; done
+  for i in $(seq 1 150); do printf 'relay\t10.9.1.%d:443\tproxy-list\n' "$i"; done
+} > "$CAT2"
+
+NOW=$(date +%s)
+jq -n --argjson until "$((NOW + 3600))" \
+  '{version:1,entries:{"relay:10.9.0.1:443":{until:$until,reason:"test"}}}' \
+  > "$KS/home/egress-blacklist.json"
+printf 'relay:10.9.0.2:443\n' > "$KS/egress/quota-blocked.txt"
+printf 'relay:10.9.0.3:443\n' > "$KS/egress/unstable-blocked.txt"
+printf '{"kind":"relay","upstream":"relay:10.8.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$STATE2"
+printf '10.9.0.4:443\t200\tok\t203.0.113.41\n10.9.0.5:443\t200\tok\t203.0.113.42\n10.9.0.6:443\t200\tok\t203.0.113.43\n' > "$KS/results"
+
+: > "$JQLOG"
+PATH="$KS/bin:$PATH" \
+JQ_CALL_LOG="$JQLOG" \
+HOME="$KS/home" \
+EGRESS_STATE_DIR="$KS/egress" \
+EGRESS_STATE_FILE="$STATE2" \
+EGRESS_CANDIDATES_FILE="$CAT2" \
+EGRESS_BLACKLIST="$KS/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=3 \
+MOCK_RESULTS="$KS/results" \
+MOCK_SLEEP=0.1 \
+MOCK_LOG="$KS/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason quota > "$KS/out.log" 2>&1
+rc3=$?
+[ "$rc3" -eq 0 ] && [ "$(jq -r '.upstream' "$STATE2")" = "relay:10.9.0.4:443" ]
+ck "R3785: 跳过黑名单/quota/unstable 后选中第四个候选" $?
+if grep -Eq '10\.9\.0\.(1|2|3):443' "$KS/probe.log" 2>/dev/null; then
+  ck "R3785: 被拦截的候选不进入预检" 1
+else
+  ck "R3785: 被拦截的候选不进入预检" 0
+fi
+calls=$(wc -l < "$JQLOG")
+[ "$calls" -lt 80 ]
+ck "R3785: jq 调用不随候选数增长（${calls} < 80；旧实现 ≥400）" $?
+
 echo
 if [ "$fail" -eq 0 ]; then echo "egress-rotate-batch: PASS"; else echo "egress-rotate-batch: FAIL ($fail)"; fi
 exit "$fail"

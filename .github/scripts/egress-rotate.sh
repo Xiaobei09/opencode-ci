@@ -231,6 +231,30 @@ rotate_launch_probe() {
   ROTATE_PROBE_PID=$!
 }
 
+# R3785: 全量候选（当前 6978 条）逐条 fork 一次 jq 查黑名单，让收集阶段固定
+# 花掉约 50s，成为热切换的主要耗时。这里在循环前把三个精确匹配集合各载入
+# 一次，循环内只做 bash 关联数组查找。语义与逐条 helper 一致：只取未过期的
+# 黑名单键；jq 失败时集合为空（fail-open，与 egress_bl_has 相同）；集合在
+# 本次轮换内冻结（黑名单条目在扫描中途过期只会多拦一次，下次轮换恢复）。
+_ROTATE_BL_KEYS=$(mktemp "$EGRESS_STATE_DIR/rotate-bl-keys.XXXXXX") || _ROTATE_BL_KEYS=""
+declare -A ROTATE_BL_SET=() ROTATE_QUOTA_SET=() ROTATE_UNSTABLE_SET=()
+if [ -n "$_ROTATE_BL_KEYS" ]; then
+  egress_bl_active_keys "$_ROTATE_BL_KEYS"
+  while IFS= read -r _rotate_key; do
+    [ -n "$_rotate_key" ] && ROTATE_BL_SET["$_rotate_key"]=1
+  done < "$_ROTATE_BL_KEYS"
+  rm -f "$_ROTATE_BL_KEYS"
+fi
+while IFS= read -r _rotate_key; do
+  [ -n "$_rotate_key" ] && ROTATE_QUOTA_SET["$_rotate_key"]=1
+done < "$QUOTA_BLOCKED_FILE"
+while IFS= read -r _rotate_key; do
+  [ -n "$_rotate_key" ] && ROTATE_UNSTABLE_SET["$_rotate_key"]=1
+done < "$UNSTABLE_BLOCKED_FILE"
+rotate_key_blacklisted() { [ -n "${ROTATE_BL_SET["$1"]:-}" ]; }
+rotate_key_quota() { [ -n "${ROTATE_QUOTA_SET["$1"]:-}" ]; }
+rotate_key_unstable() { [ -n "${ROTATE_UNSTABLE_SET["$1"]:-}" ]; }
+
 # ---- 1) 收集候选（只做廉价过滤；优先表在前的先收集） ----------------------
 EL_KIND=(); EL_TARGET=(); EL_SOURCE=(); EL_KEY=(); EL_UP=()
 while IFS=$'\t' read -r kind target source; do
@@ -253,17 +277,17 @@ while IFS=$'\t' read -r kind target source; do
     continue
   fi
   # R2546: never re-probe an IP that already answered quota earlier in this run.
-  if [ "$REASON" = "quota" ] && quota_blocked "$key"; then
+  if [ "$REASON" = "quota" ] && rotate_key_quota "$key"; then
     echo "rotate: skip quota-limited $key (already tried this run)"
     skipped_quota=$((skipped_quota + 1))
     continue
   fi
   # R2551: 已在同一轮被判定出口轮换的 relay，不再浪费 preflight 预算。
-  if unstable_blocked "$key"; then
+  if rotate_key_unstable "$key"; then
     echo "rotate: skip unstable-egress $key (already rejected this run)"
     continue
   fi
-  if egress_bl_has "$key"; then
+  if rotate_key_blacklisted "$key"; then
     echo "rotate: skip blacklisted $key"
     continue
   fi
