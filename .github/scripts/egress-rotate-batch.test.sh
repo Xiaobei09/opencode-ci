@@ -8,11 +8,13 @@
 #   · 下一轮优先表在前的候选先被检查并胜出。
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-fail=0
-ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
+# shellcheck source=testlib.sh
+. "$HERE/testlib.sh"
+# shellcheck source=egress-fixtures.sh
+. "$HERE/egress-fixtures.sh"
 
-TD=$(mktemp -d)
-trap 'rm -rf "$TD"' EXIT
+TD=$(testlib_tmpdir)
+trap testlib_cleanup EXIT
 mkdir -p "$TD/scripts" "$TD/home"
 
 # 真实 lib + rotate；mock 预检与探测服务。
@@ -26,31 +28,8 @@ egress_trace_stable() { printf '%s\n' "${MOCK_STABLE_IP:-203.0.113.9}"; return 0
 egress_trace_direct() { printf '%s\n' "198.51.100.7"; }
 EOS
 
-cat > "$TD/scripts/egress-probe-server.sh" <<'EOS'
-#!/usr/bin/env bash
-case "${1:-start}" in
-  start) mkdir -p "$EGRESS_PROBE_DIR"; printf '%s\n' "$$" > "$EGRESS_PROBE_DIR/server.pid"; echo "[mock] ready $EGRESS_PROBE_DIR"; exit 0 ;;
-  ready) exit 0 ;;
-  stop) exit 0 ;;
-esac
-EOS
-
-cat > "$TD/scripts/egress-preflight-zengate.sh" <<'EOS'
-#!/usr/bin/env bash
-kind="$1"; target="$2"
-printf 'START\t%s\t%s\tslot=%s\n' "$(date +%s%N)" "$target" "${EGRESS_PROBE_DIR##*/}" >> "${MOCK_LOG:-/dev/null}"
-sleep "${MOCK_SLEEP:-0}"
-line=$(awk -F'\t' -v t="$target" '$1==t{print; exit}' "${MOCK_RESULTS:-/dev/null}")
-code=$(printf '%s' "$line" | cut -f2); why=$(printf '%s' "$line" | cut -f3); eg=$(printf '%s' "$line" | cut -f4)
-if [ -n "${EGRESS_PREFLIGHT_META:-}" ]; then
-  {
-    printf 'mode=zengate\n'
-    printf 'code=%s\n' "${code:-000}"
-    printf 'egress=%s\n' "${eg}"
-  } > "$EGRESS_PREFLIGHT_META"
-fi
-printf '%s\t%s\n' "${code:-000}" "${why:-transport}"
-EOS
+ef_write_fake_probe_server "$TD/scripts/egress-probe-server.sh"
+ef_write_fake_zengate "$TD/scripts/egress-preflight-zengate.sh"
 
 STATE="$TD/state.json"
 CAT="$TD/egress/candidates.tsv"
@@ -168,5 +147,4 @@ calls=$(wc -l < "$JQLOG")
 ck "R3785: jq 调用不随候选数增长（${calls} < 80；旧实现 ≥400）" $?
 
 echo
-if [ "$fail" -eq 0 ]; then echo "egress-rotate-batch: PASS"; else echo "egress-rotate-batch: FAIL ($fail)"; fi
-exit "$fail"
+testlib_finish "egress-rotate-batch"

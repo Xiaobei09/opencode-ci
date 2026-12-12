@@ -570,5 +570,31 @@ else
   ck "R3557: rotate 不再自带 helper 定义" 0
 fi
 
+# R3787：动态 egress 夹具模块化。fake probe/zengate 只允许一份静态实现，
+# 两个热切换套件都从 egress-fixtures.sh 取；端口靠生产 seam 注入，测试不再
+# 复制 rotate 再 sed 字面量。
+[ -f "$HERE/fixtures/fake-egress-probe-server.sh" ] \
+  && [ -f "$HERE/fixtures/fake-egress-preflight-zengate.sh" ]
+ck "R3787: fake probe/zengate 各只有一份静态夹具" $?
+grep -qF 'ef_write_fake_probe_server()' "$HERE/egress-fixtures.sh" 2>/dev/null \
+  && grep -qF 'ef_write_fake_zengate()' "$HERE/egress-fixtures.sh" 2>/dev/null
+ck "R3787: egress-fixtures.sh 提供两个 mock 写入入口" $?
+grep -qF 'egress-fixtures.sh' "$HERE/egress-quota-probe.test.sh" \
+  && grep -qF 'ef_write_fake_zengate' "$HERE/egress-quota-probe.test.sh"
+ck "R3787: quota-probe 夹具复用共享 egress mock" $?
+grep -qF 'egress-fixtures.sh' "$HERE/egress-rotate-batch.test.sh" \
+  && grep -qF 'ef_write_fake_probe_server' "$HERE/egress-rotate-batch.test.sh" \
+  && grep -qF 'ef_write_fake_zengate' "$HERE/egress-rotate-batch.test.sh"
+ck "R3787: rotate-batch 夹具复用共享 egress mock" $?
+if grep -qF 'cat > "$TD/scripts/egress-probe-server.sh"' "$HERE/egress-rotate-batch.test.sh" \
+   || grep -qF 'cat > "$SCRIPTS/egress-probe-server.sh"' "$HERE/egress-quota-probe.test.sh"; then
+  ck "R3787: egress 测试不再内联 fake probe server" 1
+else
+  ck "R3787: egress 测试不再内联 fake probe server" 0
+fi
+grep -qF 'EGRESS_ROTATE_PROBE_PORT_BASE' "$ROT" \
+  && grep -qF 'EGRESS_ROTATE_ZG_PORT_BASE' "$ROT"
+ck "R3787: rotate 暴露 slot 端口基址（夹具不再复制+s//）" $?
+
 echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

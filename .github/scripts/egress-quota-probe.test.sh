@@ -12,15 +12,17 @@
 # stubs, so the argument handoff, meta contract and exit mapping are locked.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=testlib.sh
+. "$HERE/testlib.sh"
+# shellcheck source=egress-fixtures.sh
+. "$HERE/egress-fixtures.sh"
 PROBE="$HERE/egress-quota-probe.sh"
 WATCH="$HERE/egress-watch.sh"
-fail=0
-ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
 [ -f "$PROBE" ] || { echo "FAIL  quota probe exists"; echo "egress-quota-probe: FAIL"; exit 1; }
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+tmp="$(testlib_tmpdir)"
+trap testlib_cleanup EXIT
 mkdir -p "$tmp/scripts" "$tmp/bin" "$tmp/state"
 SCRIPTS="$tmp/scripts"
 SD="$tmp/state"
@@ -37,27 +39,8 @@ cp "$PROBE" "$SCRIPTS/egress-quota-probe.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/python3"
 chmod +x "$tmp/bin/zengate" "$tmp/bin/python3"
 
-cat > "$SCRIPTS/egress-probe-server.sh" <<'FAKE'
-#!/usr/bin/env bash
-case "${1:-}" in
-  start)
-    printf 'req_timeout_ms=%s\n' "${EGRESS_PROBE_REQUEST_TIMEOUT_MS:-}" > "$SERVER_ENV"
-    exit "${FAKE_START_RC:-0}"
-    ;;
-  stop) printf 'stop\n' >> "$STOPPED" ;;
-esac
-exit 0
-FAKE
-chmod +x "$SCRIPTS/egress-probe-server.sh"
-
-cat > "$SCRIPTS/egress-preflight-zengate.sh" <<'FAKE'
-#!/usr/bin/env bash
-: > "$ZG_ARGS"
-for a in "$@"; do printf '%s\n' "$a" >> "$ZG_ARGS"; done
-[ -n "${EGRESS_PREFLIGHT_META:-}" ] && printf 'retry_after=%s\n' "${FAKE_RA:-}" > "$EGRESS_PREFLIGHT_META"
-printf '%s\t%s\n' "${FAKE_CODE-200}" "${FAKE_REASON-ok}"
-FAKE
-chmod +x "$SCRIPTS/egress-preflight-zengate.sh"
+ef_write_fake_probe_server "$SCRIPTS/egress-probe-server.sh"
+ef_write_fake_zengate "$SCRIPTS/egress-preflight-zengate.sh"
 
 out=""
 rc=0
@@ -157,5 +140,4 @@ ck "rc 1 and rc 2 both fall through to the quota stop" \
 ck "the watcher bounds the probe with a hard timeout" \
   "$(grep -q 'timeout 90 bash "\$SCRIPT_DIR/egress-quota-probe.sh"' "$WATCH" && echo 0 || echo 1)"
 
-if [ "$fail" -eq 0 ]; then echo "egress-quota-probe: PASS"; else echo "egress-quota-probe: FAIL"; fi
-exit "$fail"
+testlib_finish "egress-quota-probe"

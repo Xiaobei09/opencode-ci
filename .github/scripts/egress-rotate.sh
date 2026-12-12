@@ -73,9 +73,16 @@ if [ "$PROBE_ENGINE" = "zengate" ]; then
   # 3 个独立 slot（各自 PROBE_DIR + 端口）。任一 slot 起不来就退回已就绪数量；
   # 一个都没有则 fail closed（沿用 R3076：没有真实 200 预检不切换）。
   PROBE_SLOTS=0
+  # R3787: slot ports are injectable so a dynamic fixture can isolate itself
+  # from a live rotate/quota probe instead of copying this file and sed-ing
+  # literal ports. Defaults are the historical 8091/18083.
+  PROBE_PORT_BASE="${EGRESS_ROTATE_PROBE_PORT_BASE:-8091}"
+  ZG_PORT_BASE="${EGRESS_ROTATE_ZG_PORT_BASE:-18083}"
+  case "$PROBE_PORT_BASE" in ''|*[!0-9]*) PROBE_PORT_BASE=8091 ;; esac
+  case "$ZG_PORT_BASE" in ''|*[!0-9]*) ZG_PORT_BASE=18083 ;; esac
   slot_probe_dir() { if [ "${1:-0}" = 0 ]; then printf '%s' "$EGRESS_STATE_DIR/probe"; else printf '%s' "$EGRESS_STATE_DIR/probe$1"; fi; }
-  slot_probe_port() { if [ "${1:-0}" = 0 ]; then printf '8091'; else printf '%s' "$((8091 + $1))"; fi; }
-  slot_zg_port() { if [ "${1:-0}" = 0 ]; then printf '18083'; else printf '%s' "$((18083 + $1))"; fi; }
+  slot_probe_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$PROBE_PORT_BASE"; else printf '%s' "$((PROBE_PORT_BASE + $1))"; fi; }
+  slot_zg_port() { if [ "${1:-0}" = 0 ]; then printf '%s' "$ZG_PORT_BASE"; else printf '%s' "$((ZG_PORT_BASE + $1))"; fi; }
   stop_probe_slots() {
     local i
     for ((i = 0; i < PROBE_SLOTS; i++)); do
