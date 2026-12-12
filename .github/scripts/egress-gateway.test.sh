@@ -138,6 +138,17 @@ def main():
         (state / "slots" / "2").mkdir(parents=True)
         (state / "slots" / "1" / "upstream").write_text("direct\n")
         (state / "slots" / "2" / "upstream").write_text("direct\n")
+        # R3793: the upstream leg must stay curl with Bun's ordered cipher
+        # lists. Python ssl cannot set the TLS 1.3 order, so a regression here
+        # silently turns every alias-lane turn into an immediate 429.
+        curl_log = td / "curl.log"
+        curl_wrapper = td / "curl-wrapper.sh"
+        curl_wrapper.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {curl_log}\n"
+            "exec curl \"$@\"\n"
+        )
+        curl_wrapper.chmod(0o755)
         env = dict(os.environ)
         env.update(
             {
@@ -146,6 +157,7 @@ def main():
                 "EGRESS_GATEWAY_HOST": "127.0.0.1",
                 "EGRESS_GATEWAY_PORT": str(origin_port),
                 "EGRESS_GATEWAY_TLS_VERIFY": "0",
+                "EGRESS_GATEWAY_CURL": str(curl_wrapper),
             }
         )
         log = open(td / "gateway.log", "wb")
@@ -155,6 +167,11 @@ def main():
         j2 = wait_health(p2, 2)
         ck("one process serves independent lanes", j1["port"] == p1 and j2["port"] == p2, (j1, j2))
         ck("health reports the slot upstream as ready", j1["ready"] is True and j2["ready"] is True, (j1, j2))
+        ck(
+            "health advertises the curl/Bun transport",
+            j1.get("transport") == "curl" and j1.get("ciphers") == "bun",
+            j1,
+        )
 
         with urllib.request.urlopen(f"http://127.0.0.1:{p1}/models?x=1", timeout=5) as r:
             body = json.loads(r.read())
@@ -184,6 +201,16 @@ def main():
                         break
             elapsed = time.time() - t0
         ck("SSE events arrive incrementally", got == ["data: 0", "data: 1", "data: 2"] and elapsed < 2.5, (got, elapsed))
+
+        curl_calls = curl_log.read_text() if curl_log.exists() else ""
+        ck(
+            "upstream uses curl with the ordered Bun cipher lists",
+            "--http1.1" in curl_calls
+            and "--ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256" in curl_calls
+            and "--tls13-ciphers TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
+            in curl_calls,
+            curl_calls[:500],
+        )
 
         # Fail closed: removing the slot upstream must produce 502, not an
         # implicit direct connection.

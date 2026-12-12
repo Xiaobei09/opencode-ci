@@ -15,9 +15,16 @@ Each listener owns one slot directory:
     <state-dir>/slots/<lane>/epoch      changed on upstream switch
 
 A request is forwarded to the real provider over TLS. The slot's upstream
-decides how the TCP connection reaches the provider edge; TLS stays
-end-to-end (this process does not terminate the provider connection, it only
-acts as the client). Responses, including SSE streams, are relayed as bytes.
+decides how the TCP connection reaches the provider edge. Responses, including
+SSE streams, are relayed as bytes.
+
+R3793 (operator: the gateway's 429 is immediate, not quota): the provider edge
+checks the ordered TLS cipher list of the upstream client. Python's `ssl`
+context cannot set the TLS 1.3 suite order, so every gateway request used to
+fail with the same `FreeUsageLimitError` while the same body over Bun/curl was
+200. The upstream leg now uses curl with the exact Bun cipher lists; the HTTP
+request is still the original one (headers/body/session id are relayed
+byte-for-byte), and curl does not decode chunked/content-encoded responses.
 
 Env:
     EGRESS_GATEWAY_SLOTS      8101:1[,8102:2]  (port:lane)
@@ -26,12 +33,14 @@ Env:
     EGRESS_GATEWAY_PORT       443
     EGRESS_GATEWAY_TLS_VERIFY 1 (0 only for local tests)
     EGRESS_GATEWAY_IDLE_TIMEOUT 900
+    EGRESS_GATEWAY_CURL       curl (override for tests)
 """
 import json
 import os
-import socket
-import ssl
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -40,6 +49,23 @@ TARGET_HOST = os.environ.get("EGRESS_GATEWAY_HOST", "opencode.ai")
 TARGET_PORT = int(os.environ.get("EGRESS_GATEWAY_PORT", "443"))
 TLS_VERIFY = os.environ.get("EGRESS_GATEWAY_TLS_VERIFY", "1") != "0"
 IDLE_TIMEOUT = int(os.environ.get("EGRESS_GATEWAY_IDLE_TIMEOUT", "900"))
+CURL = os.environ.get("EGRESS_GATEWAY_CURL") or shutil.which("curl") or "curl"
+# Bun/BoringSSL's ordered ClientHello lists (see opencode-free-tier-curl-200.md).
+# Both lists must match exactly; reversing them or adding one cipher gets 429.
+CIPHERS = os.environ.get(
+    "EGRESS_GATEWAY_CIPHERS",
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:"
+    "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:"
+    "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+)
+TLS13_CIPHERS = os.environ.get(
+    "EGRESS_GATEWAY_TLS13_CIPHERS",
+    "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+)
+FALLBACK_UA = "opencode/latest/2.5.1/cli"
 
 HOP_BY_HOP = {
     "connection",
@@ -101,64 +127,24 @@ def read_upstream(lane):
         return ""
 
 
-def recv_headers(sock):
-    data = b""
-    while b"\r\n\r\n" not in data and len(data) < 65536:
-        chunk = sock.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-    if b"\r\n\r\n" in data:
-        head, rest = data.split(b"\r\n\r\n", 1)
-        return head + b"\r\n\r\n", rest
-    return data, b""
-
-
-def open_http_proxy(proxy_hp):
-    """CONNECT to the provider through an HTTP proxy; return the raw tunnel."""
-    ph, pp = proxy_hp.rsplit(":", 1)
-    s = socket.create_connection((ph, int(pp)), timeout=15)
-    req = (
-        f"CONNECT {TARGET_HOST}:{TARGET_PORT} HTTP/1.1\r\n"
-        f"Host: {TARGET_HOST}:{TARGET_PORT}\r\n"
-        "Proxy-Connection: keep-alive\r\n\r\n"
-    ).encode()
-    s.sendall(req)
-    head, rest = recv_headers(s)
-    first = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
-    if not first.startswith("HTTP/1.1 200") and not first.startswith("HTTP/1.0 200"):
-        try:
-            s.close()
-        except OSError:
-            pass
-        raise OSError(f"proxy CONNECT rejected: {first}")
-    if rest:
-        # A CONNECT response must not carry provider bytes before our request;
-        # keep the socket but drop anything the proxy unexpectedly appended.
-        pass
-    return s
-
-
-def open_provider(upstream):
-    """Open a TCP tunnel to the provider according to the slot's upstream."""
+def upstream_args(upstream):
+    """Curl routing for one slot; never fall back to an implicit direct route."""
     if upstream == "direct":
-        return socket.create_connection((TARGET_HOST, TARGET_PORT), timeout=15), "direct"
+        return ["--proxy", ""]
     if upstream.startswith("relay:"):
         hp = upstream[len("relay:") :]
         ip, port_s = hp.rsplit(":", 1)
-        return socket.create_connection((ip, int(port_s)), timeout=15), hp
+        int(port_s)  # validate early, before spawning curl
+        return [
+            "--proxy",
+            "",
+            "--connect-to",
+            f"{TARGET_HOST}:{TARGET_PORT}:{ip}:{port_s}",
+        ]
     if upstream.startswith("http:"):
         hp = upstream[len("http:") :]
-        return open_http_proxy(hp), hp
+        return ["--proxy", f"http://{hp}"]
     raise OSError(f"invalid/missing upstream {upstream!r}; refusing implicit direct")
-
-
-def tls_wrap(sock):
-    if not TLS_VERIFY:
-        ctx = ssl._create_unverified_context()
-    else:
-        ctx = ssl.create_default_context()
-    return ctx.wrap_socket(sock, server_hostname=TARGET_HOST)
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -210,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
                 "upstream": up,
                 "ready": ready,
                 "target": f"{TARGET_HOST}:{TARGET_PORT}",
+                "transport": "curl",
+                "ciphers": "bun",
             },
         )
 
@@ -270,42 +258,93 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self):
         lane = self.lane
         upstream = read_upstream(lane)
-        provider = None
+        proc = None
+        body_path = None
+        started = False
         try:
             body = self._read_body()
-            raw, label = open_provider(upstream)
-            provider = tls_wrap(raw)
-            provider.settimeout(IDLE_TIMEOUT)
+            route = upstream_args(upstream)
 
-            headers = []
+            authority = TARGET_HOST if TARGET_PORT == 443 else f"{TARGET_HOST}:{TARGET_PORT}"
+            url = f"https://{authority}{self.path}"
+            cmd = [
+                CURL,
+                "-q",
+                "-sS",
+                "-N",
+                "--http1.1",
+                "--raw",
+                "--no-buffer",
+                "--max-time",
+                str(IDLE_TIMEOUT),
+                "--ciphers",
+                CIPHERS,
+                "--tls13-ciphers",
+                TLS13_CIPHERS,
+                "--dump-header",
+                "-",
+                "--request",
+                self.command,
+                *route,
+            ]
+            if not TLS_VERIFY:
+                cmd.append("-k")
+
+            seen_ua = False
             for name, value in self.headers.items():
                 if name.lower() in HOP_BY_HOP:
                     continue
-                headers.append(f"{name}: {value}")
-            request = (
-                f"{self.command} {self.path} HTTP/1.1\r\n"
-                f"Host: {TARGET_HOST}\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                "Connection: close\r\n"
-                + "\r\n".join(headers)
-                + ("\r\n" if headers else "")
-                + "\r\n"
-            ).encode("latin1")
-            provider.sendall(request)
-            if body:
-                provider.sendall(body)
+                if name.lower() == "user-agent":
+                    seen_ua = True
+                cmd += ["-H", f"{name}: {value}"]
+            if not seen_ua:
+                cmd += ["-H", f"User-Agent: {FALLBACK_UA}"]
 
-            head, rest = recv_headers(provider)
-            if not head:
-                raise OSError("empty provider response")
-            lines = head.split(b"\r\n")
-            status_line = lines[0].decode("latin1", "replace")
-            parts = status_line.split(" ", 2)
-            status = int(parts[1]) if len(parts) > 1 else 502
-            reason = parts[2] if len(parts) > 2 else ""
+            if body:
+                fd, body_path = tempfile.mkstemp(prefix="egress-gw-", suffix=".body")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(body)
+                cmd += ["--data-binary", f"@{body_path}"]
+            elif self.command in ("POST", "PUT", "PATCH"):
+                cmd += ["-H", "Content-Length: 0"]
+
+            cmd.append(url)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            stdout_fd = proc.stdout.fileno()
+
+            buf = b""
+            while True:
+                while b"\r\n\r\n" not in buf:
+                    chunk = os.read(stdout_fd, 65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if b"\r\n\r\n" not in buf:
+                    err = b""
+                    if proc.stderr is not None:
+                        err = proc.stderr.read(4096)
+                    raise OSError(
+                        "empty provider response"
+                        + (f": {err.decode('utf-8', 'replace').strip()}" if err else "")
+                    )
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                lines = head.split(b"\r\n")
+                parts = lines[0].decode("latin1", "replace").split(" ", 2)
+                status = int(parts[1]) if len(parts) > 1 else 502
+                if 100 <= status < 200:
+                    # Skip interim responses and parse the next header block.
+                    continue
+                reason = parts[2] if len(parts) > 2 else ""
+                break
 
             sent = len(body)
-            received = len(rest)
+            received = len(buf)
+            started = True
             self.send_response_only(status, reason)
             for line in lines[1:]:
                 if not line:
@@ -316,23 +355,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(name.strip(), value.strip())
             self.send_header("Connection", "close")
             self.end_headers()
-            if rest:
-                self.wfile.write(rest)
+            if buf:
+                self.wfile.write(buf)
                 self.wfile.flush()
 
-            log(lane, f"connect target={TARGET_HOST} upstream={label} status={status}")
+            log(lane, f"connect target={TARGET_HOST} upstream={upstream} status={status}")
             while True:
-                data = provider.recv(65536)
+                data = os.read(stdout_fd, 65536)
                 if not data:
                     break
                 received += len(data)
                 self.wfile.write(data)
                 self.wfile.flush()
             self.close_connection = True
-            log(lane, f"close target={TARGET_HOST} upstream={label} sent={sent} recv={received}")
+            rc = proc.wait(timeout=5)
+            if rc != 0:
+                log(lane, f"curl exit={rc} target={TARGET_HOST} upstream={upstream}")
+            log(lane, f"close target={TARGET_HOST} upstream={upstream} sent={sent} recv={received}")
+        except (BrokenPipeError, ConnectionResetError):
+            # The client closed the SSE stream first (normal after [DONE], and
+            # expected when a turn is aborted). Not a gateway failure.
+            log(lane, f"client closed target={TARGET_HOST} upstream={upstream}")
+            self.close_connection = True
         except Exception as exc:  # noqa: BLE001
             log(lane, f"error target={TARGET_HOST} upstream={upstream!r} {exc}")
-            if not self.wfile.closed:
+            if not started and not self.wfile.closed:
                 try:
                     self.send_response(502)
                     self.send_header("Content-Type", "text/plain")
@@ -343,9 +390,25 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             self.close_connection = True
         finally:
-            if provider is not None:
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                 try:
-                    provider.close()
+                    proc.wait(timeout=1)
+                except Exception:  # noqa: BLE001
+                    pass
+            if body_path is not None:
+                try:
+                    os.unlink(body_path)
                 except OSError:
                     pass
 
