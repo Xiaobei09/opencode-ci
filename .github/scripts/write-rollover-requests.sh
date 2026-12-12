@@ -439,6 +439,27 @@ if [ "$POOL_N" -ge 1 ]; then
   fi
   case "$ACTIVE_EXIT" in ''|*[!0-9]*) ACTIVE_EXIT=0 ;; esac
   echo "rollover_active_exit=$ACTIVE_EXIT"
+  # R3791: with no ACTIVE owner on that exit (ACTIVE_EXIT=0), the multi fallback
+  # must count candidates on the SAME exit, not every candidate in the round.
+  # 2026-12-12 11:29 incident: bot5 was stopped and alone on lane 1, while six
+  # other candidates sat on canonical. The old `POOL_N>=2` fallback treated that
+  # as multi and switched the lone session on its FIRST 429. Same-exit count 1
+  # falls through to the single-session second-429 rule; >=2 keeps the R2780
+  # durable waiting request for a genuinely shared (but currently stopped) exit.
+  POOL_EXIT_N=0
+  if [ -n "$POOL_SID" ] && declare -F _ro_exit_lane_for >/dev/null 2>&1; then
+    POOL_LANE=$(_ro_exit_lane_for "$POOL_SID")
+    while IFS= read -r _exit_sid; do
+      [ -n "$_exit_sid" ] || continue
+      [ "$(_ro_exit_lane_for "$_exit_sid")" = "$POOL_LANE" ] && POOL_EXIT_N=$((POOL_EXIT_N + 1))
+    done < <(printf '%s' "$CANDIDATES" | jq -r '.[].sid // empty' 2>/dev/null)
+  else
+    # Older/partial checkout without rollover-pending.sh: keep the old global
+    # fallback instead of changing the waiting-request behavior.
+    POOL_EXIT_N="$POOL_N"
+  fi
+  case "$POOL_EXIT_N" in ''|*[!0-9]*) POOL_EXIT_N=0 ;; esac
+  echo "rollover_candidates_exit=$POOL_EXIT_N"
   # R2914: a deferred leftover was already selected in an earlier multi round;
   # the counter gate does not apply again, otherwise it would wait forever when
   # this run has no fresh 429 (e.g. the Bot stayed stopped).
@@ -447,15 +468,15 @@ if [ "$POOL_N" -ge 1 ]; then
     CHOSEN="$POOL_SID"
     [ -n "$CHOSEN" ] && echo "rollover: promoting the deferred 429 session from an earlier multi round"
   elif [ "$ACTIVE_EXIT" -ge 2 ] \
-       || { [ "$ACTIVE_EXIT" -eq 0 ] && [ "$POOL_N" -ge 2 ]; }; then
+       || { [ "$ACTIVE_EXIT" -eq 0 ] && [ "$POOL_EXIT_N" -ge 2 ]; }; then
     # R3784: another active session shares this exit -> the first 429 on this
     # exit switches immediately; there is no need to wait for a second 429.
     # ACTIVE_EXIT=0 means every owner is stopped/halted/offline: keep the R2780
-    # durable waiting request when several candidates are queued instead of
-    # silently dropping them (single mode would write nothing on a first 429).
+    # durable waiting request only when several candidates share THIS exit;
+    # candidates on other exits must not promote a lone session to multi.
     MODE=multi
     CHOSEN="$POOL_SID"
-    [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_EXIT} active sessions on this exit; first 429 switches that session + IP (next round)"
+    [ -n "$CHOSEN" ] && echo "rollover: ${ACTIVE_EXIT} active sessions on this exit (${POOL_EXIT_N} candidates); first 429 switches that session + IP (next round)"
   else
     MODE=single
     POOL_STREAK=$(printf '%s' "$NEW" | jq -r --arg sid "$POOL_SID" '.sessions[$sid].streak // 0' 2>/dev/null || echo 0)

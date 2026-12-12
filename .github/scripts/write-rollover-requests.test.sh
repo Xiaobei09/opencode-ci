@@ -212,11 +212,27 @@ ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
 printf '{"stopped":true}\n' > "$OC/loop-ctl.json"
 run_w
 ck "no consumable owner: the request is kept as waiting, not triggered" \
-  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_waiting=1' && echo 0 || echo 1)"
+  "$([ "$(reqs)" -eq 1 ] && grep_out 'rollover_waiting=1' && grep_out 'rollover_candidates_exit=2' && echo 0 || echo 1)"
 ck "a waiting request does not reset the 429 counter" \
   "$(jq -e '.sessions.ses_A.streak == 1' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
 ck "waiting owner is visible as wait-owner in the decision log" \
   "$(grep_out 'action=wait-owner reason=owner-not-actionable' && echo 0 || echo 1)"
+
+# R3791: stopped owners on DIFFERENT exits must not use the global candidate
+# count. 2026-12-12 11:29: bot5 alone on lane 1 (stopped) + six canonical
+# candidates -> the old POOL_N>=2 fallback switched that lone session on its
+# FIRST 429. Same-exit count is 1, so it must wait for its own second 429.
+mkroot; reg; chat tg-chats.json ses_A ""; chat tg-chats-bot6.json ses_B ""
+assign exit-assign-primary.json ses_A 1
+ev ses_A 1000 1000 1; ev_keep ses_B 2000 2000 1
+printf '{"stopped":true}\n' > "$OC/loop-ctl.json"
+run_w
+ck "stopped owners on different exits: lone exit waits for its second 429" \
+  "$([ "$(reqs)" -eq 0 ] && grep_out 'rollover_mode=single' \
+     && grep_out 'rollover_active_exit=0' && grep_out 'rollover_candidates_exit=1' \
+     && grep_out 'waiting for the second consecutive 429 (1/2)' && echo 0 || echo 1)"
+ck "a lone exit is not marked deferred by other exits' candidates" \
+  "$(jq -e '.sessions.ses_A.deferred == false and .sessions.ses_B.deferred == false' "$OC/quota-429-streaks.json" >/dev/null && echo 0 || echo 1)"
 
 # --- deferred leftovers ----------------------------------------------------
 mkroot; reg; chat tg-chats.json ses_A ""
