@@ -86,8 +86,11 @@ grep -qiE 'FreeUsageLimit|free usage limit|provider\.free-limit' "$BODY" 2>/dev/
 # 400/422 is the expected gateway response to malformed JSON. A 200 with the
 # gateway log header is also accepted (some gateways surface the parse error as
 # a 200), but a bare 200 is treated as unverified (captive portal/cache).
-# A 429 is only a quota signal when the body proves FreeUsageLimitError; a bare
-# 429 is a transient/relay rate limit and must not stop a healthy round.
+# A 429 is only a quota signal when the body proves FreeUsageLimitError AND the
+# reset window is long; a bare 429, or a free-limit body with a short
+# Retry-After, is a transient/relay rate limit (R3794).
+SHORT_RA_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
+case "$SHORT_RA_MAX" in ''|*[!0-9]*) SHORT_RA_MAX=300 ;; esac
 reason=ok
 case "$code" in
   400|422) reason=ok ;;
@@ -95,7 +98,11 @@ case "$code" in
     if [ "$log_id" = "1" ]; then reason=ok; else reason=http_200; fi
     ;;
   429)
-    if [ "$free_body" = "1" ]; then reason=quota; else reason=rate_limit; fi
+    if [ "$free_body" = "1" ] && { [ -z "$ra" ] || [ "$ra" -gt "$SHORT_RA_MAX" ] 2>/dev/null; }; then
+      reason=quota
+    else
+      reason=rate_limit
+    fi
     ;;
   000) reason=transport ;;
   5*) reason=transport ;;

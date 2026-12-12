@@ -72,7 +72,15 @@ check "200 without choices/SSE is body_error" 200 body_error 1
 FAKE_CODE=200 FAKE_BODY='' run direct ""
 check "200 with an empty body is body_error" 200 body_error 1
 FAKE_CODE=429 FAKE_BODY='{}' run direct ""
-check "429 is quota" 429 quota 1
+check "bare 429 is rate_limit, never quota" 429 rate_limit 1
+FAKE_CODE=429 FAKE_BODY='{"type":"error","error":{"type":"FreeUsageLimitError"}}' \
+  FAKE_HDR=$'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 38000\r\n' run direct ""
+check "free-limit body + daily Retry-After is quota" 429 quota 1
+FAKE_CODE=429 FAKE_BODY='{"type":"error","error":{"type":"FreeUsageLimitError"}}' \
+  FAKE_HDR=$'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n' run direct ""
+check "free-limit body + 30s Retry-After is rate_limit" 429 rate_limit 1
+FAKE_CODE=429 FAKE_BODY='{"type":"error","error":{"type":"FreeUsageLimitError"}}' run direct ""
+check "free-limit body without Retry-After is quota" 429 quota 1
 FAKE_CODE=000 FAKE_BODY='' run direct ""
 check "000 is transport" 000 transport 1
 FAKE_CODE="" run direct ""

@@ -429,6 +429,17 @@ while [ "$idx" -lt "$n_el" ]; do
       if [ "$why" = "quota" ] && [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null; then
         fail_ttl="$ra"
       fi
+      if [ "$why" = "rate_limit" ]; then
+        # R3794: a transient 429 proves the exit is alive; cool only this entry
+        # down for the hint (bounded), never for the run-scoped quota block.
+        _short_max="${EGRESS_SHORT_RETRY_MAX:-300}"
+        case "$_short_max" in ''|*[!0-9]*) _short_max=300 ;; esac
+        fail_ttl=60
+        if [ -n "$ra" ] && [ "$ra" -gt "$fail_ttl" ] 2>/dev/null \
+           && [ "$ra" -le "$_short_max" ] 2>/dev/null; then
+          fail_ttl="$ra"
+        fi
+      fi
       if [ "$why" = "quota" ]; then
         quota_fails=$((quota_fails + 1))
         quota_block_add "$key"

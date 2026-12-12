@@ -596,5 +596,16 @@ grep -qF 'EGRESS_ROTATE_PROBE_PORT_BASE' "$ROT" \
   && grep -qF 'EGRESS_ROTATE_ZG_PORT_BASE' "$ROT"
 ck "R3787: rotate 暴露 slot 端口基址（夹具不再复制+s//）" $?
 
+# R3794（运营者：「直接429，不是几十秒后」）：短 Retry-After 的 429 是瞬时限流，
+# 只能做 entry 级短冷却；若退回 6h/quota 黑名单，会把还活着的出口整批误杀。
+grep -A8 'if \[ "\$why" = "rate_limit" \]; then' "$SEL" | grep -q 'ttl=60'
+ck "R3794: select-proxy 给 rate_limit 60s 级 TTL" $?
+grep -A10 'if \[ "\$why" = "rate_limit" \]; then' "$ROT" | grep -q 'fail_ttl=60'
+ck "R3794: rotate 给 rate_limit 60s 级 TTL" $?
+grep -qE 'reason="?rate_limit' "$HERE/egress-preflight-zengate.sh" \
+  && grep -qE 'reason="?rate_limit' "$HERE/egress-preflight.sh" \
+  && grep -qE 'reason="?rate_limit' "$HERE/egress-preflight-gateway.sh"
+ck "R3794: 三个预检都把裸 429/短窗口归为 rate_limit" $?
+
 echo "egress-source: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
 exit "$fail"

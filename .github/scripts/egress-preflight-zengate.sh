@@ -4,6 +4,13 @@
 #
 # Usage: egress-preflight-zengate.sh <direct|relay|http> <target> [timeout]
 # Stdout: "<http-code>\t<reason>"
+#   ok | quota | rate_limit | transport | http_<code> | body_error
+#
+# R3794 (operator: a real turn 429s immediately while the probe seconds later is
+# 200): a 429 is NOT automatically a spent daily bucket. Only a
+# `FreeUsageLimitError` body with a long reset window is `quota`. A bare 429, or
+# a free-limit body with a short Retry-After, is a transient `rate_limit` and
+# must not blacklist a healthy egress as quota-exhausted.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +21,11 @@ ZG_PORT="${EGRESS_ZENGATE_PORT:-18083}"
 KIND="${1:?usage: egress-preflight-zengate.sh <direct|relay|http> <target> [timeout]}"
 TARGET="${2:-}"
 TMO="${3:-20}"
+# R3794: a free-limit body with a Retry-After at or below this many seconds is
+# a transient throttle, not the daily bucket. Live daily windows are ~10.5h
+# (36000-39000s); relay/edge short 429s carry 30s.
+SHORT_RA_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
+case "$SHORT_RA_MAX" in ''|*[!0-9]*) SHORT_RA_MAX=300 ;; esac
 # R2511: probe the model the agent really uses, not a fixed big-pickle. The
 # free quota is per model; a mismatched probe can return 200 while the real
 # session immediately fails with provider.free-limit.
@@ -87,7 +99,12 @@ js=${raw%$'\n'*}
 [ -n "$code" ] || code=000
 content=$(printf '%s' "$js" | jq -r '.choices[0].message.content // empty' 2>/dev/null || true)
 err=$(printf '%s' "$js" | jq -r '.error.message // empty' 2>/dev/null || true)
+errtype=$(printf '%s' "$js" | jq -r '.error.type // empty' 2>/dev/null || true)
 all="$js $err"
+# Only the provider's own error fields prove the daily bucket is gone. Do not
+# grep the completion content: a model explaining this bug can echo the phrase.
+free_body=0
+printf '%s %s' "$err" "$errtype" | grep -qiE 'FreeUsageLimit|free usage limit|provider\.free-limit' && free_body=1
 
 # R2565: preserve the provider's Retry-After so the selector can blacklist an
 # exhausted egress for the real reset window instead of a fixed 6h.
@@ -110,30 +127,17 @@ if [ -s "$HDR" ]; then
     esac
   fi
 fi
-if [ -n "$META" ]; then
-  {
-    printf 'mode=zengate\n'
-    printf 'messages=1\n'
-    printf 'retry_after=%s\n' "${ra:-}"
-    printf 'nonce=%s\n' "$NONCE"
-    printf 'code=%s\n' "$code"
-    printf 'big=%s\n' "${EGRESS_PROBE_BIG:-0}"
-    printf 'body_bytes=%s\n' "$(wc -c < "$BODY_FILE" 2>/dev/null || echo 0)"
-    # R2619: the probe is NOT free, and the free tier meters messages, not
-    # prompt tokens. zengate injects the OpenCode system prompt, so even
-    # max_tokens=32 consumes one message (~4k prompt tokens in a live
-    # measurement). A 200 only proves ">=1 message remained before the probe";
-    # the probe then spends it, so an IP with exactly one message left can
-    # still 429 the next real turn. Record the token usage for diagnostics.
-    printf 'tokens=%s\n' "$(printf '%s' "$js" | jq -r '.usage.total_tokens // empty' 2>/dev/null)"
-  } > "$META" 2>/dev/null || true
-fi
-
 reason=ok
 if [ "$code" = "200" ] && printf '%s' "$content" | grep -qF "$NONCE"; then
   reason=ok
-elif [ "$code" = "429" ] || printf '%s' "$all" | grep -qiE 'FreeUsageLimit|free usage limit|free-limit|provider\.free-limit|quota|rate.?limit'; then
+elif [ "$free_body" = "1" ] && { [ -z "$ra" ] || [ "$ra" -gt "$SHORT_RA_MAX" ] 2>/dev/null; }; then
+  # The provider's own free-limit body with a long (or absent) reset window:
+  # this egress really is out of the daily bucket.
   reason=quota
+elif [ "$code" = "429" ]; then
+  # Bare 429, or a free-limit body with a short Retry-After: transient throttle.
+  # Never blacklist it for the daily window.
+  reason=rate_limit
 elif [ "$code" = "000" ] || [ "$code" = "502" ] || [ "$code" = "503" ] || [ "$code" = "504" ] \
      || printf '%s' "$all" | grep -qiE 'ECONN|ETIMEDOUT|timed out|socket|connect|network'; then
   reason=transport
@@ -141,6 +145,26 @@ elif [ "$code" != "200" ]; then
   reason="http_${code}"
 else
   reason=body_error
+fi
+
+if [ -n "$META" ]; then
+  {
+    printf 'mode=zengate\n'
+    printf 'messages=1\n'
+    printf 'retry_after=%s\n' "${ra:-}"
+    printf 'nonce=%s\n' "$NONCE"
+    printf 'code=%s\n' "$code"
+    printf 'reason=%s\n' "$reason"
+    printf 'big=%s\n' "${EGRESS_PROBE_BIG:-0}"
+    printf 'body_bytes=%s\n' "$(wc -c < "$BODY_FILE" 2>/dev/null || echo 0)"
+    # R2619: the probe is NOT free, and the free tier meters messages, not
+    # prompt tokens. zengate injects the OpenCode system prompt, so even
+    # max_tokens=32 consumes one message (~4k prompt tokens in a live
+    # measurement). A 200 only proves ">=1 message remained *at probe time*";
+    # if the real turn precedes the probe, the probe cannot have caused the
+    # real turn's 429. Record the token usage for diagnostics.
+    printf 'tokens=%s\n' "$(printf '%s' "$js" | jq -r '.usage.total_tokens // empty' 2>/dev/null)"
+  } > "$META" 2>/dev/null || true
 fi
 
 printf '%s\t%s\n' "$code" "$reason"

@@ -519,17 +519,29 @@ while [ "$i" -lt "${#KIND[@]}" ] && [ -z "$SELECTED_KIND" ]; do
     # retry-after ~12.9h; a fixed 6h blacklist would retry that exhausted egress
     # too early. Use the longer of the operator's 6h floor and the provider hint.
     if [ -n "$ra" ] && [ "$ra" -gt "$ttl" ] 2>/dev/null; then ttl="$ra"; fi
+    # R3794: a transient 429 (`rate_limit`: bare 429, or a free-limit body with
+    # a short Retry-After) cools the candidate down for the hint (bounded), not
+    # for the 6h quota window. It is entry-scoped: another candidate reaching
+    # the same exit is not branded quota-exhausted by one throttle.
+    if [ "$why" = "rate_limit" ]; then
+      ttl=60
+      if [ -n "$ra" ] && [ "$ra" -gt "$ttl" ] 2>/dev/null \
+         && [ "$ra" -le "$EGRESS_SHORT_RETRY_MAX" ] 2>/dev/null; then
+        ttl="$ra"
+      fi
+    fi
     # R2566: direct short-window 429. Do not treat `retry_after=30s` as a
     # 6h-exhausted bucket; wait out (a capped part of) the hint and re-probe the
-    # same runner IP once. Only a second failure is blacklisted.
-    if [ "$kind" = "direct" ] && [ "$why" = "quota" ] && [ -n "$ra" ] \
+    # same runner IP once. Only a second failure is blacklisted. R3794: the
+    # classifier now reports this case as rate_limit, so include it here.
+    if [ "$kind" = "direct" ] && { [ "$why" = "quota" ] || [ "$why" = "rate_limit" ]; } && [ -n "$ra" ] \
        && [ "$ra" -gt 0 ] 2>/dev/null && [ "$ra" -le "$EGRESS_SHORT_RETRY_MAX" ] 2>/dev/null \
        && [ "$DIRECT_SHORT_RETRY_DONE" = "0" ]; then
       DIRECT_SHORT_RETRY_DONE=1
       # Keep the whole non-OpenCode phase under the operator's 1-minute target:
       # honor at most 20s of the hint, then re-probe once.
       wait_s="$ra"; [ "$wait_s" -gt 20 ] && wait_s=20
-      log "candidate direct short quota code=$code retry_after=${ra}s (<= ${EGRESS_SHORT_RETRY_MAX}s); retrying once in ${wait_s}s instead of blacklisting for ${ttl}s"
+      log "candidate direct short 429 code=$code retry_after=${ra}s reason=$why (<= ${EGRESS_SHORT_RETRY_MAX}s); retrying once in ${wait_s}s instead of blacklisting for ${ttl}s"
       sleep "$wait_s"
       # Put the retry immediately next in line; the rest of the shuffled list is
       # untouched.

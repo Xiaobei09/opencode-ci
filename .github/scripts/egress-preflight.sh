@@ -8,7 +8,13 @@
 #   http  <host:port> -x http://<host:port> (CONNECT proxy)
 #   direct            no proxy
 #
-# Stdout: "<http-code>\t<reason>" (reason: ok|quota|transport|http_<code>|body_error)
+# Stdout: "<http-code>\t<reason>"
+#   ok | quota | rate_limit | transport | http_<code> | body_error
+#
+# R3794: a 429 is only `quota` when the body itself is the provider's
+# FreeUsageLimitError with a long reset window. A bare 429 (relay/edge throttle)
+# or one carrying a short Retry-After is `rate_limit`; the selector must cool
+# that candidate down briefly, not blacklist it for the daily window.
 set -uo pipefail
 
 KIND="${1:?usage: egress-preflight.sh <direct|relay|http> <target> [timeout]}"
@@ -66,9 +72,18 @@ if [ -n "$META" ]; then
   printf 'retry_after=%s\n' "$ra" > "$META" 2>/dev/null || true
 fi
 
+free_body=0
+grep -qiE 'FreeUsageLimit|free usage limit|provider\.free-limit' "$BODY" 2>/dev/null && free_body=1
+SHORT_RA_MAX="${EGRESS_SHORT_RETRY_MAX:-300}"
+case "$SHORT_RA_MAX" in ''|*[!0-9]*) SHORT_RA_MAX=300 ;; esac
+
 reason="ok"
 if [ "$code" = "429" ]; then
-  reason="quota"
+  if [ "$free_body" = "1" ] && { [ -z "$ra" ] || [ "$ra" -gt "$SHORT_RA_MAX" ] 2>/dev/null; }; then
+    reason="quota"
+  else
+    reason="rate_limit"
+  fi
 elif [ "$code" = "000" ]; then
   reason="transport"
 elif [ "$code" != "200" ]; then

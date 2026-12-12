@@ -219,6 +219,12 @@ jobs:
         # SSE, and fail-closed on a missing upstream. Local TLS origin only.
         run: timeout 900 bash .github/scripts/egress-gateway.test.sh
 
+      - name: Self-test zengate 429 classification
+        # R3794: only a FreeUsageLimitError body with a long reset window is
+        # quota. A bare 429 or a short Retry-After is a transient rate_limit and
+        # must not blacklist a healthy egress for the daily window.
+        run: timeout 300 bash .github/scripts/egress-preflight-zengate.test.sh
+
       - name: Self-test quota fork request
         # R3589: after a keeping 200 probe the watcher hands the owning Bot a
         # JSON fork request. A malformed session id must never become a path

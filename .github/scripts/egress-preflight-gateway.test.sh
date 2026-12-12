@@ -82,6 +82,9 @@ check "bare 200 (captive portal/cache) is not verified" 200 http_200 1
 # --- the only reason that may stop the round --------------------------------
 FAKE_CODE=429 FAKE_BODY='{"error":{"type":"FreeUsageLimitError"}}' run "" 1
 check "429 whose body is FreeUsageLimitError is quota" 429 quota 1
+FAKE_CODE=429 FAKE_BODY='{"error":{"type":"FreeUsageLimitError"}}' \
+  FAKE_HDR=$'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\n' run "" 1
+check "free-limit body + short Retry-After is a transient rate_limit" 429 rate_limit 1
 FAKE_CODE=429 FAKE_BODY='{"error":{"message":"too many requests"}}' run "" 1
 check "bare 429 is a transient rate_limit, never quota" 429 rate_limit 1
 FAKE_CODE=429 FAKE_BODY='provider.free-limit reached' run "" 1
