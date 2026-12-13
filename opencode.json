@@ -5,7 +5,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 1",
       "settings": {
-        "baseURL": "http://127.0.0.1:8101/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8101/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -26,7 +28,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 2",
       "settings": {
-        "baseURL": "http://127.0.0.1:8102/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8102/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -47,7 +51,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 3",
       "settings": {
-        "baseURL": "http://127.0.0.1:8103/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8103/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -68,7 +74,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 4",
       "settings": {
-        "baseURL": "http://127.0.0.1:8104/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8104/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -89,7 +97,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 5",
       "settings": {
-        "baseURL": "http://127.0.0.1:8105/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8105/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -110,7 +120,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 6",
       "settings": {
-        "baseURL": "http://127.0.0.1:8106/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8106/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -131,7 +143,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 7",
       "settings": {
-        "baseURL": "http://127.0.0.1:8107/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8107/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -152,7 +166,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 8",
       "settings": {
-        "baseURL": "http://127.0.0.1:8108/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8108/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -173,7 +189,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 9",
       "settings": {
-        "baseURL": "http://127.0.0.1:8109/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8109/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -194,7 +212,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 10",
       "settings": {
-        "baseURL": "http://127.0.0.1:8110/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8110/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -215,7 +235,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 11",
       "settings": {
-        "baseURL": "http://127.0.0.1:8111/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8111/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -236,7 +258,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 12",
       "settings": {
-        "baseURL": "http://127.0.0.1:8112/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8112/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -257,7 +281,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 13",
       "settings": {
-        "baseURL": "http://127.0.0.1:8113/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8113/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -278,7 +304,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 14",
       "settings": {
-        "baseURL": "http://127.0.0.1:8114/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8114/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -299,7 +327,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 15",
       "settings": {
-        "baseURL": "http://127.0.0.1:8115/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8115/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},
@@ -320,7 +350,9 @@
       "canonical": "opencode",
       "name": "OpenCode Exit 16",
       "settings": {
-        "baseURL": "http://127.0.0.1:8116/inference/openai/v1"
+        "baseURL": "http://127.0.0.1:8116/inference/openai/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
       },
       "models": {
         "big-pickle": {},

@@ -108,6 +108,22 @@ def main():
     if not shutil.which("openssl"):
         print("FAIL  openssl is required to build the local TLS origin")
         return 1
+    # R3796: the repo config is the only source of alias providers. A stalled
+    # upstream must abort in ~2 minutes instead of the 300s defaults (the
+    # 2026-12-13 04:50 silence ran 400s before the host even retried).
+    repo_providers = json.loads(
+        (Path(MERGE).resolve().parents[2] / "opencode.json").read_text(encoding="utf-8")
+    ).get("providers", {})
+    bad_timeouts = {}
+    for name, prov in repo_providers.items():
+        settings = prov.get("settings") or {}
+        if settings.get("headerTimeout") != 120000 or settings.get("chunkTimeout") != 120000:
+            bad_timeouts[name] = settings
+    ck(
+        "every provider alias caps header/chunk wait at 120s",
+        bool(repo_providers) and not bad_timeouts,
+        bad_timeouts,
+    )
     td = Path(tempfile.mkdtemp(prefix="egress-gateway-test."))
     proc = None
     origin = None
@@ -235,7 +251,11 @@ def main():
                     "providers": {
                         "opencode-x1": {
                             "canonical": "opencode",
-                            "settings": {"baseURL": "http://127.0.0.1:1/stale"},
+                            "settings": {
+                                "baseURL": "http://127.0.0.1:1/stale",
+                                "headerTimeout": 120000,
+                                "chunkTimeout": 120000,
+                            },
                             "models": {"m1": {}},
                         }
                     }
@@ -257,6 +277,8 @@ def main():
             and merged["permission"] == {"bash": "allow"}
             and merged["providers"]["opencode-x1"]["settings"]["baseURL"]
             == "http://127.0.0.1:18101/inference/openai/v1"
+            and merged["providers"]["opencode-x1"]["settings"]["headerTimeout"] == 120000
+            and merged["providers"]["opencode-x1"]["settings"]["chunkTimeout"] == 120000
             and merged["providers"]["opencode-x1"]["models"] == {"m1": {}},
             merged,
         )
