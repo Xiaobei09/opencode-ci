@@ -8,7 +8,9 @@
 #   * an already-provisioned lane never spends another ~9s selection;
 #   * a failed selection keeps the request but respects the cooldown, then
 #     retries once the marker expires;
-#   * stale/invalid request files are dropped, not acted on.
+#   * stale/invalid request files are dropped, not acted on;
+#   * R3803: an idle lane published `quota_blocked` is pre-rotated once, while
+#     fresh claims, pending requests and cooldowns suppress the patrol.
 #
 # No network: the selector is a stub that writes the slot files directly.
 set -uo pipefail
@@ -35,6 +37,8 @@ lane="${EGRESS_EXTRA_LANE:?}"
 printf 'call lane=%s port=%s provider=%s rotate=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" "${EGRESS_EXTRA_ROTATE:-0}" \
   >> "$STUB_CALLS"
 if [ "${STUB_SELECT_MODE:-ok}" = "fail" ]; then
+  # Real select-extra removes the slot on failure (no candidate answered).
+  rm -f "$EGRESS_STATE_DIR/slots/$lane/upstream" "$EGRESS_STATE_DIR/slots/$lane/exit-proxy.json"
   echo "stub selection failure" >&2
   exit 2
 fi
@@ -72,6 +76,17 @@ slot() { jq -c --argjson n "$1" '.slots[] | select(.lane==$n)' "$SLOTS" 2>/dev/n
 slotready() { slot "$1" | jq -r '.available' 2>/dev/null; }
 slotreason() { slot "$1" | jq -r '.reason // ""' 2>/dev/null; }
 mkreq() { printf '%s\n' '{"v":1}' > "$REQ/lane-$1.json"; }
+seed_lane() { # <lane> <upstream> <egress>
+  mkdir -p "$EGRESS_STATE_DIR/slots/$1"
+  printf '%s\n' "$2" > "$EGRESS_STATE_DIR/slots/$1/upstream"
+  printf '{"kind":"relay","upstream":"%s","egress_ip":"%s","direct_ip":"5.6.7.8"}\n' \
+    "$2" "$3" > "$EGRESS_STATE_DIR/slots/$1/exit-proxy.json"
+}
+claim_lane() { # <lane>
+  mkdir -p "$RUNNER_TEMP/exit-lanes"
+  printf '{"v":1,"lane":%s,"bot":"bot1","sid":"ses_claim000001","at":%s,"token":"t"}\n' \
+    "$1" "$(date +%s000)" > "$RUNNER_TEMP/exit-lanes/lane-$1.json"
+}
 
 # ── publisher ────────────────────────────────────────────────────────────
 fresh
@@ -225,6 +240,92 @@ EGRESS_STATE_DIR="$SELSTATE" EGRESS_STATE_FILE="$SELSTATE/canon.json" EGRESS_LOC
   STUB_CAPTURE="$CAP" bash "$EX/select-extra-egress.sh" >/dev/null 2>&1
 ck "R3789: non-rotate selection keeps the old own-upstream behavior" \
   "$(grep -qF 'relay	10.0.2.1:443' "$CAP" && echo 0 || echo 1)"
+
+# ── R3803: idle quota-blocked lanes are pre-rotated ──────────────────────
+fresh
+seed_lane 2 relay:10.0.2.1:443 10.0.2.1
+printf 'relay:10.0.2.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+bash "$WRITER" >/dev/null 2>&1
+ck "R3803: blocked idle lane starts unavailable" \
+  "$([ "$(slotreason 2)" = quota_blocked ] && echo 0 || echo 1)"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: patrol pre-rotates an idle quota-blocked lane" \
+  "$([ "$(calls)" = 1 ] && grep -qF 'rotate=1' "$STUB_CALLS" \
+     && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.2:443' ] && echo 0 || echo 1)"
+ck "R3803: pre-rotated lane is available again" \
+  "$([ "$(slotready 2)" = true ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 2 relay:10.0.2.1:443 10.0.2.1
+seed_lane 3 relay:10.0.3.1:443 10.0.3.1
+printf 'relay:10.0.2.1:443\nrelay:10.0.3.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: one lane per patrol pass, lowest lane first" \
+  "$([ "$(calls)" = 1 ] && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.2:443' ] \
+     && [ "$(slot 3 | jq -r '.upstream')" = 'relay:10.0.3.1:443' ] && echo 0 || echo 1)"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: next pass rotates the next blocked lane" \
+  "$([ "$(calls)" = 2 ] && [ "$(slot 3 | jq -r '.upstream')" = 'relay:10.0.3.2:443' ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 4 relay:10.0.4.1:443 10.0.4.1
+printf 'relay:10.0.4.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+claim_lane 4
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: a fresh claim suppresses patrol" \
+  "$([ "$(calls)" = 0 ] && [ "$(slot 4 | jq -r '.upstream')" = 'relay:10.0.4.1:443' ] && echo 0 || echo 1)"
+touch -d '20 minutes ago' "$RUNNER_TEMP/exit-lanes/lane-4.json"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: a stale claim counts as idle" \
+  "$([ "$(calls)" = 1 ] && [ "$(slot 4 | jq -r '.upstream')" = 'relay:10.0.4.2:443' ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 5 relay:10.0.5.1:443 10.0.5.1
+printf 'relay:10.0.5.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+printf 'relay:10.0.5.2:443\n' >> "$EGRESS_STATE_DIR/quota-blocked.txt"
+bash "$WRITER" >/dev/null 2>&1
+ck "R3803: replacement exit can still publish as blocked" \
+  "$([ "$(slotreason 5)" = quota_blocked ] && echo 0 || echo 1)"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: per-lane cooldown stops an immediate second rotation" \
+  "$([ "$(calls)" = 1 ] && echo 0 || echo 1)"
+rm -f "$EGRESS_STATE_DIR/slots/5/last-rotate"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: patrol rotates again after the cooldown expires" \
+  "$([ "$(calls)" = 2 ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 6 relay:10.0.6.1:443 10.0.6.1
+printf 'relay:10.0.6.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+STUB_SELECT_MODE=fail bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: failed pre-rotation keeps the blocked lane visible" \
+  "$([ "$(calls)" = 1 ] && [ "$(slot 6 | jq -r '.upstream')" = 'relay:10.0.6.1:443' ] \
+     && [ "$(slotreason 6)" = quota_blocked ] && [ "$(slotready 6)" = false ] && echo 0 || echo 1)"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: failure cooldown suppresses an immediate patrol retry" \
+  "$([ "$(calls)" = 1 ] && echo 0 || echo 1)"
+rm -f "$EGRESS_STATE_DIR/slots/6/select-failed"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: patrol retries after the failure cooldown" \
+  "$([ "$(calls)" = 2 ] && [ "$(slot 6 | jq -r '.upstream')" = 'relay:10.0.6.2:443' ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 7 relay:10.0.7.1:443 10.0.7.1
+printf 'relay:10.0.7.1:443\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+printf '{"v":1,"mode":"rotate","lane":7,"provider":"opencode-x7","from":"relay:10.0.7.1:443","sid":"ses_rotate000007"}\n' \
+  > "$REQ/lane-7.json"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: an explicit request wins over patrol (single selection)" \
+  "$([ "$(calls)" = 1 ] && [ ! -e "$REQ/lane-7.json" ] \
+     && [ "$(slot 7 | jq -r '.upstream')" = 'relay:10.0.7.2:443' ] && echo 0 || echo 1)"
+
+fresh
+seed_lane 8 relay:10.0.8.1:443 2602:fa00::1
+printf '2602:fa00::/24\n' > "$EGRESS_STATE_DIR/quota-blocked.txt"
+STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
+ck "R3803: idle lane under a blocked IPv6 prefix is pre-rotated" \
+  "$([ "$(calls)" = 1 ] && [ "$(slot 8 | jq -r '.upstream')" = 'relay:10.0.8.2:443' ] && echo 0 || echo 1)"
 
 if [ "$fail" -ne 0 ]; then
   echo "exit-pool: FAIL"

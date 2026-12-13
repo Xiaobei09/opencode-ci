@@ -403,7 +403,8 @@ jobs:
 
       - name: Self-test egress pool
         # R3780: 16-lane pool publisher + demand-driven manager. Fake selector
-        # and temp HOME; proves reasons, cooldown, dedupe and hygiene offline.
+        # and temp HOME; proves reasons, cooldown, dedupe, hygiene and R3803
+        # idle quota-blocked lane patrol offline.
         run: timeout 900 bash .github/scripts/exit-pool.test.sh
 
       - name: Self-test rollover/stop gate

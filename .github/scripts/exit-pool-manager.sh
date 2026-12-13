@@ -16,20 +16,37 @@
 # actors cannot rotate the same lane twice. Provisioning requests keep the old
 # "already has an upstream => satisfied" behavior.
 #
+# R3803: an idle lane can be published `quota_blocked` because the run
+# blacklisted its exit on the *canonical* path; no session is assigned, so the
+# demand-driven request path never fires. Patrol pre-rotates one such lane per
+# pass. `exit-lane-claim` files are the cross-process occupancy truth: a fresh
+# claim means busy, a stale claim (TTL) means idle. A pending bridge request
+# always wins (process_requests owns it). After a rotation the lane may still
+# land on a blocked exit, so a per-lane `last-rotate` marker keeps the selector
+# from spinning through the whole pool.
+#
 # Lifecycle:
 #   * started by run-opencode.sh with a pidfile containing "<pid> <supervisor>";
 #   * hot reload keeps the same bash pid, so the new instance adopts it;
 #   * when the round's supervisor pid dies, the manager exits on its next tick
 #     (a new round must not inherit an old manager pointing at old scripts).
 #
-# `--once` processes the current requests and exits: used by the offline test.
+# `--once` processes the current requests and exits: used by the offline test
+# and by an operator who wants one immediate provisioning/patrol pass.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
-STATE_DIR="${HOME}/.config/opencode"
 EGRESS_STATE_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
+# R3803: IPv6 exit keys must use the same normalization as write-exit-slots.sh
+# (egress_bl_egress_key). Sourcing the shared library also keeps the manager's
+# HOME/state paths identical to the selector's.
+# shellcheck source=egress-lib.sh
+. "$SCRIPT_DIR/egress-lib.sh"
+STATE_DIR="${HOME}/.config/opencode"
 REQUEST_DIR="$STATE_DIR/exit-lane-requests"
+QUOTA_BLOCKED_FILE="$EGRESS_STATE_DIR/quota-blocked.txt"
+CLAIM_DIR="$RUNNER_TEMP/exit-lanes"
 PIDFILE="$EGRESS_STATE_DIR/exit-pool-manager.pid"
 LOG_PREFIX="exit-pool"
 
@@ -44,6 +61,17 @@ MODE="${MODE#--}"
 [ "$MODE" = "once" ] || MODE="loop"
 FAIL_COOLDOWN="${EGRESS_EXTRA_FAIL_COOLDOWN:-300}"
 REQUEST_MAX_AGE="${EGRESS_EXTRA_REQUEST_MAX_AGE:-1800}"
+# R3803: idle quota-blocked lane patrol. One lane per pass; `PATROL_EVERY`
+# counts 5s loop ticks (12 = 60s). A fresh claim is busy; after the claim TTL
+# the lane is idle again. The cooldown only gates *patrol*, never a bridge
+# rotate request.
+PATROL="${EGRESS_POOL_PATROL:-1}"
+PATROL_EVERY="${EGRESS_POOL_PATROL_EVERY:-12}"
+PATROL_COOLDOWN="${EGRESS_POOL_PATROL_COOLDOWN:-300}"
+CLAIM_TTL="${EGRESS_POOL_CLAIM_TTL:-600}"
+case "$PATROL_EVERY" in ''|*[!0-9]*) PATROL_EVERY=12 ;; esac
+case "$PATROL_COOLDOWN" in ''|*[!0-9]*) PATROL_COOLDOWN=300 ;; esac
+case "$CLAIM_TTL" in ''|*[!0-9]*) CLAIM_TTL=600 ;; esac
 # Test seam: the offline regression points this at a stub selector.
 SELECT_EXTRA="${EGRESS_EXTRA_SELECT_SCRIPT:-$SCRIPT_DIR/select-extra-egress.sh}"
 
@@ -68,6 +96,22 @@ fresh_marker() { # <path> <max-age-seconds>
   mt=$(stat -c %Y "$f" 2>/dev/null) || return 1
   now=$(date +%s)
   [ $((now - mt)) -lt "$max" ]
+}
+
+# R3803: the run-scoped quota list can name the relay entry, the observed exit
+# IP, or an IPv6 prefix. Mirror write-exit-slots.sh's matcher exactly so patrol
+# and the published `quota_blocked` reason never disagree.
+quota_blocked_slot() { # <upstream> <egress>
+  local up="${1:-}" eg="${2:-}" key
+  [ -n "$up" ] && grep -Fxq "$up" "$QUOTA_BLOCKED_FILE" 2>/dev/null && return 0
+  [ -n "$eg" ] || return 1
+  grep -Fxq "$eg" "$QUOTA_BLOCKED_FILE" 2>/dev/null && return 0
+  key=$(egress_bl_egress_key "$eg" 2>/dev/null || true)
+  [ -n "$key" ] && grep -Fxq "$key" "$QUOTA_BLOCKED_FILE" 2>/dev/null
+}
+
+lane_claimed() { # <lane>; a fresh claim means a session still owns the lane
+  fresh_marker "$CLAIM_DIR/lane-$1.json" "$CLAIM_TTL"
 }
 
 lane_has_upstream() { [ -s "$EGRESS_STATE_DIR/slots/$1/upstream" ]; }
@@ -106,6 +150,9 @@ select_lane() { # <lane> [rotate]
   local rc=$?
   rm -f "$slot_dir/provisioning"
   if [ "$rc" -eq 0 ] && lane_has_upstream "$lane"; then
+    # R3803: remember a successful rotation so patrol does not immediately
+    # churn another candidate if the replacement exit is blocked as well.
+    [ "$rotate" = "1" ] && : > "$slot_dir/last-rotate"
     rm -f "$slot_dir/select-failed" "$REQUEST_DIR/lane-${lane}.json"
     log "lane=$lane ready upstream=$(head -n 1 "$slot_dir/upstream" 2>/dev/null) egress=$(jq -r '.egress_ip // "unknown"' "$slot_dir/exit-proxy.json" 2>/dev/null || echo unknown)"
     return 0
@@ -164,6 +211,52 @@ process_requests() {
   return 0
 }
 
+# R3803: pre-rotate at most one idle lane whose published state is
+# `quota_blocked`. Explicit bridge requests run first and always win; a lane
+# with a pending request is left to process_requests. The patrol is
+# deliberately passive-safe: anything uncertain (fresh claim, provisioning,
+# recent failure, recent rotation) means "leave it alone".
+patrol_idle_quota_lanes() {
+  [ "$PATROL" = "1" ] || return 0
+  [ -s "$QUOTA_BLOCKED_FILE" ] || return 0
+  local lane slot_dir up eg state_backup
+  lane=1
+  while [ "$lane" -le "$EXTRA_LANES" ]; do
+    slot_dir="$EGRESS_STATE_DIR/slots/$lane"
+    lane_has_upstream "$lane" || { lane=$((lane + 1)); continue; }
+    [ -e "$REQUEST_DIR/lane-${lane}.json" ] && { lane=$((lane + 1)); continue; }
+    fresh_marker "$slot_dir/provisioning" 300 && { lane=$((lane + 1)); continue; }
+    fresh_marker "$slot_dir/select-failed" "$FAIL_COOLDOWN" && { lane=$((lane + 1)); continue; }
+    fresh_marker "$slot_dir/last-rotate" "$PATROL_COOLDOWN" && { lane=$((lane + 1)); continue; }
+    lane_claimed "$lane" && { lane=$((lane + 1)); continue; }
+    up=$(head -n 1 "$slot_dir/upstream" 2>/dev/null || true)
+    eg=$(jq -r '.egress_ip // ""' "$slot_dir/exit-proxy.json" 2>/dev/null || true)
+    if quota_blocked_slot "$up" "$eg"; then
+      state_backup=""
+      if [ -s "$slot_dir/exit-proxy.json" ]; then
+        state_backup="$slot_dir/.patrol-exit-proxy.$$"
+        cp "$slot_dir/exit-proxy.json" "$state_backup" 2>/dev/null || state_backup=""
+      fi
+      log "patrol: idle quota-blocked lane=$lane old=$up; pre-rotating"
+      select_lane "$lane" 1 || true
+      if ! lane_has_upstream "$lane"; then
+        # The real selector deletes the slot when no candidate answers. Restore
+        # the last known (still blocked) state so the lane stays visible as
+        # `quota_blocked` and a later patrol pass can retry it.
+        printf '%s\n' "$up" > "$slot_dir/upstream"
+        [ -n "$state_backup" ] && mv -f "$state_backup" "$slot_dir/exit-proxy.json"
+      fi
+      rm -f "$state_backup"
+      write_slots
+      # One selection per pass: a full pool of blocked lanes must not stall
+      # demand-driven provisioning behind minutes of ~9s probes.
+      return 0
+    fi
+    lane=$((lane + 1))
+  done
+  return 0
+}
+
 cleanup() {
   if [ "$MODE" != "once" ] && [ -s "$PIDFILE" ]; then
     read -r pid _ < "$PIDFILE" 2>/dev/null || true
@@ -174,6 +267,7 @@ trap cleanup EXIT
 
 if [ "$MODE" = "once" ]; then
   process_requests
+  patrol_idle_quota_lanes
   write_slots
   exit 0
 fi
@@ -196,6 +290,9 @@ while :; do
   # Refresh the published table periodically so gateway health / marker
   # changes reach the bridge even when no request is pending.
   ticks=$((ticks + 1))
+  if [ "$PATROL" = "1" ] && [ "$PATROL_EVERY" -gt 0 ] && [ $((ticks % PATROL_EVERY)) -eq 0 ]; then
+    patrol_idle_quota_lanes
+  fi
   [ $((ticks % 6)) -eq 0 ] && write_slots
   sleep 5
 done
