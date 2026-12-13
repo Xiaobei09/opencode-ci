@@ -212,7 +212,7 @@ if [ "$CUR_UP" = "?" ] && [ -n "$selected_kind" ]; then
       ;;
   esac
 fi
-log "watch start run_log=$LOG proxy_log=$PROXY_LOG plugin_log=$PLUGIN_LOG upstream=$CUR_UP selected_at=$selected_at preflight=$selected_preflight mode=select-once hot=${EGRESS_HOT_SWITCH:-0} tail_from_end=${EGRESS_WATCH_TAIL_FROM_END:-0}"
+log "watch start run_log=$LOG proxy_log=$PROXY_LOG plugin_log=$PLUGIN_LOG upstream=$CUR_UP selected_at=$selected_at preflight=$selected_preflight mode=select-once hot=${EGRESS_HOT_SWITCH:-0} wall_switch=$WALL_SWITCH wall_window=${WALL_WINDOW_SECONDS}s tail_from_end=${EGRESS_WATCH_TAIL_FROM_END:-0}"
 
 while [ ! -f "$LOG" ]; do sleep 1; done
 # The proxy is started immediately before this watcher, but make tail tolerant
