@@ -140,6 +140,38 @@ cleanup_egress() {
 }
 trap cleanup_egress EXIT
 
+# R3830（运营者：「ci不能正常取消」）：runner 取消时只把 SIGINT 发给**步骤入口
+# 进程**。步骤原来是 `bash -e run-opencode.sh`，入口 bash 在前台等本脚本；本
+# 脚本又在前台等后台 `timeout`/OpenCode。入口 bash 死了，host 进程树却还活着，
+# 步骤的 stdout 管道不关闭，runner 只能等服务器 5 分钟强杀（2026-12-13 两次
+# 菜单重启实测：新 run 创建后 4 分 55 秒旧 run 才结束）。步骤侧用 `exec` 让本
+# 脚本成为入口进程（见 iterate.yml），这里收到 INT/TERM 就主动杀 host/egress
+# 进程树并立即退出，不再把取消拖到 5 分钟后。
+cancel_round() { # <sig>
+  local sig="${1:-TERM}" p
+  say "cancellation requested (${sig}); stopping OpenCode and egress helpers"
+  # 取消路径不再等 cleanup_egress 的 wait：任何一环卡住都会把步骤重新拖回
+  # 5 分钟强杀窗。已知 pid 全部先 TERM 再 KILL，其余交给 runner 清理。
+  trap - INT TERM EXIT
+  for p in "${HOST_PID:-}" "${HOST_WRAPPER_PID:-}" "${WATCH_PID:-}" \
+           "${GATEWAY_PID:-}" "${PROXY_PID:-}" "${HOT_RELOAD_PID:-}" \
+           "${STEP_GAP_PID:-}" "${POOL_PID:-}"; do
+    [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+  done
+  [ -n "${WATCH_PID:-}" ] && pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
+  # host 是 `&` 起的后台作业（SIGINT 被忽略）且在 `timeout` 后面；给 1 秒
+  # 收尾，然后 SIGKILL，确保步骤不会因为 host 未退而挂住。
+  sleep 1
+  for p in "${HOST_PID:-}" "${HOST_WRAPPER_PID:-}" "${WATCH_PID:-}" \
+           "${GATEWAY_PID:-}" "${PROXY_PID:-}" "${HOT_RELOAD_PID:-}" \
+           "${STEP_GAP_PID:-}" "${POOL_PID:-}"; do
+    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+  done
+  exit 130
+}
+trap 'cancel_round INT' INT
+trap 'cancel_round TERM' TERM
+
 # R3572: a lost watcher ends the round in the failure class, and a failure does
 # not relay -- so the loop stops until a human acts. Say it out loud on Telegram
 # instead of leaving the only trace in the Actions log. tg-notify.sh owns the
