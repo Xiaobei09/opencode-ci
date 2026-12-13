@@ -21,9 +21,11 @@
 # demand-driven request path never fires. Patrol pre-rotates one such lane per
 # pass. `exit-lane-claim` files are the cross-process occupancy truth: a fresh
 # claim means busy, a stale claim (TTL) means idle. A pending bridge request
-# always wins (process_requests owns it). After a rotation the lane may still
-# land on a blocked exit, so a per-lane `last-rotate` marker keeps the selector
-# from spinning through the whole pool.
+# always wins (process_requests owns it). Rotations use the real zengate probe
+# (a nonce-verified 200) with a bounded candidate budget: the cheap path probe
+# cannot see the provider's free-tier bucket and would advertise another
+# quota-dead exit. A per-lane `last-rotate` marker keeps a successful rotation
+# from being repeated immediately.
 #
 # Lifecycle:
 #   * started by run-opencode.sh with a pidfile containing "<pid> <supervisor>";
@@ -127,16 +129,32 @@ request_lane() { # <request-path> -> prints lane or nothing
 }
 
 select_lane() { # <lane> [rotate]
-  local lane="$1" port provider slot_dir rotate="${2:-0}"
+  local lane="$1" port provider slot_dir rotate="${2:-0}" preflight max_tries
   port=$((BASE_PORT + lane - 1))
   provider="opencode-x${lane}"
   slot_dir="$EGRESS_STATE_DIR/slots/$lane"
   mkdir -p "$slot_dir" 2>/dev/null || return 1
+  if [ "$rotate" = "1" ]; then
+    # R3803: a rotation is driven by a real 429. The zero-message path probe
+    # cannot see the provider's free-tier bucket, so it happily "wins" another
+    # quota-dead relay and the lane is published available again. Require one
+    # real nonce-verified 200 (zengate) before advertising the replacement.
+    # The budget bounds an unattended patrol: 9 candidates = 3 batches, so a
+    # pool full of blocked exits cannot stall demand-driven provisioning for
+    # minutes. Quota failures are recorded, so the next pass skips them.
+    preflight="${EGRESS_EXTRA_PREFLIGHT_MODE:-zengate}"
+    max_tries="${EGRESS_EXTRA_ROTATE_MAX_TRIES:-9}"
+  else
+    # Initial provisioning stays zero-message: the operator has not opted in
+    # to a real turn yet (R3789 contract).
+    preflight="${EGRESS_EXTRA_PREFLIGHT_MODE:-path}"
+    max_tries="${EGRESS_SELECT_MAX:-0}"
+  fi
   rm -f "$slot_dir/select-failed"
   : > "$slot_dir/provisioning"
   write_slots
   if [ "$rotate" = "1" ]; then
-    log "rotating lane=$lane port=$port provider=$provider old=$(head -n 1 "$slot_dir/upstream" 2>/dev/null)"
+    log "rotating lane=$lane port=$port provider=$provider old=$(head -n 1 "$slot_dir/upstream" 2>/dev/null) probe=$preflight max=$max_tries"
   else
     log "provisioning lane=$lane port=$port provider=$provider"
   fi
@@ -144,7 +162,9 @@ select_lane() { # <lane> [rotate]
   EGRESS_EXTRA_LANE="$lane" \
   EGRESS_EXTRA_PORT="$port" \
   EGRESS_EXTRA_PROVIDER="$provider" \
+  EGRESS_EXTRA_PREFLIGHT_MODE="$preflight" \
   EGRESS_EXTRA_WRITE_SLOTS=0 \
+  EGRESS_SELECT_MAX="$max_tries" \
   EGRESS_STATE_DIR="$EGRESS_STATE_DIR" \
     bash "$SELECT_EXTRA" >> "$slot_dir/select.log" 2>&1
   local rc=$?

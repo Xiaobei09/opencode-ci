@@ -34,7 +34,7 @@ cat > "$STUB" <<'STUB'
 #!/usr/bin/env bash
 set -uo pipefail
 lane="${EGRESS_EXTRA_LANE:?}"
-printf 'call lane=%s port=%s provider=%s rotate=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" "${EGRESS_EXTRA_ROTATE:-0}" \
+printf 'call lane=%s port=%s provider=%s rotate=%s mode=%s max=%s\n' "$lane" "${EGRESS_EXTRA_PORT:-}" "${EGRESS_EXTRA_PROVIDER:-}" "${EGRESS_EXTRA_ROTATE:-0}" "${EGRESS_EXTRA_PREFLIGHT_MODE:-}" "${EGRESS_SELECT_MAX:-}" \
   >> "$STUB_CALLS"
 if [ "${STUB_SELECT_MODE:-ok}" = "fail" ]; then
   # Real select-extra removes the slot on failure (no candidate answered).
@@ -113,6 +113,8 @@ ck "R3780: ready lane records provider/port/upstream" \
   "$([ "$(slot 2 | jq -r '.provider')" = opencode-x2 ] \
      && [ "$(slot 2 | jq -r '.port')" = 8102 ] \
      && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.1:443' ] && echo 0 || echo 1)"
+ck "R3789: initial provisioning keeps the zero-message path probe" \
+  "$(grep -qF 'rotate=0 mode=path max=0' "$STUB_CALLS" && echo 0 || echo 1)"
 ck "R3780: satisfied request is removed" \
   "$([ ! -e "$REQ/lane-2.json" ] && echo 0 || echo 1)"
 mkreq 2
@@ -254,6 +256,8 @@ ck "R3803: patrol pre-rotates an idle quota-blocked lane" \
      && [ "$(slot 2 | jq -r '.upstream')" = 'relay:10.0.2.2:443' ] && echo 0 || echo 1)"
 ck "R3803: pre-rotated lane is available again" \
   "$([ "$(slotready 2)" = true ] && echo 0 || echo 1)"
+ck "R3803: patrol verifies the replacement with a real zengate 200" \
+  "$(grep -qF 'rotate=1 mode=zengate max=9' "$STUB_CALLS" && echo 0 || echo 1)"
 
 fresh
 seed_lane 2 relay:10.0.2.1:443 10.0.2.1
@@ -319,6 +323,8 @@ STUB_SELECT_MODE=rotate bash "$MANAGER" --once >/dev/null 2>&1
 ck "R3803: an explicit request wins over patrol (single selection)" \
   "$([ "$(calls)" = 1 ] && [ ! -e "$REQ/lane-7.json" ] \
      && [ "$(slot 7 | jq -r '.upstream')" = 'relay:10.0.7.2:443' ] && echo 0 || echo 1)"
+ck "R3803: an explicit rotation also requires a real zengate 200" \
+  "$(grep -qF 'rotate=1 mode=zengate max=9' "$STUB_CALLS" && echo 0 || echo 1)"
 
 fresh
 seed_lane 8 relay:10.0.8.1:443 2602:fa00::1
