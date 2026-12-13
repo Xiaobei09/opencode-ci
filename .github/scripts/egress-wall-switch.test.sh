@@ -140,13 +140,21 @@ ck "two walls on the new egress stop the round" "$([ -n "$STOPPED" ] && echo 0 |
 # --------------------------------------------------------- signal selectivity
 reset_case
 wall 2026-12-13T09:00:00Z provider.free-limit opencode ses_dfree00000000000000000001 2
+free_rc=$?
 wall 2026-12-13T09:01:00Z provider.free-limit opencode ses_dfree00000000000000000001 3
 ck "quota retries never arm the wall window" \
   "$([ "$wall_last_at" -eq 0 ] && [ -z "$STOPPED" ] && echo 0 || echo 1)"
+ck "quota retry hook is not consumed (still reaches handle_quota)" \
+  "$([ "$free_rc" -eq 1 ] && echo 0 || echo 1)"
 wall 2026-12-13T09:02:00Z aborted opencode ses_dabort0000000000000000001 2
+aborted_rc=$?
 ck "aborted retries never arm the wall window" \
   "$([ "$wall_last_at" -eq 0 ] && [ -z "$STOPPED" ] && echo 0 || echo 1)"
+ck "aborted retry hook is not consumed" \
+  "$([ "$aborted_rc" -eq 1 ] && echo 0 || echo 1)"
 wall 2026-12-13T09:03:00Z Provider-Transport opencode ses_dnorm00000000000000000001 2
+wall_rc=$?
+ck "a wall hook is consumed by the wall handler" "$([ "$wall_rc" -eq 0 ] && echo 0 || echo 1)"
 wall 2026-12-13T09:04:00Z provider_transport opencode ses_dnorm00000000000000000001 3
 ck "type spelling variants still count (same normalization as the bridge)" \
   "$([ -n "$STOPPED" ] && echo 0 || echo 1)"
@@ -196,9 +204,12 @@ ck "the stale wall is explained in the log" \
 reset_case
 WALL_SWITCH=0
 wall 2026-12-13T09:00:00Z
+disabled_rc=$?
 wall 2026-12-13T09:01:00Z
 ck "EGRESS_WALL_SWITCH=0 disables the trigger" \
   "$([ -z "$STOPPED" ] && [ ! -e "$EGRESS_STATE_DIR/hot-switch.request" ] && echo 0 || echo 1)"
+ck "EGRESS_WALL_SWITCH=0 leaves the line to the legacy matchers" \
+  "$([ "$disabled_rc" -eq 1 ] && echo 0 || echo 1)"
 
 # ------------------------------------------------------- alias lane gateway
 reset_case

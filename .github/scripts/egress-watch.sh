@@ -435,16 +435,21 @@ record_failure() {
 # Count only hook records: `session.retry.scheduled` has no model/provider and
 # would misattribute a lane wall to lane 0. The hook is registered by the v2
 # compat entry and is the same signal R3794 keeps for postmortems.
+#
+# Returns 0 once the line is confirmed as a provider.transport wall (handled or
+# deliberately ignored), 1 for every other line. The caller uses that status to
+# let non-wall retry-probe lines (free-limit, aborted, the hook banner) fall
+# through to the existing quota/auth matchers instead of swallowing them.
 # handle_provider_wall <plugin-log-line>
 handle_provider_wall() {
   local line="$1" json event etype provider sid attempt at key lane up dir req tmp mode from now_ms delta
-  [ "$WALL_SWITCH" = "1" ] || return 0
+  [ "$WALL_SWITCH" = "1" ] || return 1
   case "$line" in
     *'[retry-probe]'*) : ;;
-    *) return 0 ;;
+    *) return 1 ;;
   esac
   json="${line#*\[retry-probe\] info: }"
-  [ "$json" != "$line" ] || return 0
+  [ "$json" != "$line" ] || return 1
   # One jq call per candidate line; the log mixes three files, so keep the
   # unparseable/banner lines cheap. The event name is parsed too: the raw line
   # spacing is not stable, and `session.retry.scheduled` carries no provider.
@@ -452,13 +457,13 @@ handle_provider_wall() {
     printf '%s' "$json" | jq -r '
       [ .event // "", ."error.type" // "", ."model.providerID" // "",
         .sid // "", (.attempt // "" | tostring), .ts // "" ] | @tsv' 2>/dev/null
-  ) || return 0
-  [ "$event" = "session.retry.hook" ] || return 0
+  ) || return 1
+  [ "$event" = "session.retry.hook" ] || return 1
   # Same normalization as the bridge: case, space, hyphen and underscore all
   # spell provider.transport; provider.free-limit / aborted never match.
-  etype=$(printf '%s' "$etype" | tr '[:upper:]' '[:lower:]' | tr ' -_' '...')
-  [ "$etype" = "provider.transport" ] || return 0
-  [ -n "$sid" ] || return 0
+  etype=$(printf '%s' "$etype" | tr '[:upper:]' '[:lower:]' | sed 's/[[:space:]_-]/./g')
+  [ "$etype" = "provider.transport" ] || return 1
+  [ -n "$sid" ] || return 1
   at=$(date -u -d "$at" +%s 2>/dev/null || true)
   [ -n "$at" ] || at=$(egress_now)
   # `tail -F` starts at line 1 on a fresh run; retries from before this egress
@@ -496,7 +501,7 @@ handle_provider_wall() {
           rm -f "$tmp" 2>/dev/null || true
           log "provider wall switch: failed to write $req"
         fi
-        log "provider wall twice within ${WALL_WINDOW_SECONDS}s on the selected egress (upstream=$CUR_UP, sid=$sid, attempt=${attempt:-?}, delta=${delta}s); requesting an in-run egress switch (egress-rotate bumps the gateway epoch, closing live tunnels)"
+        log "provider wall twice within ${WALL_WINDOW_SECONDS}s on the selected egress (upstream=$CUR_UP, sid=$sid, attempt=${attempt:-?}, delta=${delta}s); requesting an in-run egress switch (the supervisor's rotation bumps the gateway epoch, closing live tunnels)"
         stop_run "provider.transport wall twice within ${WALL_WINDOW_SECONDS}s on the selected egress (upstream=$CUR_UP); stopping OpenCode so the supervisor can hot-switch the egress"
         return 0
       fi
@@ -554,7 +559,11 @@ handle_provider_wall() {
       wall_lane_last_up[$lane]=$up
       log "provider wall #1 on lane=$lane within the switch window (upstream=$up, sid=$sid, attempt=${attempt:-?}); waiting for a second within ${WALL_WINDOW_SECONDS}s"
       ;;
+    *)
+      log "provider wall on unattributed provider='${provider:-?}' (sid=$sid); no gateway to rotate"
+      ;;
   esac
+  return 0
 }
 
 # R2634 (operator: "在429后重新检测为200后使用fork修改当前机器人会话ID"):
@@ -1120,14 +1129,15 @@ else
 fi
 
 while IFS= read -r line; do
+  # R3801: wall evidence before the generic quota/auth matchers, so an upstream
+  # body that happens to contain "free usage limit" cannot turn a transport wall
+  # into a quota stop. The check is a normal `if`, not a `case` arm: every
+  # non-wall retry-probe line (free-limit, aborted, the hook banner) must still
+  # reach the existing matchers below.
+  if [ "${line#*\[retry-probe\]}" != "$line" ] && handle_provider_wall "$line"; then
+    continue
+  fi
   case "$line" in
-    *"[retry-probe]"*)
-      # R3801: wall evidence before the generic quota/auth matchers, so an
-      # upstream body that happens to contain "free usage limit" cannot turn a
-      # transport wall into a quota stop. The handler parses and normalizes the
-      # event/type; non-wall probe lines fall through untouched.
-      handle_provider_wall "$line"
-      ;;
     *"Provider request failed with HTTP 401"*|*"provider.auth"*'"status":401'*|*"provider.auth"*'"status": 401'*)
       handle_provider_auth_credential "$line"
       ;;
