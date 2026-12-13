@@ -591,8 +591,9 @@ remaining_seconds() {
 # the preference at every decision, so a toggle applies to the next 429 or
 # manual /proxy next in the same run. EGRESS_HOT_SWITCH_RAW preserves the repo
 # variable across `exec` restarts so a menu "off" is not undone by re-exec.
-# Ownership: only this supervisor rotates. egress-watch.sh still only writes
-# the stop marker; the bridge only writes a manual request file.
+# Ownership: only this supervisor rotates. egress-watch.sh writes the stop
+# marker (and, R3801, the provider-transport hot-switch.request after a doubled
+# wall); the bridge writes the manual request.
 HOT_SWITCH_ENV_RAW="${EGRESS_HOT_SWITCH_RAW:-${EGRESS_HOT_SWITCH:-}}"
 export EGRESS_HOT_SWITCH_RAW="$HOT_SWITCH_ENV_RAW"
 HOT_SWITCH_ENV_ON=0
