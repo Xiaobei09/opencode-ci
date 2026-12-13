@@ -14,12 +14,14 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 P="$HERE/prepare-recovery.sh"
 YML="$HERE/../workflows/iterate.yml"
+. "$HERE/fixtures/tg.sh"
+. "$HERE/fixtures/session.sh"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
 [ -f "$P" ] || { echo "FAIL  prepare-recovery.sh exists"; echo "prepare-recovery: FAIL"; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "SKIP  jq is required"; echo "prepare-recovery: SKIP"; exit 0; }
-command -v python3 >/dev/null 2>&1 || { echo "SKIP  python3 is required"; echo "prepare-recovery: SKIP"; exit 0; }
+command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP  sqlite3 is required"; echo "prepare-recovery: SKIP"; exit 0; }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/prepare-recovery.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -33,13 +35,13 @@ setup() {
   mkdir -p "$CFG/rollover-requests" "$STATE/snapshot/p/w" "$STATE/shell/x" \
            "$STATE/tool-output" "$TGT/sub" "$WK"
   echo work > "$TGT/file.txt"; echo deep > "$TGT/sub/deep.txt"
-  jq -n '{bots:[{id:"primary"},{id:"bot6"}]}' > "$CFG/tg-bots.json"
+  jq -n '{bots:[{id:"primary"},{id:"bot6"}]}' | fx_tg_bots "$CFG" -
   jq -n '{front:"ses_A",pinned:"ses_B",halted:["ses_C"],watch:["ses_D"],
           queue:[{q:1}],pinqueue:[{p:1}],qmap:[{m:1}],qpin:{a:1},qpinon:{b:2},
           bar:{c:3},lastmsgs:[{l:1}],pushask:[{k:1}],qpinhist:[{h:1}],
-          chats:{"123":{"title":"keep"}},token:"SECRET"}' > "$CFG/tg-chats.json"
+          chats:{"123":{"title":"keep"}},token:"SECRET"}' | fx_tg_chat "$CFG" -
   jq -n '{front:"ses_E",pinned:"",halted:[],watch:[],queue:[],qmap:[],qpin:{},bar:{}}' \
-    > "$CFG/tg-chats-bot6.json"
+    | fx_tg_chat "$CFG" bot6 -
   jq -n '["ses_F"]' > "$CFG/loop-sessions.json"
   for f in loop-ctl loop-marker loop-guard halt-release quota-429-evidence quota-429-streaks; do
     jq -n '{x:1}' > "$CFG/$f.json"
@@ -48,14 +50,9 @@ setup() {
   jq -n '{"req":1}' > "$CFG/rollover-requests/r1.json"
   printf '%s' '{"bot":"old"}' > "$CFG/ci-recovery.json"
   printf '%s' '{}' > "$CFG/ci-recovery.json.claimed-1"
-  python3 - "$STATE/opencode.db" "${1-}" <<'PY'
-import json, sqlite3, sys
-db, model = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(db)
-con.execute("create table session_v2 (id text primary key, model text)")
-con.execute("insert into session_v2 values ('ses_A', ?)", (model,))
-con.commit(); con.close()
-PY
+  fx_session_db "$STATE/opencode.db" activity
+  fx_session_sql "$STATE/opencode.db" \
+    "insert into session_v2 values ('ses_A', '${1-}')"
   printf '%s' 'wal' > "$STATE/opencode.db-wal"
 }
 

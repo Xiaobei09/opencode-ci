@@ -8,6 +8,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROBE="$HERE/step-gap-probe.sh"
+. "$HERE/fixtures/session.sh"
 TD="$(mktemp -d)"
 trap 'rm -rf "$TD"' EXIT
 fail=0
@@ -19,13 +20,11 @@ ck() {
 
 DB="$TD/opencode.db"
 NOW=1796700000
+fx_session_db "$DB" gap
 python3 - "$DB" "$NOW" <<'PY'
 import json, sqlite3, sys
 db, now = sys.argv[1], int(sys.argv[2])
 con = sqlite3.connect(db)
-con.execute("create table session_message(id text primary key, session_id text not null, type text not null, seq int not null, time_created int not null, time_updated int not null, data text not null)")
-con.execute("create table session_part(message_id text not null, session_id text not null, ordinal int not null, type text not null, call_id text, time_created int not null, time_updated int not null, data text not null, primary key(message_id, ordinal))")
-con.execute("create table kv(key text primary key, value text, time_created int, time_updated int)")
 con.execute("insert into kv values('automation:leader','{\"owner\":\"x\"}',0,0)")
 
 def add(sid, seq, typ, age_s, data=None):

@@ -17,6 +17,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 W="$HERE/write-rollover-requests.sh"
 YML="$HERE/../workflows/iterate.yml"
 RUNSH="$HERE/run-opencode.sh"
+. "$HERE/fixtures/tg.sh"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
@@ -33,13 +34,19 @@ RUNID=48240000001
 NOW=$(date +%s%3N)
 
 mkroot() { rm -rf "$H"; mkdir -p "$OC" "$SEEDS"; }
-reg() { printf '{"bots":[{"id":"primary"},{"id":"bot6"}]}\n' > "$OC/tg-bots.json"; }
+reg() { fx_tg_bots "$OC" '{"bots":[{"id":"primary"},{"id":"bot6"}]}'; }
 # chat <file> <front> <pinned> [mode] [on|off]
 chat() {
-  jq -n --arg f "$2" --arg p "$3" --arg m "${4:-}" --arg sw "${5:-on}" \
+  local file="$1" bot="-" body
+  case "$file" in
+    tg-chats-bot6.json) bot="bot6" ;;
+    tg-chats.json) bot="-" ;;
+  esac
+  body=$(jq -n --arg f "$2" --arg p "$3" --arg m "${4:-}" --arg sw "${5:-on}" \
     '{front:$f, pinned:$p, halted:[]}
      + (if $m == "" then {} else {sessionMode:$m} end)
-     + (if $sw == "off" then {rollover429:false} else {} end)' > "$OC/$1"
+     + (if $sw == "off" then {rollover429:false} else {} end)')
+  fx_tg_chat "$OC" "$bot" "$body"
 }
 # R3784: bridge-written per-session exit assignment (lane 0 = canonical).
 assign() { # assign <file> <sid> <lane> [at]

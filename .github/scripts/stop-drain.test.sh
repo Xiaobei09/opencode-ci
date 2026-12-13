@@ -16,6 +16,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WATCH="$HERE/egress-watch.sh"
+. "$HERE/fixtures/tg.sh"
 
 fail=0
 total=0
@@ -66,26 +67,26 @@ fixture
 ck "no bridge state means nothing pending" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
 
 fixture
-printf '%s\n' "$Q2" > "$HOME/.config/opencode/tg-chats.json"
+fx_tg_chat "$HOME/.config/opencode" - "$Q2"
 ck "a single bridge queue is counted" "$([ "$(pending)" = 2 ] && echo 0 || echo 1)"
 
 fixture
-printf '%s\n' "$Q2" > "$HOME/.config/opencode/tg-chats.json"
-printf '%s\n' "$Q1" > "$HOME/.config/opencode/tg-chats-bot5.json"
-printf '%s\n' "$Q0" > "$HOME/.config/opencode/tg-chats-bot6.json"
+fx_tg_chat "$HOME/.config/opencode" - "$Q2"
+fx_tg_chat "$HOME/.config/opencode" bot5 "$Q1"
+fx_tg_chat "$HOME/.config/opencode" bot6 "$Q0"
 ck "every bot state file contributes to the total" "$([ "$(pending)" = 3 ] && echo 0 || echo 1)"
 
 fixture
-printf '%s\n' 'not json at all' > "$HOME/.config/opencode/tg-chats.json"
+fx_tg_chat "$HOME/.config/opencode" - 'not json at all'
 ck "a malformed bridge state counts as zero" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
 
 fixture
-printf '%s\n' '{"queue":"nope"}' > "$HOME/.config/opencode/tg-chats.json"
+fx_tg_chat "$HOME/.config/opencode" - '{"queue":"nope"}'
 ck "a non-array queue counts as zero" "$([ "$(pending)" = 0 ] && echo 0 || echo 1)"
 
 fixture
-printf '%s\n' '{"queue":[{"a":1}]}' > "$HOME/.config/opencode/tg-chats-other.json"
-printf '%s\n' 'junk' > "$HOME/.config/opencode/unrelated.json"
+fx_tg_chat "$HOME/.config/opencode" other '{"queue":[{"a":1}]}'
+fx_write "$HOME/.config/opencode/unrelated.json" 'junk'
 ck "only tg-chats* files are read" "$([ "$(pending)" = 1 ] && echo 0 || echo 1)"
 
 # ----------------------------------------------------------- drain behaviour
@@ -137,8 +138,8 @@ ck "an empty drain is not reported as a timeout" \
 
 # Queue clears mid-wait: drain returns as soon as it is empty (after MIN).
 fixture
-printf '%s\n' '{"queue":[{"a":1},{"a":2}]}' > "$HOME/.config/opencode/tg-chats.json"
-( sleep 0.5; printf '%s\n' '{"queue":[]}' > "$HOME/.config/opencode/tg-chats.json" ) &
+fx_tg_chat "$HOME/.config/opencode" - '{"queue":[{"a":1},{"a":2}]}'
+( sleep 0.5; fx_tg_chat "$HOME/.config/opencode" - '{"queue":[]}' ) &
 flusher=$!
 STOP_DRAIN_MAX=8 STOP_DRAIN_MIN=1 STOP_DRAIN_POLL=0.1
 export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
@@ -154,7 +155,7 @@ ck "the flushed queue is logged as delivered" \
 # Queue never clears: drain must stop at MAX, name the pending count, and still
 # let the stop proceed (rc 0) -- a stuck bridge can never block the stop.
 fixture
-printf '%s\n' '{"queue":[{"a":1},{"a":2},{"a":3}]}' > "$HOME/.config/opencode/tg-chats.json"
+fx_tg_chat "$HOME/.config/opencode" - '{"queue":[{"a":1},{"a":2},{"a":3}]}'
 STOP_DRAIN_MAX=1 STOP_DRAIN_MIN=0 STOP_DRAIN_POLL=0.1
 export STOP_DRAIN_MAX STOP_DRAIN_MIN STOP_DRAIN_POLL
 drain

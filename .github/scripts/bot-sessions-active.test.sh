@@ -12,6 +12,8 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$HERE/bot-sessions-active.sh"
+. "$HERE/fixtures/tg.sh"
+. "$HERE/fixtures/session.sh"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
@@ -28,13 +30,9 @@ SID=ses_ABCDEFGH1234
 
 reset() {
   rm -rf "$T/cfg" "$DB"
-  mkdir -p "$C"
-  printf '{"bots":[{"id":"primary"}]}\n' > "$C/tg-bots.json"
-  printf '{"front":"%s"}\n' "$SID" > "$C/tg-chats.json"
-  sqlite3 "$DB" <<'SQL'
-CREATE TABLE session_v2(id TEXT, time_busy INTEGER, time_idle INTEGER, time_updated INTEGER, time_archived INTEGER);
-CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
-SQL
+  fx_tg_bots "$C" '{"bots":[{"id":"primary"}]}'
+  fx_tg_chat "$C" - "{\"front\":\"$SID\"}"
+  fx_session_db "$DB" full
 }
 sess() { sqlite3 "$DB" "INSERT INTO session_v2 VALUES('$1',$2,$3,$4,${5:-0});"; }
 msg() { # msg <sid> <type> <ms> <data-json>
@@ -46,9 +44,9 @@ run() { out=$(OPENCODE_CONFIG_DIR="$C" OPENCODE_DB="$DB" bash "$S" 2>&1); rc=$?;
 # --- fail-open guards -------------------------------------------------------
 rm -rf "$C"; mkdir -p "$C"; run
 ck "missing registry: never pause" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
-printf 'not json' > "$C/tg-bots.json"; run
+fx_tg_bots "$C" 'not json'; run
 ck "invalid registry JSON: never pause" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
-printf '{"bots":[]}\n' > "$C/tg-bots.json"; run
+fx_tg_bots "$C"; run
 ck "registry without bots: never pause" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
 
 reset; rm -f "$DB"; run
@@ -68,17 +66,17 @@ reset; rm -f "$C/tg-chats.json"; run
 ck "no bound session: this bot is inactive" "$(grep -q 'no resumable session' <<< "$out" && echo 0 || echo 1)"
 ck "a single unbound bot allows the pause" "$([ "$rc" -eq 1 ] && echo 0 || echo 1)"
 
-reset; printf '{"bots":[{"id":"primary"}]}\n' > "$C/tg-token-invalid.json"; run
+reset; fx_tg_token_invalid "$C" '{"bots":[{"id":"primary"}]}'; run
 ck "a token-invalid bot cannot be active" \
   "$(grep -q 'token invalid' <<< "$out" && [ "$rc" -eq 1 ] && echo 0 || echo 1)"
 rm -f "$C/tg-token-invalid.json"
 
-reset; printf '{"pinned":"%s"}\n' "$SID" > "$C/tg-chats.json"
+reset; fx_tg_chat "$C" - "{\"pinned\":\"$SID\"}"
 sess "$SID" $((NOW - 1000)) 1 $((NOW - 1000))
 run
 ck "pinned is used when front is missing" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)"
 
-reset; printf '{"front":"ses_A; DROP TABLE session_v2;--"}\n' > "$C/tg-chats.json"; run
+reset; fx_tg_chat "$C" - '{"front":"ses_A; DROP TABLE session_v2;--"}'; run
 ck "an unsafe front never reaches SQL" "$([ "$rc" -eq 1 ] && echo 0 || echo 1)"
 ck "the schema survived the unsafe front" \
   "$([ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name='session_v2';")" = 1 ] && echo 0 || echo 1)"

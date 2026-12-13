@@ -14,6 +14,7 @@ LIB="$HERE/rollover-pending.sh"
 WATCH="$HERE/egress-watch.sh"
 RUN="$HERE/run-opencode.sh"
 YML="$HERE/../workflows/iterate.yml"
+. "$HERE/fixtures/tg.sh"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
@@ -28,7 +29,14 @@ OC="$H/.config/opencode"
 unset ROLLOVER_ON_429 LOOP_CTL_PATH HALT_RELEASE_PATH ROLLOVER_REQUEST_DIR ROLLOVER_SEED_DIR ROLLOVER_SEED_DOA_WINDOW_MS
 
 reset() { rm -rf "$H"; mkdir -p "$OC/rollover-requests" "$OC/rollover-seeds"; }
-json() { printf '%s\n' "$2" > "$OC/$1"; }
+json() {
+  case "$1" in
+    tg-bots.json) fx_tg_bots "$OC" "$2" ;;
+    tg-token-invalid.json) fx_tg_token_invalid "$OC" "$2" ;;
+    loop-ctl.json) fx_tg_loop_ctl "$OC" "$2" ;;
+    *) fx_write "$OC/$1" "$2" ;;
+  esac
+}
 # R3784: bridge-written per-session exit assignment (lane 0 = canonical).
 assign() { # assign <file> <sid> <lane> [at]
   local file="$1" sid="$2" lane="$3" at="${4:-1000}"
@@ -41,11 +49,17 @@ assign() { # assign <file> <sid> <lane> [at]
 # chat <target-file> <front> <pinned> <halted-json> [off|on] [mode]
 chat_to() {
   local file="$1" front="$2" pinned="$3" halted="$4" sw="${5:-on}" mode="${6:-}"
-  jq -n --arg f "$front" --arg p "$pinned" --argjson h "$halted" \
+  local bot="-" body
+  case "$file" in
+    tg-chats-bot6.json) bot="bot6" ;;
+    tg-chats.json) bot="-" ;;
+  esac
+  body=$(jq -n --arg f "$front" --arg p "$pinned" --argjson h "$halted" \
         --arg sw "$sw" --arg m "$mode" '
     {front:$f, pinned:$p, halted:$h}
     + (if $sw == "off" then {rollover429:false} else {} end)
-    + (if $m == "" then {} else {sessionMode:$m} end)' > "$OC/$file"
+    + (if $m == "" then {} else {sessionMode:$m} end)')
+  fx_tg_chat "$OC" "$bot" "$body"
 }
 chat() { chat_to tg-chats.json "$@"; }
 chat6() { chat_to tg-chats-bot6.json "$@"; }

@@ -6,6 +6,8 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/run-opencode.sh"
+. "$HERE/fixtures/tg.sh"
+. "$HERE/fixtures/session.sh"
 
 fail=0
 total=0
@@ -45,14 +47,14 @@ ck "unbound 短路早于 CI_RECOVERY / RECOVER 分支" $?
 TD=$(mktemp -d)
 trap 'rm -rf "$TD"' EXIT
 mkdir -p "$TD/home/.config/opencode" "$TD/home/.local/share/opencode"
-sqlite3 "$TD/home/.local/share/opencode/opencode.db" \
+fx_session_sql "$TD/home/.local/share/opencode/opencode.db" \
   "CREATE TABLE session_message(session_id TEXT, body TEXT); INSERT INTO session_message VALUES('ses_old','x');" >/dev/null 2>&1
 START=$(grep -nF 'SID=""' "$SCRIPT" | head -1 | cut -d: -f1)
 END=$(grep -nF '# Option C (resume-once-v2 plugin)' "$SCRIPT" | head -1 | cut -d: -f1)
 
 make_harness() {
   local mode="$1" out="$2"
-  printf '{"sessionMode":"%s","front":"ses_old"}\n' "$mode" > "$TD/home/.config/opencode/tg-chats.json"
+  fx_tg_front "$TD/home/.config/opencode" - ses_old "\"sessionMode\":\"$mode\""
   {
     printf '%s\n' 'set -uo pipefail' 'say() { :; }'
     printf 'HOME=%q\n' "$TD/home"

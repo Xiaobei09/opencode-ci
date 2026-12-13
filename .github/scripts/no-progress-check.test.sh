@@ -14,6 +14,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CHECK="$HERE/no-progress-check.sh"
+. "$HERE/fixtures/session.sh"
 fail=0
 ck() { local msg="$1" rc="$2"; if [ "$rc" -eq 0 ]; then echo "PASS  $msg"; else echo "FAIL  $msg"; fail=1; fi; }
 
@@ -30,14 +31,7 @@ NOW=1796793000
 ms() { printf '%s' $(( $1 * 1000 )); }
 
 newdb() { # <path>
-  rm -f "$1"
-  sqlite3 "$1" "
-    create table session_v2 (id text primary key, time_busy integer, time_idle integer);
-    create table session_message (id text primary key, session_id text, type text,
-                                  time_created integer, time_updated integer);
-    create table session_part (id text primary key, message_id text, type text,
-                               data text, time_updated integer);
-  "
+  fx_session_db "$1" progress
 }
 
 run() { bash "$CHECK" "$1" "${2:-900}" "${3:-$NOW}" 2>/dev/null; }

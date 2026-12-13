@@ -30,6 +30,7 @@ trap 'rm -rf "$tmp"' EXIT
 export EGRESS_STATE_DIR="$tmp/egress"
 export EGRESS_USAGE="$tmp/egress-usage.json"
 export EGRESS_BLACKLIST="$tmp/egress-blacklist.json"
+. "$HERE/fixtures/session.sh"
 # shellcheck source=egress-lib.sh
 . "$HERE/egress-lib.sh"
 
@@ -37,7 +38,7 @@ now_ms=$(date +%s%3N)
 now_s=$(( now_ms / 1000 ))
 mkdb() {
   local db="$1"
-  sqlite3 "$db" "create table session_message (id text, time_created integer, data text);"
+  fx_session_db "$db" auth
 }
 insert() {
   local db="$1" at="$2" data="$3"

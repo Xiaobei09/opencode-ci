@@ -70,6 +70,24 @@ done < <(grep -oE '[A-Za-z0-9._-]+\.test\.sh' "$WF" | sort -u)
 ck "self-test timeouts stay within 60..1800s${bad_range:+ (bad:${bad_range})}" \
   "$([ -z "$bad_range" ] && echo 0 || echo 1)"
 
+# R3814: the shared offline fixtures are part of the suite's contract. The
+# state-heavy tests must keep using them so schema/registry/write semantics do
+# not drift back into per-test copies.
+missing_fx=""
+for lib in _common tg session; do
+  [ -f "$HERE/fixtures/$lib.sh" ] || missing_fx="$missing_fx $lib"
+done
+ck "shared fixture libraries exist${missing_fx:+ (missing:${missing_fx})}" \
+  "$([ -z "$missing_fx" ] && echo 0 || echo 1)"
+
+not_adopted=""
+for t in bot-sessions-active rollover-pending write-rollover-requests stop-drain \
+         prepare-recovery unbound-startup no-progress-check step-gap-probe egress-auth-db; do
+  grep -qE 'fixtures/(tg|session)\.sh' "$HERE/$t.test.sh" || not_adopted="$not_adopted $t"
+done
+ck "state-heavy tests source the shared fixtures${not_adopted:+ (inline:${not_adopted})}" \
+  "$([ -z "$not_adopted" ] && echo 0 || echo 1)"
+
 if [ "$fail" -ne 0 ]; then
   echo "test-registry: FAIL"
   exit 1
