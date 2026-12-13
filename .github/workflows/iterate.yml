@@ -267,6 +267,15 @@ jobs:
         # bare "403" must still relay. Offline matrix, no network.
         run: timeout 900 bash .github/scripts/hot-switch-reason.test.sh
 
+      - name: Self-test provider-wall exit switch
+        # R3801: two retryable provider.transport walls on the same egress
+        # within 10 minutes rotate that exit. Lane 0 stops the host so the
+        # canonical proxy epoch bump closes live tunnels; opencode-xN writes a
+        # per-lane gateway rotation request instead. One transient wall, a
+        # different egress, a stale pre-selection line and quota/aborted
+        # retries must never trigger it. Offline: real handler, fake state.
+        run: timeout 900 bash .github/scripts/egress-wall-switch.test.sh
+
       - name: Self-test restore freshness guard
         # R2773: the stale-release refusal protects the env-sync branch from
         # being overwritten by a days-old release restore. Offline matrix with a

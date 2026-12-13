@@ -17,7 +17,12 @@
 #     blacklisted for the provider's Retry-After window before stopping. With
 #     the default path-only preflight there was no quota 200 at all; the log
 #     says so instead of reusing the old "200 then 429" wording;
-#   - resets both consecutive counters on a real healthy turn.
+#   - resets both consecutive counters on a real healthy turn;
+#   - R3801: asks run-opencode.sh for an in-run egress switch when two
+#     retryable provider.transport walls hit the SAME egress within 10 minutes
+#     (operator: "在这个出口上连续（10分钟）两次出现就换了，注意网关"). The
+#     watcher still never rotates itself: it writes hot-switch.request and stops
+#     the host for lane 0, or a per-lane rotate request for opencode-xN.
 # The workflow counts consecutive 429-only rounds in CI_429_STREAK and keeps
 # the general "3 rounds without any healthy turn" safety valve.
 #
@@ -132,6 +137,22 @@ quota_last_msg=""
 # not "was the 429 within 120s of selection?". A slow first turn (session
 # restore, large context) used to be mislabelled as quota-after-healthy-window.
 healthy_turn_seen=0
+# R3801 (operator: "应该要换出口，在这个出口上连续（10分钟）两次出现就换了，
+# 注意网关"): two retryable provider.transport walls on the SAME egress inside
+# this window rotate that egress. One wall can be a transient upstream stall;
+# the host retry (2-3s) lands on the same exit, so a real wall produces the
+# second one ~120s later (R3796 header/chunk timeout). EGRESS_WALL_SWITCH=0
+# disables the trigger without touching the rest of the watcher.
+WALL_WINDOW_SECONDS="${EGRESS_WALL_WINDOW_SECONDS:-600}"
+case "$WALL_WINDOW_SECONDS" in ''|*[!0-9]*) WALL_WINDOW_SECONDS=600 ;; esac
+WALL_SWITCH="${EGRESS_WALL_SWITCH:-1}"
+case "$WALL_SWITCH" in 0|1) ;; *) WALL_SWITCH=1 ;; esac
+wall_last_at=0
+wall_last_up=""
+wall_seen_count=0
+declare -A wall_seen=()
+declare -A wall_lane_last_at=()
+declare -A wall_lane_last_up=()
 selected_at=0
 selected_kind=""
 selected_egress=""
@@ -396,6 +417,144 @@ record_failure() {
   if [ "$fail_streak" -ge "$FAIL_LIMIT" ]; then
     stop_run "three consecutive egress transport failures (last=$kind, upstream=$CUR_UP); ending this round so the next run selects a fresh egress"
   fi
+}
+
+# R3801: turn two retryable provider.transport walls on one egress into an exit
+# switch. The retry hook record (`session.retry.hook`) is the only wall signal
+# that carries `model.providerID`, i.e. which gateway served the request:
+#   · `opencode` (lane 0)  -> the 8089 CONNECT proxy. Write hot-switch.request
+#     and stop the host; run-opencode.sh rotates the upstream, bumps the epoch
+#     and the proxy closes live tunnels. Without the epoch bump the wedged
+#     tunnel would survive the "switch".
+#   · `opencode-xN` (N>0) -> the lane's own gateway port; egress-gateway.py
+#     reads slots/<N>/upstream on every request. Rotate that slot through
+#     exit-lane-requests; rotating 8089 would not touch the alias gateway.
+# Ignoring the provider/lane here is the "注意网关" trap: a lane wall would
+# otherwise stop the canonical round and leave the bad lane untouched.
+#
+# Count only hook records: `session.retry.scheduled` has no model/provider and
+# would misattribute a lane wall to lane 0. The hook is registered by the v2
+# compat entry and is the same signal R3794 keeps for postmortems.
+# handle_provider_wall <plugin-log-line>
+handle_provider_wall() {
+  local line="$1" json event etype provider sid attempt at key lane up dir req tmp mode from now_ms delta
+  [ "$WALL_SWITCH" = "1" ] || return 0
+  case "$line" in
+    *'[retry-probe]'*) : ;;
+    *) return 0 ;;
+  esac
+  json="${line#*\[retry-probe\] info: }"
+  [ "$json" != "$line" ] || return 0
+  # One jq call per candidate line; the log mixes three files, so keep the
+  # unparseable/banner lines cheap. The event name is parsed too: the raw line
+  # spacing is not stable, and `session.retry.scheduled` carries no provider.
+  IFS=$'\t' read -r event etype provider sid attempt at < <(
+    printf '%s' "$json" | jq -r '
+      [ .event // "", ."error.type" // "", ."model.providerID" // "",
+        .sid // "", (.attempt // "" | tostring), .ts // "" ] | @tsv' 2>/dev/null
+  ) || return 0
+  [ "$event" = "session.retry.hook" ] || return 0
+  # Same normalization as the bridge: case, space, hyphen and underscore all
+  # spell provider.transport; provider.free-limit / aborted never match.
+  etype=$(printf '%s' "$etype" | tr '[:upper:]' '[:lower:]' | tr ' -_' '...')
+  [ "$etype" = "provider.transport" ] || return 0
+  [ -n "$sid" ] || return 0
+  at=$(date -u -d "$at" +%s 2>/dev/null || true)
+  [ -n "$at" ] || at=$(egress_now)
+  # `tail -F` starts at line 1 on a fresh run; retries from before this egress
+  # was selected are history, not evidence (the quota path has the same rule).
+  if [ "$selected_at" -gt 0 ] && [ "$at" -lt "$selected_at" ]; then
+    log "provider wall line predates selection (at=$at selected=$selected_at); ignoring"
+    return 0
+  fi
+  # A repaint/rotation can replay the same hook line; the event ts plus the
+  # session/attempt identifies the attempt, so it can never arm the window twice.
+  key="${sid}|${attempt}|${at}"
+  [ -z "${wall_seen[$key]:-}" ] || return 0
+  wall_seen[$key]=1
+  wall_seen_count=$((wall_seen_count + 1))
+  if [ "$wall_seen_count" -gt 256 ]; then
+    wall_seen=()
+    wall_seen[$key]=1
+    wall_seen_count=1
+  fi
+
+  if [ "$provider" = "opencode" ]; then
+    if [ "$wall_last_at" -gt 0 ] && [ "$wall_last_up" = "$CUR_UP" ] \
+       && [ "$at" -lt "$wall_last_at" ]; then
+      log "provider wall out of order (at=$at last=$wall_last_at upstream=$CUR_UP); ignoring"
+      return 0
+    fi
+    if [ "$wall_last_at" -gt 0 ] && [ "$wall_last_up" = "$CUR_UP" ]; then
+      delta=$((at - wall_last_at))
+      if [ "$delta" -ge 0 ] && [ "$delta" -le "$WALL_WINDOW_SECONDS" ]; then
+        req="$EGRESS_STATE_DIR/hot-switch.request"
+        tmp="$req.tmp.$$"
+        now_ms=$(date +%s%3N)
+        if ! { printf '{"at":%s,"reason":"provider-transport"}\n' "$now_ms" > "$tmp" 2>/dev/null \
+               && mv -f "$tmp" "$req" 2>/dev/null; }; then
+          rm -f "$tmp" 2>/dev/null || true
+          log "provider wall switch: failed to write $req"
+        fi
+        log "provider wall twice within ${WALL_WINDOW_SECONDS}s on the selected egress (upstream=$CUR_UP, sid=$sid, attempt=${attempt:-?}, delta=${delta}s); requesting an in-run egress switch (egress-rotate bumps the gateway epoch, closing live tunnels)"
+        stop_run "provider.transport wall twice within ${WALL_WINDOW_SECONDS}s on the selected egress (upstream=$CUR_UP); stopping OpenCode so the supervisor can hot-switch the egress"
+        return 0
+      fi
+    fi
+    wall_last_at=$at
+    wall_last_up="$CUR_UP"
+    log "provider wall #1 within the switch window (upstream=$CUR_UP, sid=$sid, attempt=${attempt:-?}); waiting for a second within ${WALL_WINDOW_SECONDS}s"
+    return 0
+  fi
+
+  case "$provider" in
+    opencode-x*)
+      lane="${provider#opencode-x}"
+      case "$lane" in ''|*[!0-9]*) return 0 ;; esac
+      up=$(head -n 1 "$EGRESS_STATE_DIR/slots/$lane/upstream" 2>/dev/null || true)
+      if [ -z "$up" ]; then
+        log "provider wall on lane=$lane has no slot upstream; cannot rotate that gateway (sid=$sid)"
+        return 0
+      fi
+      if [ -n "${wall_lane_last_at[$lane]:-}" ] && [ "${wall_lane_last_up[$lane]:-}" = "$up" ] \
+         && [ "$at" -lt "${wall_lane_last_at[$lane]}" ]; then
+        log "provider wall on lane=$lane out of order (at=$at last=${wall_lane_last_at[$lane]} upstream=$up); ignoring"
+        return 0
+      fi
+      if [ -n "${wall_lane_last_at[$lane]:-}" ] && [ "${wall_lane_last_up[$lane]:-}" = "$up" ]; then
+        delta=$((at - ${wall_lane_last_at[$lane]}))
+        if [ "$delta" -ge 0 ] && [ "$delta" -le "$WALL_WINDOW_SECONDS" ]; then
+          dir="$HOME/.config/opencode/exit-lane-requests"
+          mkdir -p "$dir" 2>/dev/null || true
+          req="$dir/lane-$lane.json"
+          if [ -f "$req" ]; then
+            mode=$(jq -r '.mode // ""' "$req" 2>/dev/null || true)
+            from=$(jq -r '.from // ""' "$req" 2>/dev/null || true)
+            if [ "$mode" = "rotate" ] && [ "$from" = "$up" ]; then
+              log "provider wall switch: lane=$lane already has a rotate request for upstream=$up"
+              return 0
+            fi
+          fi
+          now_ms=$(date +%s%3N)
+          tmp="$req.tmp.$$"
+          if jq -n --argjson v 1 --arg mode rotate --argjson lane "$lane" \
+                --arg provider "$provider" --arg from "$up" --arg sid "$sid" \
+                --argjson at "$now_ms" \
+                '{v:$v,mode:$mode,lane:$lane,provider:$provider,from:$from,sid:$sid,at:$at}' \
+                > "$tmp" 2>/dev/null && mv -f "$tmp" "$req" 2>/dev/null; then
+            log "provider wall twice within ${WALL_WINDOW_SECONDS}s on lane=$lane (upstream=$up, sid=$sid, attempt=${attempt:-?}, delta=${delta}s); requested a lane-gateway rotation (slots/$lane/upstream is read per request)"
+          else
+            rm -f "$tmp" 2>/dev/null || true
+            log "provider wall switch: failed to write lane rotation request for lane=$lane"
+          fi
+          return 0
+        fi
+      fi
+      wall_lane_last_at[$lane]=$at
+      wall_lane_last_up[$lane]=$up
+      log "provider wall #1 on lane=$lane within the switch window (upstream=$up, sid=$sid, attempt=${attempt:-?}); waiting for a second within ${WALL_WINDOW_SECONDS}s"
+      ;;
+  esac
 }
 
 # R2634 (operator: "在429后重新检测为200后使用fork修改当前机器人会话ID"):
@@ -962,6 +1121,13 @@ fi
 
 while IFS= read -r line; do
   case "$line" in
+    *"[retry-probe]"*)
+      # R3801: wall evidence before the generic quota/auth matchers, so an
+      # upstream body that happens to contain "free usage limit" cannot turn a
+      # transport wall into a quota stop. The handler parses and normalizes the
+      # event/type; non-wall probe lines fall through untouched.
+      handle_provider_wall "$line"
+      ;;
     *"Provider request failed with HTTP 401"*|*"provider.auth"*'"status":401'*|*"provider.auth"*'"status": 401'*)
       handle_provider_auth_credential "$line"
       ;;

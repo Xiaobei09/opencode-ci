@@ -60,6 +60,14 @@ hot_switch_reason_for() {
       printf '%s' "provider-auth-403-edge-ip"
       return 0
     fi
+    # R3801: the watcher's provider-wall stop is a fallback when writing
+    # hot-switch.request failed. Match only the literal `provider.transport`;
+    # the generic "three consecutive egress transport failures" stop keeps its
+    # existing relay path.
+    if grep -qF 'provider.transport' "$stop" 2>/dev/null; then
+      printf '%s' "provider-transport"
+      return 0
+    fi
   fi
 
   # (d) auto-continue's END-ROUND-CI marker (quota wording only).

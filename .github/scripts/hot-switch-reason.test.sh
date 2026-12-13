@@ -123,6 +123,17 @@ printf '%s\n' '{"at":1,"reason":"provider-cooldown"}' > "$CASE/egress/hot-switch
 printf '%s\n' 'quota 429 on 1.2.3.4' > "$CASE/egress/stop"
 ck "cooldown request beats quota stop" "$(run)" "provider-cooldown"
 
+# R3801: if the watcher could not write the request, the wall stop text alone
+# must still arm the in-run switch. Only the literal provider.transport is a
+# wall; the generic 3-transport-failure stop keeps its relay behavior.
+newcase 21
+printf '%s\n' 'provider.transport wall twice within 600s on the selected egress (upstream=relay:1.2.3.4); stopping OpenCode' > "$CASE/egress/stop"
+ck "provider wall stop -> provider-transport" "$(run)" "provider-transport"
+
+newcase 22
+printf '%s\n' 'three consecutive egress transport failures (last=connect, upstream=relay:1.2.3.4)' > "$CASE/egress/stop"
+ck "generic transport-failure stop still relays" "$(run)" ""
+
 ck "missing dirs do not crash" "$(hot_switch_reason_for "$TD/nope" "$TD/nope2")" ""
 
 echo
