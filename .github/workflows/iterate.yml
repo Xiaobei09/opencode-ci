@@ -282,6 +282,13 @@ jobs:
         # fake gh; runs before gh is installed on purpose.
         run: timeout 900 bash .github/scripts/restore-guard.test.sh
 
+      - name: Self-test restore script mirror
+        # R3802: the bootstrap's config/* copy merges directories, so a runtime
+        # script deleted from main survives at CI boot (R3798 fixed only hot
+        # reload). Real function, temp dirs; a partial checkout keeps live and
+        # an empty repo scripts dir fails closed instead of wiping live.
+        run: timeout 900 bash .github/scripts/restore-env-bootstrap.test.sh
+
       - name: Self-test env-sync freshness and seed helper
         # R2904: the release freshness probe must run before any seed/clone
         # transfer; the 9GB seed cache is gone. The seed helper itself is still

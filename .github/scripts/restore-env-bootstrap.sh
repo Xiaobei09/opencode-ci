@@ -5,6 +5,32 @@
 set -euo pipefail
 ENV_SRC="$SESSIONS_DIR/opencode"
 
+# R3802: config/scripts is the only code directory still copied by merge. A
+# runtime script deleted or renamed in main survives at CI boot (R3798 fixed
+# only the hot-reload path), and the bridge can still spawn the stale name from
+# a restored payload. Mirror the top-level *.sh/*.mjs/*.py set like R3798;
+# tests/ and non-script files (typecheck shim, copy-audit baseline) are left
+# untouched. A missing repo dir is a hard "keep" so this can never wipe live.
+scripts_mirror_cleanup() {
+  local repo="$1" live="$2" f n found=0
+  [ -d "$repo" ] || return 0
+  [ -d "$live" ] || return 0
+  for f in "$repo"/*.sh "$repo"/*.mjs "$repo"/*.py; do
+    [ -f "$f" ] && { found=1; break; }
+  done
+  if [ "$found" -ne 1 ]; then
+    echo "::error::repo scripts dir has no runtime scripts ($repo); refusing to mirror" >&2
+    return 1
+  fi
+  for f in "$live"/*.sh "$live"/*.mjs "$live"/*.py; do
+    [ -f "$f" ] || continue
+    n=$(basename "$f")
+    [ -f "$repo/$n" ] && continue
+    rm -f "$f" || { echo "::error::cannot remove stale script $f" >&2; return 1; }
+  done
+  return 0
+}
+
 # 2. The repository is the clean baseline and stays authoritative for the
 #    bridge CODE. Copy it in (except the runtime-state files, which come from
 #    the release) so code updates always take effect over a restored env.
@@ -28,6 +54,8 @@ if [ -d "$ENV_SRC/config" ]; then
     cp -a "$f" "$HOME/.config/opencode/" 2>/dev/null || true
   done
 fi
+scripts_mirror_cleanup "$ENV_SRC/config/scripts" "$HOME/.config/opencode/scripts" \
+  || { echo "::error::runtime script mirror cleanup failed"; exit 1; }
 # R2925+：代码目录整目录镜像（含 --delete）。旧版循环复制会留下上一代已删除
 # 的模块、也不会清掉嵌套目录；而且只比 3 个文件，「所有副本一致」是绿的，
 # 但版本可能一起停在旧轮次。这里以 git main 为唯一代码真源，覆盖两处 live。

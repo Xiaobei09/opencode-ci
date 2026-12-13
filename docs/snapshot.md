@@ -841,6 +841,14 @@ merges the bot registry, repairs snapshot gitdirs and pins snapshot refs. The
 bridge-version guard rejects an environment whose live `v2lib/version.ts` is
 newer than git main (R2925 loss guard).
 
+`config/scripts` is mirrored rather than merged (R3802): after the `cp -a`
+loop, top-level runtime scripts that no longer exist in git main are removed
+from the live scripts directory, so a renamed or deleted script cannot survive
+the restore and be spawned under its stale name (R3798 fixed only the hot
+reload path). `tests/`, nested directories and non-script files are left alone;
+a missing repo scripts directory keeps live untouched, while an existing but
+empty one fails the bootstrap closed instead of wiping the live scripts.
+
 Ref pinning is incremental (R3220): each snapshot gitdir keeps
 `opencode-pins.json` with the highest processed `session_message.rowid`, the row
 count and the number of pinned refs. A warm boot only runs the index-only
