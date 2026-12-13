@@ -84,11 +84,25 @@ reset_state
 write_quota_fork_request "$SID" ""
 f=$(files | head -1)
 ck "an empty msg_at becomes ?" "$([ "$(jq -r .msg_at "$f")" = '?' ] && echo 0 || echo 1)"
-( unset GITHUB_RUN_ID; unset selected_egress
-  write_quota_fork_request "$SID" "m1" )
+# Run the fallback in a child bash with the variables removed from its
+# environment. `unset` in a subshell is not reliable in every CI shell (a
+# readonly exported variable keeps the old value), and that turned these two
+# assertions into environment tests instead of function tests.
+(
+  export -f log write_quota_fork_request
+  env -u GITHUB_RUN_ID -u selected_egress \
+    LOG="$LOG" QUOTA_FORK_DIR="$QUOTA_FORK_DIR" CUR_UP="$CUR_UP" \
+    FORK_ON_QUOTA_200="${FORK_ON_QUOTA_200:-1}" \
+    bash -c 'write_quota_fork_request "$1" "$2"' _ "$SID" "m1"
+)
+ck "the fallback request is a second file" "$([ "$(files | wc -l)" -eq 2 ] && echo 0 || echo 1)"
 f=$(files | sort | tail -1)
-ck "an unset run id becomes an empty string" "$([ "$(jq -r .run "$f")" = '' ] && echo 0 || echo 1)"
-ck "an unset egress becomes an empty string" "$([ "$(jq -r .egress "$f")" = '' ] && echo 0 || echo 1)"
+run_v=$(jq -r .run "$f" 2>/dev/null || true)
+egress_v=$(jq -r .egress "$f" 2>/dev/null || true)
+ck "an unset run id becomes an empty string" "$([ "$run_v" = '' ] && echo 0 || echo 1)"
+[ "$run_v" = '' ] || echo "  payload: $(jq -c . "$f" 2>/dev/null || echo '<invalid>')"
+ck "an unset egress becomes an empty string" "$([ "$egress_v" = '' ] && echo 0 || echo 1)"
+[ "$egress_v" = '' ] || echo "  payload: $(jq -c . "$f" 2>/dev/null || echo '<invalid>')"
 
 # Two real requests never overwrite each other (the ts+pid suffix differs).
 reset_state
