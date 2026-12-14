@@ -69,7 +69,8 @@ add() {  # add <src> <rel>
 
 add "$HOME_DIR/.local/share/opencode/log/opencode.log" host/opencode.log
 add "$RT/opencode-run.log" host/opencode-run.log
-add "${V2PLUGIN_LOG:-/tmp/opencode/v2plugin.log}" bridge/v2plugin.log
+# R3864: 与桥/run-opencode 同源（AC_TAP_PATH）；V2PLUGIN_LOG 保留为显式覆盖。
+add "${V2PLUGIN_LOG:-${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}}" bridge/v2plugin.log
 for f in "$HOME_DIR"/.opencode/log-archive/*.gz; do
   [ -s "$f" ] && add "$f" "bridge/log-archive/$(basename "$f")"
 done

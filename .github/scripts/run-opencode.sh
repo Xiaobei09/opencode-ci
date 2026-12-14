@@ -60,6 +60,10 @@ if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ]; then
   echo "OPENCODE_START_T0=$(date +%s)" >> "$GITHUB_ENV"
 fi
 RUN_LOG="$RUNNER_TEMP/opencode-run.log"
+# R3864: 插件日志路径与桥同源（桥读 AC_TAP_PATH）。这里只解析一次，
+# 诊断/发布/空档采样都引用 $PLUGIN_LOG，避免三处各写默认值后漂移。
+PLUGIN_LOG="${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}"
+export AC_TAP_PATH="$PLUGIN_LOG"
 EGRESS_DIR="${EGRESS_STATE_DIR:-$RUNNER_TEMP/egress}"
 export EGRESS_STATE_DIR="$EGRESS_DIR"
 export EGRESS_LOCAL_PORT="${EGRESS_LOCAL_PORT:-8089}"
@@ -1184,7 +1188,7 @@ else
     supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" \
       "$EGRESS_DIR/stop" "$EGRESS_DIR/stop-stuck" \
       "${NO_OUTPUT_STOP_SECONDS:-900}" \
-      "${AC_TAP_PATH:-/tmp/opencode/v2plugin.log} $EGRESS_DIR/proxy.log $RUN_LOG" \
+      "$PLUGIN_LOG $EGRESS_DIR/proxy.log $RUN_LOG" \
       >"$SUPERVISE_OUT" &
     SUPERVISE_PID=$!
     wait "$SUPERVISE_PID"
@@ -1677,12 +1681,12 @@ if [ -f "$RUNNER_TEMP/round-200-count" ]; then
     *) echo "round_200_count=$ROUND_200_COUNT" >> "$GITHUB_OUTPUT" ;;
   esac
 fi
-# R2587（D7）：插件错误只写 /tmp/opencode/v2plugin.log，run 结束随
+# R2587（D7）：插件错误只写插件日志（默认 /tmp/opencode/v2plugin.log），run 结束随
 # runner 一起消失；旧诊断只 grep OpenCode 主日志，插件注入/桥失败在
 # Actions 日志里看不到。这里把插件 error/warn 尾部打印出来。
 section "plugin errors/warnings"
-if [ -s /tmp/opencode/v2plugin.log ]; then
-  PLUGIN_ERR=$(grep -aE '\] (error|warn): ' /tmp/opencode/v2plugin.log 2>/dev/null | tail -10)
+if [ -s "$PLUGIN_LOG" ]; then
+  PLUGIN_ERR=$(grep -aE '\] (error|warn): ' "$PLUGIN_LOG" 2>/dev/null | tail -10)
   PLUGIN_N=$(printf '%s\n' "$PLUGIN_ERR" | grep -c . 2>/dev/null || true)
   echo "count=${PLUGIN_N:-0} (last 10)"
   [ -n "$PLUGIN_ERR" ] && printf '%s\n' "$PLUGIN_ERR" | redact | clip | sed 's/^/  /'
@@ -1773,12 +1777,11 @@ fi
 # R2631: `grep -c` prints 0 and exits 1, so the old
 # `$(grep -c ... || echo 0)` emitted "0\n0" and every count was
 # followed by a bare 0 line. Print one aligned row per pattern.
-# R2904: the bridge taps every plugin line to /tmp/opencode/v2plugin.log; the
-# host's stdout does not reliably carry it (the plugin-error section already
-# reads that file). Counting only $RUN_LOG made pinject/selfcheck always look
-# like 0, so a live injection regression could not be told apart from an idle
-# round. Count both, and print a bounded trace tail below.
-PLUGIN_LOG=/tmp/opencode/v2plugin.log
+# R2904: the bridge taps every plugin line to $PLUGIN_LOG (AC_TAP_PATH, default
+# /tmp/opencode/v2plugin.log); the host's stdout does not reliably carry it (the
+# plugin-error section already reads that file). Counting only $RUN_LOG made
+# pinject/selfcheck always look like 0, so a live injection regression could not
+# be told apart from an idle round. Count both, and print a bounded trace tail below.
 # A run that never started the bridge has no tap file; point the counters at
 # /dev/null so the 13 greps stay quiet instead of printing "No such file".
 [ -f "$PLUGIN_LOG" ] || PLUGIN_LOG=/dev/null

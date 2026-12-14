@@ -55,6 +55,8 @@ ONCE="${STEP_GAP_ONCE:-0}"
 NOW_OVERRIDE="${STEP_GAP_NOW:-}"
 RUN_LOG="${STEP_GAP_RUN_LOG:-${RUNNER_TEMP:-/tmp}/opencode-run.log}"
 HOST_LOG="${STEP_GAP_HOST_LOG:-$HOME/.local/share/opencode/log/opencode.log}"
+# R3864: 与桥/run-opencode 同源（AC_TAP_PATH），避免采样器读死默认路径。
+PLUGIN_LOG="${STEP_GAP_PLUGIN_LOG:-${AC_TAP_PATH:-/tmp/opencode/v2plugin.log}}"
 mkdir -p "$OUT" 2>/dev/null || exit 0
 
 scan() {
@@ -232,8 +234,8 @@ PY
       echo 'no host log'
     fi
     printf '\n[plugin log tail (session)]\n'
-    if [ -s /tmp/opencode/v2plugin.log ]; then
-      grep -a -e "$sid" -e "${sid:0:12}" /tmp/opencode/v2plugin.log 2>/dev/null | tail -15 | cut -c1-400
+    if [ -s "$PLUGIN_LOG" ]; then
+      grep -a -e "$sid" -e "${sid:0:12}" "$PLUGIN_LOG" 2>/dev/null | tail -15 | cut -c1-400
     else
       echo 'no plugin log'
     fi

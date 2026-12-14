@@ -44,7 +44,8 @@ notify_class="${TG_NOTIFY_CLASS:-}"
 CFG="${OPENCODE_CONFIG_DIR:-${HOME:-/root}/.config/opencode}"
 OPS="$CFG/card-ops.json"
 REG="$CFG/tg-bots.json"
-LEDGER="${TG_NOTIFY_PEER_LEDGER:-/tmp/opencode/tg-peer-inbound.json}"
+# R3864: 与桥同源（TG_PEER_INBOUND_PATH）；TG_NOTIFY_PEER_LEDGER 保留为旧兼容名。
+LEDGER="${TG_PEER_INBOUND_PATH:-${TG_NOTIFY_PEER_LEDGER:-/tmp/opencode/tg-peer-inbound.json}}"
 MAX_ATTEMPTS="${TG_NOTIFY_MAX_ATTEMPTS:-3}"
 PREFERRED_ATTEMPTS="${TG_NOTIFY_PREFERRED_ATTEMPTS:-2}"
 
