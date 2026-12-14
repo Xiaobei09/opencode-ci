@@ -32,9 +32,11 @@ trap 'rm -rf "$TD"' EXIT
 # --- extract the real functions, fail loudly if the names move ---------------
 pending_fn=$(sed -n '/^bridge_outbound_pending()/,/^}/p' "$WATCH")
 drain_fn=$(sed -n '/^drain_before_stop()/,/^}/p' "$WATCH")
+stop_fn=$(sed -n '/^stop_run_no_progress()/,/^}/p' "$WATCH")
 ck "egress-watch defines bridge_outbound_pending" "$([ -n "$pending_fn" ] && echo 0 || echo 1)"
 ck "egress-watch defines drain_before_stop" "$([ -n "$drain_fn" ] && echo 0 || echo 1)"
-if [ -z "$pending_fn" ] || [ -z "$drain_fn" ]; then
+ck "egress-watch defines stop_run_no_progress" "$([ -n "$stop_fn" ] && echo 0 || echo 1)"
+if [ -z "$pending_fn" ] || [ -z "$drain_fn" ] || [ -z "$stop_fn" ]; then
   echo "stop-drain: FAIL (functions missing)"
   exit 1
 fi
@@ -88,6 +90,41 @@ fixture
 fx_tg_chat "$HOME/.config/opencode" other '{"queue":[{"a":1}]}'
 fx_write "$HOME/.config/opencode/unrelated.json" 'junk'
 ck "only tg-chats* files are read" "$([ "$(pending)" = 1 ] && echo 0 || echo 1)"
+
+# R3848: a jq that wedges must not pin the stop path. The drain deadline is
+# checked around this call, so an unbounded jq could keep the frozen host
+# alive forever. The probe itself must return in < 8s (timeout 5 + slack).
+mkdir -p "$TD/bin"
+printf '#!/bin/sh\nsleep 60\n' > "$TD/bin/jq"
+chmod +x "$TD/bin/jq"
+fixture
+fx_tg_chat "$HOME/.config/opencode" - "$Q2"
+start=$(date +%s)
+hung=$(PATH="$TD/bin:$PATH" timeout 10 bash -c '. "$1"; bridge_outbound_pending' _ "$LIB" 2>/dev/null)
+elapsed=$(( $(date +%s) - start ))
+ck "a wedged jq is bounded (got=${hung:-empty}, ${elapsed}s)" \
+  "$([ "${hung:-x}" = 0 ] && [ "$elapsed" -lt 8 ] && echo 0 || echo 1)"
+
+# R3848: the stop marker is written before log/drain. If `log` wedges, the
+# supervisor still sees STOP_FILE and can end the frozen round.
+STOP_FILE="$TD/stop-marker"
+rm -f "$STOP_FILE"
+mkfifo "$TD/hang.fifo"
+(
+  eval "$stop_fn"
+  log() { read -r _ < "$TD/hang.fifo"; }
+  drain_before_stop() { :; }
+  kill_host() { :; }
+  note_stuck_host() { :; }
+  stop_run_no_progress "unit-test"
+) >/dev/null 2>&1 &
+stopper=$!
+sleep 0.5
+ck "the STOP marker lands before a wedged log" \
+  "$([ -s "$STOP_FILE" ] && echo 0 || echo 1)"
+kill -KILL "$stopper" 2>/dev/null || true
+wait "$stopper" 2>/dev/null || true
+rm -f "$STOP_FILE" "$TD/hang.fifo"
 
 # ----------------------------------------------------------- drain behaviour
 drain() { # env STOP_DRAIN_MAX/MIN/POLL prepared by caller; sets RC, ELAPSED, ELAPSED_MS

@@ -231,7 +231,9 @@ bridge_outbound_pending() {
     # A queue that is not an array (foreign/partial state) must count as zero:
     # `length` on a string is its character count, which would pin every stop
     # for the full STOP_DRAIN_MAX window.
-    n=$(jq -r '(.queue // []) | if type == "array" then length else 0 end' "$f" 2>/dev/null || echo 0)
+    # R3848: a wedged/huge state read must not pin the stop either; the drain
+    # already has its own deadline, but this call happens inside it.
+    n=$(timeout 5 jq -r '(.queue // []) | if type == "array" then length else 0 end' "$f" 2>/dev/null || echo 0)
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
     total=$((total + n))
   done
@@ -376,8 +378,11 @@ stop_run() {
 stop_run_no_progress() {
   local why="$1"
   [ -f "$STOP_FILE" ] && return 0
-  log "STOP: $why"
+  # R3848: the marker must exist before any log/drain work. The 2026-12-14
+  # incident had a frozen host and a stop path that never completed; if `log`
+  # or `jq` wedges, the supervisor still sees STOP_FILE and can end the round.
   printf '%s\n' "$why" > "$STOP_FILE"
+  log "STOP: $why"
   drain_before_stop
   kill_host TERM
   sleep 2
@@ -1113,7 +1118,9 @@ if [ "${NO_OUTPUT_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null && [ -x "$NO_OUTPUT_CHEC
       verdict=$(timeout 15 bash "$NO_OUTPUT_CHECK" "$NO_OUTPUT_STOP_SECONDS" "$now" "$PLUGIN_LOG" "$PROXY_LOG" "$LOG" 2>/dev/null || true)
       case "$verdict" in
         stop\ *)
-          log "no-output watchdog: $verdict"
+          # R3848: write STOP_FILE before any log line. On 2026-12-14 the
+          # plugin event loop and watch.log both stopped at 07:09:40Z; a log
+          # that wedges before the marker would reproduce the silent hang.
           stop_run_no_progress "no host output for ${NO_OUTPUT_STOP_SECONDS}s (${verdict#stop }); ending this round so the next run restarts"
           exit 0
           ;;

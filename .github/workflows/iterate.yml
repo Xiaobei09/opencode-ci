@@ -493,6 +493,12 @@ jobs:
         # force-kill window (2026-12-13: 4m55s twice).
         run: timeout 120 bash .github/scripts/cancel-signal.test.sh
 
+      - name: Self-test cancel-safe host supervision
+        # R3848: the handler only runs if bash is not waiting in a foreground
+        # command substitution. A frozen host must not pin the supervisor (and
+        # the runner) for the 5-minute force-kill window again.
+        run: timeout 120 bash .github/scripts/cancel-supervise.test.sh
+
       - name: Install GitHub CLI and configure git
         run: |
           set -euo pipefail

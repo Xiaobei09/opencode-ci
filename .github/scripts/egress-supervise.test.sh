@@ -62,6 +62,35 @@ kill -KILL "$host3" 2>/dev/null || true
 wait "$host3" 2>/dev/null || true
 rm -f "$stopfile"
 
+# --- R3848: stale logs with a live watcher are reported stalled ------------
+# The watcher's no-output probe is a sibling shell. On 2026-12-14 it stopped at
+# the same moment as the host, so the supervisor must not trust it blindly.
+SCRIPT_DIR="$HERE"
+stale="$tmp/stale.log"
+printf 'x\n' > "$stale"
+touch -d "@$(( $(date +%s) - 120 ))" -- "$stale"
+sleep 10 & host_stall=$!; pids="$pids $host_stall"
+sleep 10 & watch_stall=$!; pids="$pids $watch_stall"
+verdict=$(EGRESS_SUPERVISE_STALL_EVERY=1 \
+  supervise_host "$host_stall" "$watch_stall" "$stopfile" "" 60 "$stale")
+ck "stale logs with a live watcher are reported stalled" \
+  "$([ "$verdict" = "stalled" ] && echo 0 || echo 1)"
+kill -KILL "$host_stall" "$watch_stall" 2>/dev/null || true
+wait "$host_stall" 2>/dev/null || true
+wait "$watch_stall" 2>/dev/null || true
+
+# --- R3848: a fresh log is not a stall --------------------------------------
+fresh="$tmp/fresh.log"
+printf 'x\n' > "$fresh"
+sleep 0.4 & host_fresh=$!
+sleep 5 & watch_fresh=$!; pids="$pids $watch_fresh"
+verdict=$(EGRESS_SUPERVISE_STALL_EVERY=1 \
+  supervise_host "$host_fresh" "$watch_fresh" "$stopfile" "" 60 "$fresh")
+ck "fresh logs are not reported stalled" \
+  "$([ "$verdict" = "ok" ] && echo 0 || echo 1)"
+kill -KILL "$watch_fresh" 2>/dev/null || true
+wait "$watch_fresh" 2>/dev/null || true
+
 # --- no watcher pid recorded: nothing to supervise ---------------------------
 sleep 0.3 & host4=$!
 verdict=$(supervise_host "$host4" "" "$stopfile")
@@ -203,6 +232,14 @@ ck "a stuck host ends the step without waiting on the unkillable child" \
   "$(grep -qF 'HOST_WAITED=0' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "stuck stays in the failure class (no relay)" \
   "$(grep -qF '[ "$HOST_SUPERVISE" = "stuck" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "the supervisor gets the no-output threshold and log files" \
+  "$(grep -qF '"${NO_OUTPUT_STOP_SECONDS:-900}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "a stalled host is reported as its own failure class" \
+  "$(grep -qF '[ "$HOST_SUPERVISE" = "stalled" ] && RC=1' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "a stalled host alerts the operator" \
+  "$(grep -qF 'notify_host_stalled "${HOST_PID:-?}"' "$RUN_OPENCODE" && echo 0 || echo 1)"
+ck "a stalled host asks Node for a diagnostic report before KILL" \
+  "$(grep -qF -- '--report-on-signal' "$RUN_OPENCODE" && grep -qF 'kill -USR2 "$HOST_PID"' "$RUN_OPENCODE" && echo 0 || echo 1)"
 ck "both stop paths prove whether KILL landed" \
   "$([ "$(grep -c 'note_stuck_host "stop_run' "$HERE/egress-watch.sh")" -ge 2 ] && echo 0 || echo 1)"
 

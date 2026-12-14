@@ -155,7 +155,7 @@ cancel_round() { # <sig>
   trap - INT TERM EXIT
   for p in "${HOST_PID:-}" "${HOST_WRAPPER_PID:-}" "${WATCH_PID:-}" \
            "${GATEWAY_PID:-}" "${PROXY_PID:-}" "${HOT_RELOAD_PID:-}" \
-           "${STEP_GAP_PID:-}" "${POOL_PID:-}"; do
+           "${STEP_GAP_PID:-}" "${POOL_PID:-}" "${SUPERVISE_PID:-}"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
   [ -n "${WATCH_PID:-}" ] && pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
@@ -164,7 +164,7 @@ cancel_round() { # <sig>
   sleep 1
   for p in "${HOST_PID:-}" "${HOST_WRAPPER_PID:-}" "${WATCH_PID:-}" \
            "${GATEWAY_PID:-}" "${PROXY_PID:-}" "${HOT_RELOAD_PID:-}" \
-           "${STEP_GAP_PID:-}" "${POOL_PID:-}"; do
+           "${STEP_GAP_PID:-}" "${POOL_PID:-}" "${SUPERVISE_PID:-}"; do
     [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
   done
   exit 130
@@ -197,6 +197,18 @@ notify_stuck_host() { # <host-pid> <marker>
     | timeout 20 bash "$bin" host-stuck >/dev/null 2>&1 || true
 }
 
+# R3848: the in-process bridge watchdog dies with the event loop, and the
+# watcher's no-output probe lives in another shell that can also stall. This is
+# the last independent line of defence: run-opencode's supervisor checks the
+# same log mtimes itself and ends the round in the failure class. Alert the
+# operator with the same honesty as the other two failure paths (no relay).
+notify_host_stalled() { # <host-pid> <threshold-seconds>
+  local bin="${TG_NOTIFY_BIN:-$SCRIPT_DIR/tg-notify.sh}" hpid="${1:-?}" secs="${2:-900}"
+  [ -x "$bin" ] || return 0
+  printf '%s\n' "🥶 宿主零输出：OpenCode/代理/插件日志已连续 ${secs}s 没有增长（pid=$hpid），桥与外部看门狗都没能恢复。已按失败收尾（不接力），并尝试在强杀前写 Node 诊断报告。需要手动派新 run。" \
+    | timeout 20 bash "$bin" host-stalled >/dev/null 2>&1 || true
+}
+
 # R3570: wait for the host while proving the watcher is still alive. R2575 only
 # checks that the watcher survived its first second; a watcher that dies later
 # (crash, OOM, a masked `set -u` error) silently disables quota/403/no-progress
@@ -204,9 +216,13 @@ notify_stuck_host() { # <host-pid> <marker>
 # line looks normal. Every legitimate watcher exit writes the stop marker first,
 # so "dead watcher + no marker" is unambiguous evidence of lost monitoring.
 # Prints `lost` in that case, `ok` otherwise (also for an empty/unknown pid).
-supervise_host() { # <host-pid> <watch-pid> <stop-file> [stuck-file]
+supervise_host() { # <host-pid> <watch-pid> <stop-file> [stuck-file] [stall-seconds] [stall-files]
   local host="${1:-}" watch="${2:-}" stop="${3:-/dev/null}" stuck="${4:-}"
+  local stall_secs="${5:-0}" stall_files="${6:-}"
   local poll="${EGRESS_SUPERVISE_POLL:-1}" settle="${EGRESS_STUCK_SETTLE:-6}" waited=0
+  local stall_every="${EGRESS_SUPERVISE_STALL_EVERY:-60}" since_stall=0 stall_verdict=""
+  case "$stall_secs" in ''|*[!0-9]*) stall_secs=0 ;; esac
+  case "$stall_every" in ''|*[!0-9]*|0) stall_every=60 ;; esac
   stuck_pending() { [ -n "$stuck" ] && [ "$stuck" != "0" ] && [ -f "$stuck" ]; }
   while kill -0 "$host" 2>/dev/null; do
     # R3787: the watcher proved its KILL escalation did not land. Report it
@@ -220,6 +236,24 @@ supervise_host() { # <host-pid> <watch-pid> <stop-file> [stuck-file]
        && ! kill -0 "$watch" 2>/dev/null && [ ! -f "$stop" ]; then
       printf 'lost'
       return 0
+    fi
+    # R3848: the watcher's own no-output probe is a sibling shell that can stall
+    # with the host (2026-12-14: both the plugin event loop and watch.log stopped
+    # at 07:09:40Z; the round then sat until a human cancelled the run). This
+    # supervisor is a separate bash process, so it re-checks the same mtimes and
+    # reports `stalled` even when the watcher never fires. Fail-open: a missing
+    # probe or unreadable files returns `ok`.
+    if [ "$stall_secs" -gt 0 ]; then
+      since_stall=$((since_stall + 1))
+      if [ "$since_stall" -ge "$stall_every" ]; then
+        since_stall=0
+        # shellcheck disable=SC2086
+        stall_verdict=$(timeout 15 bash "$SCRIPT_DIR/no-output-check.sh" \
+          "$stall_secs" "$(date +%s)" $stall_files 2>/dev/null || true)
+        case "$stall_verdict" in
+          stop\ *) printf 'stalled'; return 0 ;;
+        esac
+      fi
     fi
     sleep "$poll"
   done
@@ -1105,7 +1139,14 @@ else
     # such host on the machine (2026-12-09: a sibling test killed the live round
     # that way). The wrapper pid races the child for a moment; record both, and
     # the watcher reaps by pid with the pattern as a last-resort fallback.
-    TERM=xterm-256color timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
+    # R3848: a blocked JS event loop cannot handle JS timers, but Node's signal
+    # handler can still write a diagnostic report. The supervisor sends SIGUSR2
+    # before it kills a frozen host, so the next incident leaves a JS stack.
+    NODE_REPORT_DIR="$EGRESS_DIR/node-report"
+    mkdir -p "$NODE_REPORT_DIR"
+    HOST_NODE_OPTIONS="${NODE_OPTIONS:-} --report-on-signal --report-signal=SIGUSR2 --report-directory=$NODE_REPORT_DIR --report-compact --report-filename=host-report"
+    TERM=xterm-256color NODE_OPTIONS="$HOST_NODE_OPTIONS" \
+      timeout --signal=TERM --kill-after=30s "$RUN_REMAIN" \
       opencode "${ARGS[@]}" "$WORK_DIR" --print-logs --log-level "$OPENCODE_LOG_LEVEL" </dev/null >>"$RUN_LOG" 2>&1 &
     HOST_WRAPPER_PID=$!
     HOST_PID=""
@@ -1132,10 +1173,43 @@ else
     # R3570: supervise the watcher for the whole host lifetime, not just startup.
     # R3787: pass the stuck marker so a KILL-proof host ends the step instead of
     # parking the runner until the job cap.
-    HOST_SUPERVISE=$(supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" \
-      "$EGRESS_DIR/stop" "$EGRESS_DIR/stop-stuck")
+    # R3848（运营者：「ci不能正常取消」再复盘）：不能在命令替换里前台等待
+    # supervise_host。bash 在等前台命令替换期间不执行 INT/TERM trap；上一轮
+    # host 事件循环冻结后 supervise_host 永不返回，cancel_round 也永不运行，
+    # runner 又只能等服务器端 5 分钟强杀。改成后台任务 + wait：wait 是内建，
+    # 信号到达会中断它并立刻执行 trap。
+    # >>> cancel-safe supervise (test: cancel-supervise.test.sh) >>>
+    SUPERVISE_OUT="$EGRESS_DIR/supervise.out"
+    : > "$SUPERVISE_OUT"
+    supervise_host "$HOST_WRAPPER_PID" "${WATCH_PID:-}" \
+      "$EGRESS_DIR/stop" "$EGRESS_DIR/stop-stuck" \
+      "${NO_OUTPUT_STOP_SECONDS:-900}" \
+      "${AC_TAP_PATH:-/tmp/opencode/v2plugin.log} $EGRESS_DIR/proxy.log $RUN_LOG" \
+      >"$SUPERVISE_OUT" &
+    SUPERVISE_PID=$!
+    wait "$SUPERVISE_PID"
+    HOST_SUPERVISE=$(cat "$SUPERVISE_OUT" 2>/dev/null || true)
+    SUPERVISE_PID=""
+    # <<< cancel-safe supervise (test: cancel-supervise.test.sh) <<<
     HOST_WAITED=1
-    if [ "$HOST_SUPERVISE" = "lost" ]; then
+    if [ "$HOST_SUPERVISE" = "stalled" ]; then
+      echo "::error::no host output for ${NO_OUTPUT_STOP_SECONDS:-900}s (plugin/proxy/host logs all stale); ending the round instead of waiting for the job cap"
+      tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
+      notify_host_stalled "${HOST_PID:-?}" "${NO_OUTPUT_STOP_SECONDS:-900}"
+      # R3848: ask Node for a diagnostic report before killing. --report-on-signal
+      # runs in the signal handler, so it still has a chance to write a stack even
+      # when the JS event loop is blocked (the freeze this fallback exists for).
+      if [ -n "${HOST_PID:-}" ]; then
+        kill -USR2 "$HOST_PID" 2>/dev/null || true
+        sleep 3
+      fi
+      kill -TERM "$HOST_WRAPPER_PID" 2>/dev/null || true
+      [ -n "${HOST_PID:-}" ] && kill -TERM "$HOST_PID" 2>/dev/null || true
+      sleep 2
+      kill -KILL "$HOST_WRAPPER_PID" 2>/dev/null || true
+      [ -n "${HOST_PID:-}" ] && kill -KILL "$HOST_PID" 2>/dev/null || true
+      HOST_WAITED=0
+    elif [ "$HOST_SUPERVISE" = "lost" ]; then
       echo "::error::egress watcher died mid-round (pid=${WATCH_PID:-?}) without a stop marker; stopping OpenCode rather than running unmonitored"
       tail -20 "$EGRESS_DIR/watch.log" 2>/dev/null | redact || true
       notify_monitor_loss "${WATCH_PID:-}"
@@ -1166,6 +1240,7 @@ else
     # started as if the round ended healthily.
     [ "$HOST_SUPERVISE" = "lost" ] && RC=1
     [ "$HOST_SUPERVISE" = "stuck" ] && RC=1
+    [ "$HOST_SUPERVISE" = "stalled" ] && RC=1
     OPENCODE_ELAPSED=$(( $(date +%s) - OPENCODE_STARTED_AT ))
   fi
 fi

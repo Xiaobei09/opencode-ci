@@ -76,6 +76,10 @@ done
 add "$RT/egress/proxy.log" egress/proxy.log
 add "$RT/egress/watch.log" egress/watch.log
 add "$RT/egress/hot-switch.log" egress/hot-switch.log
+# R3848: a frozen event loop is sampled with SIGUSR2 before the host is killed.
+for f in "$RT"/egress/node-report/host-report*; do
+  [ -s "$f" ] && add "$f" "host/$(basename "$f")"
+done
 add "$RT/step-gap/summary.log" step-gap/summary.log
 add "$RT/step-gap/index.log" step-gap/index.log
 for f in "$RT"/step-gap/gap-*.txt; do
