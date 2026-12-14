@@ -219,6 +219,11 @@ jobs:
         # SSE, and fail-closed on a missing upstream. Local TLS origin only.
         run: timeout 900 bash .github/scripts/egress-gateway.test.sh
 
+      - name: Self-test egress engine selection
+        # R3847: default curl; byte pump only with engine=pump, exit-pool
+        # enabled strictly true, and node/pump.mjs available.
+        run: timeout 300 bash .github/scripts/egress-engine.test.sh
+
       - name: Self-test zengate 429 classification
         # R3794: only a FreeUsageLimitError body with a long reset window is
         # quota. A bare 429 or a short Retry-After is a transient rate_limit and

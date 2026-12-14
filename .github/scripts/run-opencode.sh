@@ -331,6 +331,12 @@ GATEWAY_DIR="$EGRESS_DIR/slots/$GATEWAY_LANE"
 GATEWAY_PIDFILE="$EGRESS_DIR/gateway.pid"
 GATEWAY_PID="${EGRESS_GATEWAY_PID:-}"
 GATEWAY_READY=0
+# R3847: the bridge writes the menu preference; CI applies it at listener start.
+# Byte pump is honored only when the exit-pool switch is explicitly on; a missing
+# or corrupt preference always means curl (the proven remote-repair path).
+# shellcheck source=egress-engine-lib.sh
+. "$SCRIPT_DIR/egress-engine-lib.sh"
+EGRESS_ENGINE="$(egress_engine_effective)"
 POOL_PIDFILE="$EGRESS_DIR/exit-pool-manager.pid"
 POOL_PID=""
 # R3770: the live config is restored state; the committed CI `opencode.json` is
@@ -347,10 +353,13 @@ gateway_healthy() {
   curl -fsS -m 2 "http://127.0.0.1:${GATEWAY_PORT}/__egress_health" 2>/dev/null \
     | jq -e --argjson lane "$GATEWAY_LANE" '.ok == true and .lane == $lane' >/dev/null 2>&1
 }
-gateway_pid_owned() { # <pid>
+listener_pid_owned() { # <pid>
   local p="${1:-}"
   [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
-    && grep -qa 'egress-gateway\.py' "/proc/$p/cmdline" 2>/dev/null
+    && grep -qaE 'egress-gateway\.py|byte-pump/pump\.mjs' "/proc/$p/cmdline" 2>/dev/null
+}
+set_active_engine() { # <curl|pump>
+  printf '%s\n' "$1" > "$EGRESS_DIR/engine.active" 2>/dev/null || true
 }
 start_gateway() {
   EGRESS_GATEWAY_SLOTS="$(gateway_slots_spec)" \
@@ -359,6 +368,7 @@ start_gateway() {
     > "$EGRESS_DIR/gateway.log" 2>&1 &
   GATEWAY_PID=$!
   printf '%s\n' "$GATEWAY_PID" > "$GATEWAY_PIDFILE" 2>/dev/null || true
+  set_active_engine curl
   for _ in $(seq 1 20); do
     if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then break; fi
     if gateway_healthy; then
@@ -368,6 +378,33 @@ start_gateway() {
     sleep 0.25
   done
   return 1
+}
+# R3847: same lane contract as egress-gateway.py, but a byte-faithful forwarder.
+# One process serves every lane (PUMP_LANES); each request re-reads the lane's
+# upstream file, so manager rotations need no restart.
+start_pump() {
+  local ps node_bin
+  ps=$(pump_script) || return 1
+  node_bin=$(command -v node) || return 1
+  PUMP_LANES="$(gateway_slots_spec)" \
+  PUMP_STATE_DIR="$EGRESS_DIR" \
+  PUMP_DEBUG="${PUMP_DEBUG:-0}" \
+    "$node_bin" "$ps" > "$EGRESS_DIR/gateway.log" 2>&1 &
+  GATEWAY_PID=$!
+  printf '%s\n' "$GATEWAY_PID" > "$GATEWAY_PIDFILE" 2>/dev/null || true
+  set_active_engine pump
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$GATEWAY_PID" 2>/dev/null; then break; fi
+    if gateway_healthy; then
+      GATEWAY_READY=1
+      return 0
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+start_listener() {
+  if [ "$EGRESS_ENGINE" = "pump" ]; then start_pump; else start_gateway; fi
 }
 # R3780: publish the full lane table the bridge reads. The dedicated script
 # derives every lane from the slot state, the bridge's request files and the
@@ -493,23 +530,51 @@ start_pool_manager() {
   say "exit pool manager started: pid=$POOL_PID lanes=$EXTRA_LANES log=$EGRESS_DIR/exit-pool-manager.log"
 }
 if [ "$SLOTS_ENABLED" = 1 ] && { [ "$POOL_ENABLED" = 1 ] || [ -s "$GATEWAY_DIR/upstream" ]; }; then
-  if ! gateway_pid_owned "$GATEWAY_PID"; then GATEWAY_PID=""; fi
+  ACTIVE_ENGINE="$(head -n 1 "$EGRESS_DIR/engine.active" 2>/dev/null | tr -cd 'a-z' || true)"
+  case "$ACTIVE_ENGINE" in curl|pump) ;; *) ACTIVE_ENGINE="" ;; esac
+  echo "egress engine: selected=$(egress_engine_pref) effective=$EGRESS_ENGINE active=${ACTIVE_ENGINE:-unknown} pool=$(exit_pool_user_enabled && echo on || echo off)"
+  if [ -n "$GATEWAY_PID" ] && ! listener_pid_owned "$GATEWAY_PID"; then GATEWAY_PID=""; fi
   if [ -z "$GATEWAY_PID" ] && [ -s "$GATEWAY_PIDFILE" ]; then
     _gp=$(tr -cd '0-9' < "$GATEWAY_PIDFILE" 2>/dev/null | head -c 9)
-    gateway_pid_owned "$_gp" && GATEWAY_PID="$_gp"
+    listener_pid_owned "$_gp" && GATEWAY_PID="$_gp"
+  fi
+  # A listener of the other engine must not be adopted: stop it before binding
+  # the same ports with the desired engine.
+  if [ -n "$GATEWAY_PID" ] && [ "$ACTIVE_ENGINE" != "$EGRESS_ENGINE" ]; then
+    kill "$GATEWAY_PID" 2>/dev/null
+    wait "$GATEWAY_PID" 2>/dev/null
+    GATEWAY_PID=""
+    rm -f "$GATEWAY_PIDFILE" 2>/dev/null
+    echo "egress gateway: stopped pid for engine change ${ACTIVE_ENGINE:-unknown} -> $EGRESS_ENGINE"
+    ACTIVE_ENGINE=""
   fi
   if [ -n "$GATEWAY_PID" ] && gateway_healthy; then
     GATEWAY_READY=1
-    echo "egress gateway: adopting pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
-  elif gateway_healthy; then
+    echo "egress gateway: adopting pid=$GATEWAY_PID engine=$EGRESS_ENGINE lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
+  elif [ -z "$GATEWAY_PID" ] && gateway_healthy && [ "$ACTIVE_ENGINE" = "$EGRESS_ENGINE" ]; then
     # The listener belongs to us (its health shape is lane-specific) but the
     # pid was lost across a restart; use it without claiming ownership.
     GATEWAY_READY=1
-    echo "egress gateway: adopting unowned listener lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
+    echo "egress gateway: adopting unowned listener engine=$EGRESS_ENGINE lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
   else
     GATEWAY_PID=""
-    if start_gateway; then
-      echo "egress gateway: started pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
+    if start_listener; then
+      echo "egress gateway: started engine=$EGRESS_ENGINE pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT lanes=$EXTRA_LANES"
+    elif [ "$EGRESS_ENGINE" = "pump" ]; then
+      if [ -n "$GATEWAY_PID" ]; then
+        kill "$GATEWAY_PID" 2>/dev/null
+        wait "$GATEWAY_PID" 2>/dev/null
+      fi
+      GATEWAY_PID=""
+      echo "::warning::byte pump failed to start; falling back to curl gateway (canonical egress continues)"
+      tail -20 "$EGRESS_DIR/gateway.log" 2>/dev/null | redact || true
+      if start_gateway; then
+        EGRESS_ENGINE="curl"
+        echo "egress gateway: fallback started engine=curl pid=$GATEWAY_PID lane=$GATEWAY_LANE port=$GATEWAY_PORT"
+      else
+        echo "::warning::extra egress gateway failed to start; extra lanes stay unavailable (canonical egress continues)"
+        tail -20 "$EGRESS_DIR/gateway.log" 2>/dev/null | redact || true
+      fi
     else
       echo "::warning::extra egress gateway failed to start; extra lanes stay unavailable (canonical egress continues)"
       tail -20 "$EGRESS_DIR/gateway.log" 2>/dev/null | redact || true
@@ -517,7 +582,7 @@ if [ "$SLOTS_ENABLED" = 1 ] && { [ "$POOL_ENABLED" = 1 ] || [ -s "$GATEWAY_DIR/u
   fi
   if [ "$GATEWAY_READY" = 1 ]; then
     export EGRESS_GATEWAY_PID="$GATEWAY_PID"
-    echo "egress lane $GATEWAY_LANE: provider=$GATEWAY_PROVIDER port=$GATEWAY_PORT upstream=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || echo '?') egress=$(jq -r '.egress_ip // "?"' "$GATEWAY_DIR/exit-proxy.json" 2>/dev/null || echo '?')"
+    echo "egress lane $GATEWAY_LANE: engine=$EGRESS_ENGINE provider=$GATEWAY_PROVIDER port=$GATEWAY_PORT upstream=$(cat "$GATEWAY_DIR/upstream" 2>/dev/null || echo '?') egress=$(jq -r '.egress_ip // "?"' "$GATEWAY_DIR/exit-proxy.json" 2>/dev/null || echo '?')"
   fi
   write_exit_slots "" || echo "::warning::could not write exit-slots.json (lanes=$POOL_LANES)"
   if [ "$POOL_ENABLED" = 1 ]; then start_pool_manager; fi
