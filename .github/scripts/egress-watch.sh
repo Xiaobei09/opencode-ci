@@ -135,7 +135,7 @@ CI_IDLE_POLL_SECONDS="${CI_IDLE_POLL_SECONDS:-60}"
 case "$CI_IDLE_STOP_SECONDS" in ''|*[!0-9]*) CI_IDLE_STOP_SECONDS=1800 ;; esac
 case "$CI_IDLE_POLL_SECONDS" in ''|*[!0-9]*|0) CI_IDLE_POLL_SECONDS=60 ;; esac
 IDLE_CHECK="${SCRIPT_DIR}/idle-session-check.sh"
-IDLE_STATE="${EGRESS_DIR}/idle-since"
+IDLE_STATE="${EGRESS_STATE_DIR}/idle-since"
 IDLE_PID=""
 WATCH_STARTED_AT=$(egress_now 2>/dev/null || date +%s)
 
