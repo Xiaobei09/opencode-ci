@@ -96,7 +96,15 @@ ck "an empty msg_at becomes ?" "$([ "$(jq -r .msg_at "$f")" = '?' ] && echo 0 ||
     bash -c 'write_quota_fork_request "$1" "$2"' _ "$SID" "m1"
 )
 ck "the fallback request is a second file" "$([ "$(files | wc -l)" -eq 2 ] && echo 0 || echo 1)"
-f=$(files | sort | tail -1)
+# R3846：文件名的字典序不等于写入顺序。名字是 <epoch-ms>-<sid>-<pid>.json，
+# R3795 把 fallback 写入挪到子 bash 后，两次写入可能落在同一毫秒，先后就由
+# 两个进程的 pid 字符串决定；实测 CI 上 `sort | tail -1` 选中的是**第一个**
+# 请求（payload msg_at="?"），于是这两条断言拿旧请求去验「unset 变空串」。
+# 按内容挑出 msg_at=m1 的那份请求，不再用名字排序猜。
+f=$(for x in $(files); do
+      [ "$(jq -r .msg_at "$x" 2>/dev/null || true)" = "m1" ] && printf '%s\n' "$x"
+    done | head -1)
+ck "the fallback request is found by msg_at" "$([ -n "$f" ] && echo 0 || echo 1)"
 run_v=$(jq -r .run "$f" 2>/dev/null || true)
 egress_v=$(jq -r .egress "$f" 2>/dev/null || true)
 ck "an unset run id becomes an empty string" "$([ "$run_v" = '' ] && echo 0 || echo 1)"
