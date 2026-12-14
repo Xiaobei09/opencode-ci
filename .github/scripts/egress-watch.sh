@@ -936,7 +936,10 @@ handle_quota() {
   # `opencode`) may still be healthy; treating this as canonical quota would
   # blacklist a good exit and kill the remote-repair channel. The operator can
   # switch a session back with `/exit 0`; alias lanes are excluded here.
-  err_provider=$(printf '%s' "$line" | sed -nE 's/.*provider_id=([^ )]+).*/\1/p' | head -1)
+  # R3872: the plugin log line is comma-separated, so `provider_id=opencode-x12,`
+  # is the real shape. Excluding the comma keeps the alias-lane guard matching
+  # instead of treating the lane 429 as canonical egress evidence.
+  err_provider=$(printf '%s' "$line" | sed -nE 's/.*provider_id=([^ ,)]+).*/\1/p' | head -1)
   if printf '%s' "$err_provider" | grep -qE '^opencode-x[0-9]+$'; then
     log "quota 429 on extra exit provider=$err_provider; not canonical egress evidence; ignoring for stop/blacklist"
     return 0

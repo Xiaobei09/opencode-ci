@@ -116,6 +116,20 @@ ck "R3770: the alias-lane ignore names the provider" \
 reset_state
 run "$AFTER_ISO" "provider_id=opencode"; ck "R3770: canonical provider_id still acts" "$(took_action; echo $?)"
 
+# R3872: plugin quota lines are comma-separated, so the provider field really
+# ends with a comma. The earlier `[^ )]+` captured it and the alias guard never
+# matched a live lane 429 (2026-12-14 17:34, lane 12 blacklisted canonical).
+reset_state
+run "$AFTER_ISO" "provider_id=opencode-x12,"; ck "R3872: trailing comma still identifies the alias lane" "$(ignored; echo $?)"
+ck "R3872: the comma-shaped alias ignore names the provider" \
+  "$(grep -q 'extra exit provider=opencode-x12' "$LOG" && echo 0 || echo 1)"
+
+reset_state
+run "$AFTER_ISO" "provider_id=opencode-x12, text=Free usage limit reached."; ck "R3872: comma plus following field still identifies the alias lane" "$(ignored; echo $?)"
+
+reset_state
+run "$AFTER_ISO" "provider_id=opencode,"; ck "R3872: comma-shaped canonical provider_id still acts" "$(took_action; echo $?)"
+
 reset_state
 run "$AFTER_ISO" "provider_id=opencode-x"; ck "R3770: a non-alias provider-like value is not ignored" "$(took_action; echo $?)"
 
