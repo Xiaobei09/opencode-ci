@@ -111,6 +111,24 @@ ck "窗口外（空档后段）的代理行不混入窗口节" \
   "$( [ -n "$CAP4" ] && awk '/\[proxy window around gap start\]/{f=1} /\[egress proxy log tail\]/{f=0} f' "$CAP4" | grep -q '03:25:45' && echo no || echo yes )"
 ck "采集带 tcpinfo 累计字节节（两次采样可判有无字节流动）" \
   "$( [ -n "$CAP4" ] && grep -q '\[sockets tcpinfo\]' "$CAP4" && echo yes || echo no )"
+# R3864: 插件日志与桥/run-opencode 同源（AC_TAP_PATH），STEP_GAP_PLUGIN_LOG
+# 仍是显式覆盖名；采集文件必须取自被指定的那一份，不能读死默认路径。
+printf '2026-12-14T00:00:00Z ses_gap plugin-tap-marker\n' > "$TD/plugin-tap.log"
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out7" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 AC_TAP_PATH="$TD/plugin-tap.log" \
+  bash "$PROBE" > /dev/null 2>&1
+CAP7=$(ls "$TD"/out7/gap-ses_gap-* 2>/dev/null | head -1)
+ck "R3864: AC_TAP_PATH 指定的插件日志进入采集" \
+  "$( [ -n "$CAP7" ] && grep -q 'plugin-tap-marker' "$CAP7" && echo yes || echo no )"
+printf '2026-12-14T00:00:00Z ses_gap step-gap-explicit-marker\n' > "$TD/plugin-explicit.log"
+STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out8" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
+  STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 AC_TAP_PATH="$TD/plugin-tap.log" \
+  STEP_GAP_PLUGIN_LOG="$TD/plugin-explicit.log" \
+  bash "$PROBE" > /dev/null 2>&1
+CAP8=$(ls "$TD"/out8/gap-ses_gap-* 2>/dev/null | head -1)
+ck "R3864: STEP_GAP_PLUGIN_LOG 显式覆盖优先于 AC_TAP_PATH" \
+  "$( [ -n "$CAP8" ] && grep -q 'step-gap-explicit-marker' "$CAP8" \
+     && ! grep -q 'plugin-tap-marker' "$CAP8" && echo yes || echo no )"
 # 空档开始窗口内完全没有代理流量时，要明确写出来（= 本地等待，不是上游）
 STEP_GAP_DB="$DB" STEP_GAP_OUT="$TD/out5" STEP_GAP_NOW="$NOW" STEP_GAP_ONCE=1 \
   STEP_GAP_THRESHOLD=90 STEP_GAP_NO_START_THRESHOLD=180 STEP_GAP_PROXY_LOG="$TD/proxy-win.log" \

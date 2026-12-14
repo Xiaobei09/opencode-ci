@@ -117,6 +117,20 @@ run quota
 ck "R2729: 429 通知跟最近使用的 Bot（bot6）" "$(printf '%s' "$out" | grep -q 'via=bot6' && echo yes)"
 ck "R2729: bot6 成功后不再打扰主 Bot" "$(grep -qx '666:bot6-token' "$LOG" && ! grep -qx '111:primary-token' "$LOG" && echo yes)"
 
+# R3864: 同伴账本与桥同源（桥写 TG_PEER_INBOUND_PATH）；新名必须优先，
+# 旧名 TG_NOTIFY_PEER_LEDGER 保留为兼容回退。
+setops '{"bots":{"bot6":{"enabled":true},"bot5":{"enabled":true}},"notifyBot":"bot6"}'
+setledger '{"bot6":{"in":400,"seen":400},"bot5":{"in":100,"seen":100}}'
+printf '%s\n' '{"bot5":{"in":300,"seen":300},"bot6":{"in":100,"seen":100}}' > "$TD/peer-tap.json"
+export TG_PEER_INBOUND_PATH="$TD/peer-tap.json"
+run quota
+ck "R3864: TG_PEER_INBOUND_PATH 优先于旧名（账本与桥同源）" \
+  "$(printf '%s' "$out" | grep -q 'via=bot5' && echo yes)"
+unset TG_PEER_INBOUND_PATH
+run quota
+ck "R3864: 未设新名时旧名 TG_NOTIFY_PEER_LEDGER 仍生效" \
+  "$(printf '%s' "$out" | grep -q 'via=bot6' && echo yes)"
+
 # Only bot6 OFF: latest bot5 is still allowed, so bot5 must be used.
 setops '{"bots":{"bot6":{"enabled":false},"bot5":{"enabled":true}},"notifyBot":"bot6"}'
 setledger '{"bot5":{"in":300,"seen":300},"bot6":{"in":200,"seen":200}}'

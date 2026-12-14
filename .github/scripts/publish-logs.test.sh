@@ -48,12 +48,25 @@ run_pub() {  # run_pub <home> <run_tmp> <outdir> [extra env...]
       bash "$PUB" >/dev/null 2>&1
 }
 
+# R3864: 桥与 run-opencode 已改用 AC_TAP_PATH；这里只设它、不设旧名，
+# 证明发布侧真的同源（而不是仍旧读死默认路径）。
+run_pub_tap() {  # run_pub <home> <run_tmp> <outdir> [extra env...]
+  local h="$1" rt="$2" out="$3"; shift 3
+  env -u V2PLUGIN_LOG HOME="$h" RUNNER_TEMP="$rt" AC_TAP_PATH="$rt/tap-plugin.log" \
+      SESSIONS_REPO="owner/private-sessions" LOGS_TAG=logs LOGS_OUT="$out" \
+      GITHUB_RUN_ID=123 GITHUB_RUN_ATTEMPT=7 GITHUB_SHA=deadbeef \
+      GH_CALLS="$CALLS" PATH="$BIN:$PATH" "$@" \
+      bash "$PUB" >/dev/null 2>&1
+}
+
 # ---------------------------------------------------------------- fixtures
 H="$TD/home"; RT="$TD/rt"; OUT="$TD/out"
 mkdir -p "$H/.local/share/opencode/log" "$H/.opencode/log-archive" "$RT/egress" "$RT/step-gap"
 printf 'sk-SECRET1234567890 and bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA and keep-me\n' \
   > "$H/.local/share/opencode/log/opencode.log"
 printf 'bridge generation line\n' > "$RT/v2plugin.log"
+printf 'tap-shared plugin log line\n' > "$RT/tap-plugin.log"
+printf 'legacy override line\n' > "$RT/legacy-plugin.log"
 printf 'old archive\n' | gzip -c > "$H/.opencode/log-archive/v2plugin-old.log.gz"
 printf 'connect 2026-12-09T14:49:19Z target=opencode.ai:443\n' > "$RT/egress/proxy.log"
 printf 'watch start run_log=...\n' > "$RT/egress/watch.log"
@@ -85,6 +98,28 @@ ck "meta.json 带 run/attempt" \
   "$( grep -q '"run_id": "123"' "$EX/meta.json" && grep -q '"run_attempt": "7"' "$EX/meta.json" && echo 0 || echo 1 )"
 ck "release 不存在时先 create" "$( grep -q '^release create logs' "$CALLS" && echo 0 || echo 1 )"
 ck "上传到独立 logs tag" "$( grep -q '^release upload logs .*logs-.*\.tar\.zst' "$CALLS" && echo 0 || echo 1 )"
+
+# ------------------------------------------------- R3864: 插件日志路径同源
+: > "$CALLS"
+mkdir -p "$TD/out4"
+FAKE_TAG_EXISTS=0 run_pub_tap "$H" "$RT" "$TD/out4"
+ARCHIVE4=$(ls "$TD/out4"/logs-*.tar.zst 2>/dev/null | head -1)
+ck "R3864: 只设 AC_TAP_PATH 也归档 bridge/v2plugin.log" \
+  "$( [ -n "$ARCHIVE4" ] && echo 0 || echo 1 )"
+TAP_BODY=$(zstd -dc "$ARCHIVE4" 2>/dev/null | tar -xO ./bridge/v2plugin.log 2>/dev/null)
+ck "R3864: 归档内容取自 AC_TAP_PATH（不读默认路径）" \
+  "$( printf '%s' "$TAP_BODY" | grep -qF 'tap-shared plugin log line' && echo 0 || echo 1 )"
+
+# V2PLUGIN_LOG 仍是显式覆盖名（旧部署/历史脚本靠它改道），必须优先于 AC_TAP_PATH。
+: > "$CALLS"
+mkdir -p "$TD/out5"
+FAKE_TAG_EXISTS=0 run_pub "$H" "$RT" "$TD/out5" \
+  AC_TAP_PATH="$RT/tap-plugin.log" V2PLUGIN_LOG="$RT/legacy-plugin.log"
+ARCHIVE5=$(ls "$TD/out5"/logs-*.tar.zst 2>/dev/null | head -1)
+LEG_BODY=$(zstd -dc "$ARCHIVE5" 2>/dev/null | tar -xO ./bridge/v2plugin.log 2>/dev/null)
+ck "R3864: V2PLUGIN_LOG 优先于 AC_TAP_PATH（旧名兼容）" \
+  "$( printf '%s' "$LEG_BODY" | grep -qF 'legacy override line' \
+     && ! printf '%s' "$LEG_BODY" | grep -qF 'tap-shared plugin log line' && echo 0 || echo 1 )"
 
 # ---------------------------------------------------------------- prune
 : > "$CALLS"

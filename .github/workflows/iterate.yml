@@ -469,6 +469,12 @@ jobs:
         # credential scrub, upload target and oldest-first prune.
         run: timeout 900 bash .github/scripts/publish-logs.test.sh
 
+      - name: Self-test run-opencode plugin log wiring
+        # R3864: the bridge reads AC_TAP_PATH; run-opencode must resolve it once,
+        # export it, and reuse that single path for no-progress supervision and
+        # plugin diagnostics. Offline: static wiring + real resolution lines.
+        run: timeout 300 bash .github/scripts/run-opencode-plugin-log.test.sh
+
       - name: Self-test baseline rebuild guards
         # R3580: the only script that rm -rf's a working tree and force-pushes
         # main, reached under `if: always()` even when the clone failed. Guards
