@@ -428,6 +428,12 @@ jobs:
         # must never allow the last-resort loop pause. Real sqlite fixtures.
         run: timeout 900 bash .github/scripts/bot-sessions-active.test.sh
 
+      - name: Self-test idle-session stop timer
+        # R3849: a healthy but unused round must end after 30 minutes without an
+        # active bot session, and the loop must pause instead of relaying
+        # another idle run. Fake probes + fake clock; wiring is locked too.
+        run: timeout 300 bash .github/scripts/idle-session-check.test.sh
+
       - name: Self-test host tool switch
         # R2938/R3792: the launch script provides the env default; the bridge's
         # menu file (tg-file-tool.json) overrides it and env=0 stays a hard gate.
@@ -705,6 +711,10 @@ jobs:
           # without a bound the one-shot repair would idle until the 360m job cap.
           # 1800s is the recovery default; a non-zero manual budget still wins.
           BUDGET_SECONDS: ${{ github.event.inputs.recovery == 'true' && (github.event.inputs.budget_seconds != '0' && github.event.inputs.budget_seconds || '1800') || inputs.budget_seconds }}
+          # R3849: end a healthy but unused round after 30 minutes without any
+          # active bot session; failure_guard pauses the loop instead of
+          # relaying another idle run. 0 disables the probe.
+          CI_IDLE_STOP_SECONDS: ${{ vars.CI_IDLE_STOP_SECONDS || '1800' }}
           EGRESS_BLACKLIST_ENABLED: "1"
           # R3154: same exit-scoped IPv6 prefix as the selection step, so a
           # hot switch does not bypass an exit the selector would have refused.
@@ -796,6 +806,7 @@ jobs:
           R2651_REPO: ${{ github.repository }}
           R2651_RUN_OUTCOME: ${{ steps.run_opencode.outcome }}
           R2651_WATCHER_STOP: ${{ steps.run_opencode.outputs.watcher_stop }}
+          R2651_WATCHER_REASON: ${{ steps.run_opencode.outputs.watcher_reason }}
           R2651_ROUND_SUCCESS: ${{ steps.run_opencode.outputs.round_success }}
           R2651_SOFT_SUCCESS: ${{ steps.run_opencode.outputs.soft_success }}
           R2651_SELECT_OUTCOME: ${{ steps.select_egress.outcome }}
@@ -868,6 +879,7 @@ jobs:
           repo="${R2651_REPO:-}"
           outcome="${R2651_RUN_OUTCOME:-}"
           watcher_stop="${R2651_WATCHER_STOP:-}"
+          watcher_reason="${R2651_WATCHER_REASON:-}"
           round_success="${R2651_ROUND_SUCCESS:-}"
           soft_success="${R2651_SOFT_SUCCESS:-}"
           select_outcome="${R2651_SELECT_OUTCOME:-}"
@@ -1168,6 +1180,22 @@ jobs:
             echo "::warning::workspace/environment restore failed (restore_ws=$restore_outcome); OpenCode was skipped so the incomplete environment cannot overwrite the snapshot"
           fi
           if [ "$watcher_stop" = "true" ]; then
+            # R3849: a healthy host with no active bot session for the idle
+            # threshold is not a failure and must not relay another idle run.
+            # Pause the loop; a manual dispatch is the only way back in.
+            # Match our exact marker prefix, not the generic "idle timeout"
+            # text a provider/plugin round-end reason may also contain.
+            if printf '%s' "$watcher_reason" | grep -qF 'idle timeout: no active bot session for'; then
+              if [ "$round_success" = "true" ]; then
+                gh variable set CI_FAIL_STREAK --body 0 --repo "$repo" >/dev/null 2>&1 || true
+              fi
+              gh variable set CI_LOOP_PAUSED --body true --repo "$repo" >/dev/null 2>&1 || true
+              echo "idle_round_limit=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::no active bot session for the idle threshold; CI_LOOP_PAUSED=true, no successor"
+              start_snapshot
+              echo "allow_relay=$allow" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             # R2521：本轮如果出现过正常回合（200/正常产出），失败计数清零；
             # 只有真正"连续 3 轮没有任何成功"才暂停。END-ROUND-CI 的 marker
             # 会带 success=true/false；egress watcher 停止按无成功处理。
@@ -1747,6 +1775,7 @@ jobs:
           R2651_SELECT_REASON: ${{ steps.select_egress.outputs.reason }}
           R2651_RESTORE_FAILED: ${{ steps.failure_guard.outputs.restore_failed }}
           R2651_QUOTA_ROUND_LIMIT: ${{ steps.failure_guard.outputs.quota_round_limit }}
+          R2651_IDLE_ROUND_LIMIT: ${{ steps.failure_guard.outputs.idle_round_limit }}
           R2651_EGRESS_N: ${{ steps.failure_guard.outputs.egress_retry_count }}
           R2651_QUOTA_EVIDENCE: ${{ steps.failure_guard.outputs.quota_evidence }}
           R2651_RECOVERY_DISPATCHED: ${{ steps.failure_guard.outputs.recovery_dispatched }}
@@ -1765,6 +1794,7 @@ jobs:
           select_reason="${R2651_SELECT_REASON:-}"
           restore_failed="${R2651_RESTORE_FAILED:-}"
           quota_round_limit="${R2651_QUOTA_ROUND_LIMIT:-}"
+          idle_round_limit="${R2651_IDLE_ROUND_LIMIT:-}"
           egress_n="${R2651_EGRESS_N:-}"
           streak=$(gh variable get CI_FAIL_STREAK --repo "$repo" 2>/dev/null || echo "?")
           if [ "$quota_round_limit" = "true" ]; then
@@ -1812,6 +1842,12 @@ jobs:
             else
               reason="$reason；未接力"
             fi
+          elif [ "$idle_round_limit" = "true" ]; then
+            # R3849: show the actual threshold/elapsed from the stop marker;
+            # CI_IDLE_STOP_SECONDS is operator-tunable, so "30 分钟" would lie
+            # after an override.
+            wr=$(tr '\n' ' ' < "$RUNNER_TEMP/egress/stop" 2>/dev/null | cut -c1-300)
+            reason="没有活跃会话超时，循环已暂停（${wr:-idle timeout}）"
           elif [ "$quota_round_limit" = "true" ]; then
             reason="连续 3 轮 429，循环已暂停"
           elif [ "$watcher" = "true" ]; then

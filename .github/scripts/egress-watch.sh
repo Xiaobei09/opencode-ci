@@ -126,6 +126,17 @@ NO_OUTPUT_STOP_SECONDS="${NO_OUTPUT_STOP_SECONDS:-900}"
 NO_OUTPUT_POLL_SECONDS="${NO_OUTPUT_POLL_SECONDS:-60}"
 NO_OUTPUT_CHECK="${SCRIPT_DIR}/no-output-check.sh"
 NO_OUTPUT_PID=""
+# R3849: the probes above stop a *frozen* host. A healthy host with no bound
+# bot session can still idle until the job cap. This third probe tracks the
+# time since any bot last had an unfinished turn and ends the round after a
+# continuous idle window; failure_guard then pauses the loop (no successor).
+CI_IDLE_STOP_SECONDS="${CI_IDLE_STOP_SECONDS:-1800}"
+CI_IDLE_POLL_SECONDS="${CI_IDLE_POLL_SECONDS:-60}"
+case "$CI_IDLE_STOP_SECONDS" in ''|*[!0-9]*) CI_IDLE_STOP_SECONDS=1800 ;; esac
+case "$CI_IDLE_POLL_SECONDS" in ''|*[!0-9]*|0) CI_IDLE_POLL_SECONDS=60 ;; esac
+IDLE_CHECK="${SCRIPT_DIR}/idle-session-check.sh"
+IDLE_STATE="${EGRESS_DIR}/idle-since"
+IDLE_PID=""
 WATCH_STARTED_AT=$(egress_now 2>/dev/null || date +%s)
 
 fail_streak=0
@@ -395,13 +406,14 @@ stop_run_no_progress() {
 
 cleanup_no_progress() {
   local pid
-  for pid in "${NO_PROGRESS_PID:-}" "${NO_OUTPUT_PID:-}" "${PATH_RECHECK_PID:-}"; do
+  for pid in "${NO_PROGRESS_PID:-}" "${NO_OUTPUT_PID:-}" "${IDLE_PID:-}" "${PATH_RECHECK_PID:-}"; do
     [ -n "$pid" ] || continue
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
   NO_PROGRESS_PID=""
   NO_OUTPUT_PID=""
+  IDLE_PID=""
   PATH_RECHECK_PID=""
 }
 trap cleanup_no_progress EXIT
@@ -1133,6 +1145,37 @@ if [ "${NO_OUTPUT_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null && [ -x "$NO_OUTPUT_CHEC
   log "no-output watchdog: enabled (threshold=${NO_OUTPUT_STOP_SECONDS}s, poll=${NO_OUTPUT_POLL_SECONDS}s, files=$PLUGIN_LOG,$PROXY_LOG,$LOG)"
 else
   log "no-output watchdog: disabled (threshold=${NO_OUTPUT_STOP_SECONDS}, check=$NO_OUTPUT_CHECK, plugin_log=$PLUGIN_LOG)"
+fi
+
+# R3849: idle-session watchdog. Unlike no-output, a healthy host still writes
+# heartbeats while every bot session is finished, so the probes above never
+# fire. This timer starts on the first observation with no active bot session
+# and ends the round after CI_IDLE_STOP_SECONDS of continuous idleness; the
+# failure_guard pauses the loop so a successor does not idle for another 30m.
+# Fail-open: a missing probe or unreadable bot state is "active".
+rm -f "$IDLE_STATE" 2>/dev/null || true
+if [ "${CI_IDLE_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null \
+   && [ -x "$IDLE_CHECK" ] && [ -x "${SCRIPT_DIR}/bot-sessions-active.sh" ]; then
+  (
+    while :; do
+      sleep "$CI_IDLE_POLL_SECONDS"
+      [ -f "$STOP_FILE" ] && exit 0
+      verdict=$(timeout 45 bash "$IDLE_CHECK" "$IDLE_STATE" "$CI_IDLE_STOP_SECONDS" 2>/dev/null || true)
+      case "$verdict" in
+        stop\ *)
+          log "idle watchdog: ${verdict} (no active bot session for ${CI_IDLE_STOP_SECONDS}s)"
+          stop_run_no_progress "idle timeout: no active bot session for ${CI_IDLE_STOP_SECONDS}s (${verdict#stop }); ending this round and pausing the loop"
+          exit 0
+          ;;
+        active*|idle*) : ;;
+        *) log "idle watchdog: check failed (${verdict:-empty}); keeping the round" ;;
+      esac
+    done
+  ) &
+  IDLE_PID=$!
+  log "idle watchdog: enabled (threshold=${CI_IDLE_STOP_SECONDS}s, poll=${CI_IDLE_POLL_SECONDS}s, check=$IDLE_CHECK)"
+else
+  log "idle watchdog: disabled (threshold=${CI_IDLE_STOP_SECONDS}, check=$IDLE_CHECK)"
 fi
 
 while IFS= read -r line; do
