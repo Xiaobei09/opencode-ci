@@ -146,5 +146,60 @@ calls=$(wc -l < "$JQLOG")
 [ "$calls" -lt 80 ]
 ck "R3785: jq 调用不随候选数增长（${calls} < 80；旧实现 ≥400）" $?
 
+# R3876：canonical 轮换不能落到池 lane 已占用的 upstream；lane 自己的轮换
+# （state dir 是 slots/<lane>，没有嵌套 slots/）不受这条过滤影响。
+LG="$TD/lane-guard"
+mkdir -p "$LG/egress/slots/16" "$LG/home/.config/opencode"
+printf 'relay:10.0.0.3:443\n' > "$LG/egress/slots/16/upstream"
+CATL="$LG/egress/candidates.tsv"
+STATEL="$LG/state.json"
+printf 'relay\t10.0.0.1:443\tproxy-list\nrelay\t10.0.0.2:443\tproxy-list\nrelay\t10.0.0.3:443\tproxy-list\n' > "$CATL"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$STATEL"
+printf '10.0.0.1:443\t200\tok\t203.0.113.11\n10.0.0.2:443\t200\tok\t203.0.113.12\n10.0.0.3:443\t200\tok\t203.0.113.13\n' > "$LG/results"
+HOME="$LG/home" \
+EGRESS_STATE_DIR="$LG/egress" \
+EGRESS_STATE_FILE="$STATEL" \
+EGRESS_CANDIDATES_FILE="$CATL" \
+EGRESS_BLACKLIST="$LG/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=1 \
+MOCK_RESULTS="$LG/results" \
+MOCK_SLEEP=0.1 \
+MOCK_LOG="$LG/probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason manual > "$LG/out.log" 2>&1
+rcg=$?
+[ "$rcg" -eq 0 ] && [ "$(jq -r '.upstream' "$STATEL")" = "relay:10.0.0.1:443" ]
+ck "R3876: canonical 跳过 lane 已占用 upstream 后选下一个候选" $?
+grep -Fq 'skip lane-in-use relay:10.0.0.3:443' "$LG/out.log"
+ck "R3876: 被 lane 占用的候选有显式跳过日志" $?
+if grep -Fq '10.0.0.3:443' "$LG/probe.log" 2>/dev/null; then
+  ck "R3876: 被 lane 占用的候选不进入预检" 1
+else
+  ck "R3876: 被 lane 占用的候选不进入预检" 0
+fi
+
+# 对照：lane 自己的轮换没有嵌套 slots/，同一候选仍可被选中。
+mkdir -p "$LG/egress/slots/15"
+CATL2="$LG/egress/slots/15/candidates.tsv"
+STATEL2="$LG/lane-state.json"
+printf 'relay\t10.0.0.3:443\tproxy-list\n' > "$CATL2"
+printf '{"kind":"relay","upstream":"relay:10.0.0.9:443","egress_ip":"198.51.100.7","direct_ip":"198.51.100.7"}\n' > "$STATEL2"
+HOME="$LG/home" \
+EGRESS_STATE_DIR="$LG/egress/slots/15" \
+EGRESS_STATE_FILE="$STATEL2" \
+EGRESS_CANDIDATES_FILE="$CATL2" \
+EGRESS_BLACKLIST="$LG/home/egress-blacklist.json" \
+EGRESS_PROBE_MODEL=mock \
+EGRESS_HOT_SWITCH_PREFLIGHT_MODE=zengate \
+EGRESS_ROTATE_PARALLEL=1 \
+MOCK_RESULTS="$LG/results" \
+MOCK_SLEEP=0.1 \
+MOCK_LOG="$LG/lane-probe.log" \
+bash "$TD/scripts/egress-rotate.sh" --reason manual > "$LG/lane-out.log" 2>&1
+rcl=$?
+[ "$rcl" -eq 0 ] && [ "$(jq -r '.upstream' "$STATEL2")" = "relay:10.0.0.3:443" ]
+ck "R3876: lane 自身轮换不受 canonical 过滤影响" $?
+
 echo
 testlib_finish "egress-rotate-batch"

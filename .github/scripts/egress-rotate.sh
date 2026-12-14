@@ -261,6 +261,15 @@ done < "$UNSTABLE_BLOCKED_FILE"
 rotate_key_blacklisted() { [ -n "${ROTATE_BL_SET["$1"]:-}" ]; }
 rotate_key_quota() { [ -n "${ROTATE_QUOTA_SET["$1"]:-}" ]; }
 rotate_key_unstable() { [ -n "${ROTATE_UNSTABLE_SET["$1"]:-}" ]; }
+# R3876: canonical 轮换不能落到任何池 lane 正在使用的 upstream。lane 轮换的
+# EGRESS_STATE_DIR 是 .../slots/<lane>，没有嵌套 slots/，所以这段天然只作用于
+# canonical（以及其它根状态目录），不会把 lane 自己的出口再排除一遍。
+declare -A ROTATE_LANE_UP=()
+if [ -d "$EGRESS_STATE_DIR/slots" ]; then
+  while IFS= read -r _rotate_lane_up; do
+    [ -n "$_rotate_lane_up" ] && ROTATE_LANE_UP["$_rotate_lane_up"]=1
+  done < <(cat "$EGRESS_STATE_DIR"/slots/*/upstream 2>/dev/null || true)
+fi
 
 # ---- 1) 收集候选（只做廉价过滤；优先表在前的先收集） ----------------------
 EL_KIND=(); EL_TARGET=(); EL_SOURCE=(); EL_KEY=(); EL_UP=()
@@ -274,6 +283,12 @@ while IFS=$'\t' read -r kind target source; do
   esac
 
   [ "$up" = "$CUR_UP" ] && continue
+  # R3876: canonical 与某个 lane 共用出口会让两条会话共享同一个 IP 额度，
+  # 也会让远程修复通道和活跃流量互相拖累；候选阶段直接跳过。
+  if [ -n "${ROTATE_LANE_UP["$up"]:-}" ]; then
+    echo "rotate: skip lane-in-use $up"
+    continue
+  fi
   # R3152: select-proxy.sh omits direct while the durable whole-direct
   # edge-block marker is active, but candidates.tsv may already contain direct
   # (marker written later in this run by egress-watch, or by an earlier run
