@@ -699,12 +699,25 @@ else
       fi
       ;;
   esac
+  # R3911: the rolling 12h run budget hands down an absolute deadline computed
+  # before restore/select; it can only shorten (never extend) this round's
+  # deadline, and hot-switch exec keeps the already-shortened value.
+  RUN_BUDGET_DEADLINE="${CI_RUN_BUDGET_DEADLINE:-}"
+  case "$RUN_BUDGET_DEADLINE" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$RUN_BUDGET_DEADLINE" -gt 0 ] && [ "$RUN_BUDGET_DEADLINE" -lt "$RUN_OPENCODE_DEADLINE" ]; then
+        RUN_OPENCODE_DEADLINE=$RUN_BUDGET_DEADLINE
+      fi
+      ;;
+  esac
 fi
 export RUN_OPENCODE_DEADLINE
 if [ "${RUN_OPENCODE_HOT_ATTEMPT:-0}" = "0" ] && [ -n "${GITHUB_ENV:-}" ]; then
   echo "RUN_OPENCODE_DEADLINE=$RUN_OPENCODE_DEADLINE" >> "$GITHUB_ENV"
 fi
 say "run deadline: epoch=$RUN_OPENCODE_DEADLINE budget=${BUDGET}s job_cap=${CI_JOB_HARD_CAP_SECONDS}s exit_margin=${RUN_OPENCODE_EXIT_MARGIN}s"
+[ -n "${CI_RUN_BUDGET_DEADLINE:-}" ] && say "run budget deadline: epoch=${CI_RUN_BUDGET_DEADLINE} (rolling 12h cap)"
 # 给所有 timeout / 热切换闸共用同一个剩余时间口径，避免各处自行 date +%s 漂移。
 remaining_seconds() {
   local now rem

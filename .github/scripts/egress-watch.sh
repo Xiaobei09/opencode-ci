@@ -130,9 +130,9 @@ NO_OUTPUT_PID=""
 # bot session can still idle until the job cap. This third probe tracks the
 # time since any bot last had an unfinished turn and ends the round after a
 # continuous idle window; failure_guard then pauses the loop (no successor).
-CI_IDLE_STOP_SECONDS="${CI_IDLE_STOP_SECONDS:-1800}"
+CI_IDLE_STOP_SECONDS="${CI_IDLE_STOP_SECONDS:-300}"
 CI_IDLE_POLL_SECONDS="${CI_IDLE_POLL_SECONDS:-60}"
-case "$CI_IDLE_STOP_SECONDS" in ''|*[!0-9]*) CI_IDLE_STOP_SECONDS=1800 ;; esac
+case "$CI_IDLE_STOP_SECONDS" in ''|*[!0-9]*) CI_IDLE_STOP_SECONDS=300 ;; esac
 case "$CI_IDLE_POLL_SECONDS" in ''|*[!0-9]*|0) CI_IDLE_POLL_SECONDS=60 ;; esac
 IDLE_CHECK="${SCRIPT_DIR}/idle-session-check.sh"
 IDLE_STATE="${EGRESS_STATE_DIR}/idle-since"
@@ -1154,7 +1154,7 @@ fi
 # heartbeats while every bot session is finished, so the probes above never
 # fire. This timer starts on the first observation with no active bot session
 # and ends the round after CI_IDLE_STOP_SECONDS of continuous idleness; the
-# failure_guard pauses the loop so a successor does not idle for another 30m.
+# failure_guard pauses the loop so a successor does not idle for another window.
 # Fail-open: a missing probe or unreadable bot state is "active".
 rm -f "$IDLE_STATE" 2>/dev/null || true
 if [ "${CI_IDLE_STOP_SECONDS:-0}" -gt 0 ] 2>/dev/null \

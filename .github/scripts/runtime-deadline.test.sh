@@ -84,6 +84,12 @@ grep -qF 'echo "budget_timeout=true" >> "$GITHUB_OUTPUT"' "$SCRIPT"
 ck "绝对预算到期仍按正常轮次收尾（budget_timeout）" $?
 grep -qF 'exec bash "${BASH_SOURCE[0]}" "$@"' "$SCRIPT"
 ck "热切换仍是同 run 内进程重启" $?
+grep -qF 'RUN_BUDGET_DEADLINE="${CI_RUN_BUDGET_DEADLINE:-}"' "$SCRIPT"
+ck "R3911: run-opencode 读取滚动 12h 预算绝对截止时间" $?
+grep -qF 'CI_RUN_BUDGET_DEADLINE: ${{ steps.run_budget.outputs.deadline }}' "$WF"
+ck "R3911: workflow 把预算截止时间传给 Run OpenCode" $?
+grep -qF 'run budget deadline: epoch=' "$SCRIPT"
+ck "R3911: 启动日志显式记录滚动预算截止时间" $?
 
 # 行为级：从现役脚本抽取同一份实现，验证截止时间计算与 HOT_SWITCH_GATE_MARGIN。
 extract_deadline() { sed -n '/^CI_JOB_HARD_CAP_SECONDS=21600/,/^say "run deadline/p' "$SCRIPT" | sed '$d'; }
@@ -113,11 +119,12 @@ ck "无显式预算 → now+21000s，早于 6h 硬上限 600s" $?
 # date 函数只替换 +%s 调用，eval 的抽取块本身仍是唯一实现。
 deadline_at() {
   (
-    local fake_now="$1" fake_t0="$2" fake_budget="$3"
+    local fake_now="$1" fake_t0="$2" fake_budget="$3" fake_budget_deadline="${4:-}"
     date() { printf '%s\n' "$fake_now"; }
-    unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0
+    unset RUN_OPENCODE_DEADLINE RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0 CI_RUN_BUDGET_DEADLINE
     BUDGET="$fake_budget"
     [ "$fake_t0" = "-" ] || PRE_OPENCODE_T0="$fake_t0"
+    [ -z "$fake_budget_deadline" ] || CI_RUN_BUDGET_DEADLINE="$fake_budget_deadline"
     eval "$(extract_deadline)"
     printf '%s' "$RUN_OPENCODE_DEADLINE"
   )
@@ -136,6 +143,38 @@ FUTURE_T0=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW + 60))" 0)
 INVALID_T0=$(deadline_at "$FAKE_NOW" "not-a-epoch" 0)
 [ "$FUTURE_T0" -eq "$((FAKE_NOW + 21000))" ] && [ "$INVALID_T0" -eq "$((FAKE_NOW + 21000))" ]
 ck "R2945: 未来/非法 T0 被忽略，回落到脚本起点口径" $?
+
+# R3911：滚动 12h 预算的截止时间只能缩短本轮 deadline，永远不能延长。
+BUDGET_ONLY=$(deadline_at "$FAKE_NOW" - 0 "$((FAKE_NOW + 1200))")
+[ "$BUDGET_ONLY" -eq "$((FAKE_NOW + 1200))" ]
+ck "R3911: 预算截止时间短于 6h/显式预算时生效" $?
+BUDGET_AND_EXPLICIT=$(deadline_at "$FAKE_NOW" - 1800 "$((FAKE_NOW + 1200))")
+[ "$BUDGET_AND_EXPLICIT" -eq "$((FAKE_NOW + 1200))" ]
+ck "R3911: 预算截止时间比显式 1800s 更短时取预算值" $?
+EXPLICIT_WINS=$(deadline_at "$FAKE_NOW" - 1800 "$((FAKE_NOW + 5000))")
+[ "$EXPLICIT_WINS" -eq "$((FAKE_NOW + 1800))" ]
+ck "R3911: 预算截止时间不能把显式 1800s 延长到 5000s" $?
+JOB_ANCHORED=$(deadline_at "$FAKE_NOW" "$((FAKE_NOW - 600))" 0 "$((FAKE_NOW + 1200))")
+[ "$JOB_ANCHORED" -eq "$((FAKE_NOW + 1200))" ]
+ck "R3911: job 起点锚定与滚动预算取更早值" $?
+INVALID_BUDGET=$(deadline_at "$FAKE_NOW" - 0 "not-an-epoch")
+ZERO_BUDGET=$(deadline_at "$FAKE_NOW" - 0 0)
+[ "$INVALID_BUDGET" -eq "$((FAKE_NOW + 21000))" ] && [ "$ZERO_BUDGET" -eq "$((FAKE_NOW + 21000))" ]
+ck "R3911: 非法/零预算截止时间被忽略，不延长也不把 deadline 拉到过去" $?
+PAST_BUDGET=$(deadline_at "$FAKE_NOW" - 0 "$((FAKE_NOW - 60))")
+[ "$PAST_BUDGET" -eq "$((FAKE_NOW - 60))" ]
+ck "R3911: 已过期的预算截止时间原样保留，启动前按 0 剩余收尾" $?
+HOT_BUDGET=$( (
+  fake_now="$FAKE_NOW"
+  date() { printf '%s\n' "$fake_now"; }
+  unset RUN_OPENCODE_EXIT_MARGIN RUN_OPENCODE_HOT_ATTEMPT GITHUB_ENV PRE_OPENCODE_T0 CI_RUN_BUDGET_DEADLINE
+  RUN_OPENCODE_DEADLINE=$((fake_now + 900))
+  BUDGET=0
+  eval "$(extract_deadline)"
+  printf '%s' "$RUN_OPENCODE_DEADLINE"
+) )
+[ "$HOT_BUDGET" -eq "$((FAKE_NOW + 900))" ]
+ck "R3911: 热切换 exec 沿用已缩短的绝对截止时间" $?
 
 eval "$(extract_remaining)"
 RUN_OPENCODE_DEADLINE=$(( $(date +%s) - 1 ))

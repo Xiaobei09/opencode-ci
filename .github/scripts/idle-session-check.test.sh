@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# R3849: dynamic regression for the idle-session stop timer.
+# R3849/R3911: dynamic regression for the idle-session stop timer.
 #
 # Every CI round used to live until the absolute timeout even when no bot
 # session had output for hours. `idle-session-check.sh` turns the existing
 # "is any bot outputting?" probe into a continuous-idle timer; after the
-# threshold, egress-watch stops the host and failure_guard pauses the loop.
+# threshold (default 5 minutes), egress-watch stops the host and failure_guard
+# pauses the loop.
 #
 # The expensive failure mode is the false stop: ending a live turn because the
 # registry/DB was unreadable or the probe crashed. This test drives the real
@@ -80,6 +81,20 @@ printf '9000\n' > "$STATE"
 eq "a future state is clamped to zero instead of stopping" \
   "$(run "$TD/idle.sh" 1800 7000)" "idle 0"
 
+# R3911: the default (no argument / no env override) is 5 minutes, not the old
+# 30-minute window. Exercise the real default branch with the fake probe.
+unset CI_IDLE_STOP_SECONDS
+printf '5000\n' > "$STATE"
+eq "default threshold keeps idle at 299s" \
+  "$(IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 5299)" "idle 299"
+eq "default threshold stops at exactly 300s (5 minutes)" \
+  "$(IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 5300)" "stop 300"
+eq "default threshold stops past 5 minutes with elapsed" \
+  "$(IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "" 5360)" "stop 360"
+printf '5000\n' > "$STATE"
+eq "non-numeric threshold falls back to 300s" \
+  "$(IDLE_ACTIVE_CHECK="$TD/idle.sh" bash "$S" "$STATE" "oops" 5300)" "stop 300"
+
 # --- wiring: the timer is actually consulted and the loop is paused --------
 ck "egress-watch starts the idle watchdog" \
   "$(grep -qF 'idle-session-check.sh' "$EW" && grep -qF 'idle watchdog: enabled' "$EW" && echo 0 || echo 1)"
@@ -101,6 +116,16 @@ ck "the stop card reports the idle pause with the real threshold" \
   "$(grep -qF 'R2651_IDLE_ROUND_LIMIT' "$YML" \
     && grep -qF '没有活跃会话超时' "$YML" \
     && grep -qF 'idle timeout' "$YML" && echo 0 || echo 1)"
+ck "egress-watch defaults the idle threshold to 300s" \
+  "$(grep -qF 'CI_IDLE_STOP_SECONDS="${CI_IDLE_STOP_SECONDS:-300}"' "$EW" \
+    && grep -qF 'CI_IDLE_STOP_SECONDS=300' "$EW" && echo 0 || echo 1)"
+ck "idle-session-check defaults the invalid/missing threshold to 300s" \
+  "$(grep -qF 'CI_IDLE_STOP_SECONDS:-300' "$S" \
+    && grep -qF 'THRESHOLD=300' "$S" && echo 0 || echo 1)"
+ck "workflow defaults CI_IDLE_STOP_SECONDS to 300s (5 minutes)" \
+  "$(grep -qF "CI_IDLE_STOP_SECONDS: \${{ vars.CI_IDLE_STOP_SECONDS || '300' }}" "$YML" && echo 0 || echo 1)"
+ck "the old 1800s default is gone from egress-watch" \
+  "$(! grep -qF 'CI_IDLE_STOP_SECONDS:-1800' "$EW" && ! grep -qF 'CI_IDLE_STOP_SECONDS=1800' "$EW" && echo 0 || echo 1)"
 
 echo
 if [ "$fail" -ne 0 ]; then echo "idle-session-check: FAIL"; exit 1; fi

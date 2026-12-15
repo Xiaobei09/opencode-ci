@@ -22,12 +22,12 @@
 set -uo pipefail
 
 STATE="${1:-}"
-THRESHOLD="${2:-${CI_IDLE_STOP_SECONDS:-1800}}"
+THRESHOLD="${2:-${CI_IDLE_STOP_SECONDS:-300}}"
 NOW="${3:-$(date +%s)}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROBE="${IDLE_ACTIVE_CHECK:-$HERE/bot-sessions-active.sh}"
 
-case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=1800 ;; esac
+case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=300 ;; esac
 case "$NOW" in ''|*[!0-9]*) NOW=$(date +%s) ;; esac
 
 if [ "$THRESHOLD" -le 0 ] 2>/dev/null; then

@@ -22,12 +22,23 @@ permissions:
 
 env:
   GH_TOKEN: ${{ secrets.CROSS_PAT }}
+  # R3911: same rolling 12h run-budget policy as the iterate workflow.
+  CI_RUN_BUDGET_LIMIT_SECONDS: ${{ vars.CI_RUN_BUDGET_LIMIT_SECONDS || '3600' }}
+  CI_RUN_BUDGET_WINDOW_SECONDS: ${{ vars.CI_RUN_BUDGET_WINDOW_SECONDS || '43200' }}
+  CI_RUN_BUDGET_TAIL_MARGIN_SECONDS: ${{ vars.CI_RUN_BUDGET_TAIL_MARGIN_SECONDS || '120' }}
+  CI_RUN_BUDGET_MIN_START_SECONDS: ${{ vars.CI_RUN_BUDGET_MIN_START_SECONDS || '600' }}
 
 jobs:
   watchdog:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Check out budget helper
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: main
       - name: Dispatch iterate when the loop is gone
         run: |
           set -euo pipefail
@@ -67,6 +78,26 @@ jobs:
             # Disabling iterate.yml is an operator stop signal. Do not re-enable
             # it automatically: that used to make "stop CI" impossible.
             echo "::notice::iterate.yml is '$state'; treating it as an operator stop"
+            exit 0
+          fi
+          # R3911: a budget hold is NOT CI_LOOP_PAUSED — when the rolling 12h
+          # window frees capacity, the next watchdog tick must auto-resume the
+          # loop. While exhausted, skip dispatch instead of spawning a run that
+          # preflight would immediately discard.
+          if [ ! -f .github/scripts/run-budget.sh ]; then
+            echo "::warning::run-budget.sh missing; skipping dispatch (fail-closed)"
+            exit 0
+          fi
+          if ! budget_out=$(bash .github/scripts/run-budget.sh check --repo "$repo" 2>&1); then
+            printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
+            echo "::warning::run-budget check failed; skipping dispatch (fail-closed)"
+            exit 0
+          fi
+          printf '%s\n' "$budget_out" | grep -v '^ledger=' || true
+          bavail=$(printf '%s\n' "$budget_out" | sed -n 's/^available=//p' | tail -1)
+          if [ "$bavail" != "true" ]; then
+            bnext=$(printf '%s\n' "$budget_out" | sed -n 's/^next_at=//p' | tail -1)
+            echo "::notice::rolling 12h run budget has no capacity yet (next availability epoch=${bnext:-unknown}); watchdog will retry on a later tick"
             exit 0
           fi
           echo "::notice::no iterate run in flight for >~10min; dispatching a successor"
